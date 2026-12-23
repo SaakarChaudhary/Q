@@ -1248,19 +1248,42 @@ def portal(w,candidate,post,profile):
 def wait_for_connection(w,c,row,step,now):
     """Only a proven pre-dispatch pause may release a reservation for a new inspection."""
     task=row["task"]
-    case=c.execute("SELECT * FROM job_cases WHERE id=? AND task=? AND stage='sending'",
-                   (row["id"],task)).fetchone()
-    if not case or not case["source"].startswith(step.site+"/"):return False
-    current=live(c,task,now)
-    if not current or current["revision"]!=row["revision"]:return False
+    if step.kind not in ("login","challenge"):return False
+    data=json.loads(row["payload"])
+    if data["action"]=="web_form":
+        # Counted one-off forms have a dispatch reservation but no job profile.
+        # Only a known pre-POST stop may release that exact reservation.
+        if not data.get("cv_pdf") or w.site.origin(data["url"])!=step.site:return False
+        case=c.execute("""SELECT j.employer,j.source FROM job_writes j JOIN work t ON t.id=j.task
+              JOIN goal_attempts a ON a.task=j.task AND a.approval=j.id AND a.identity=j.employer
+              JOIN goal_items i ON i.task=j.task AND i.identity=j.employer AND i.source=j.source
+              WHERE j.id=? AND j.task=? AND j.source=? AND j.kind='web_form'
+              AND t.revision=? AND t.expires>? AND t.status IN ('waiting','running')
+              AND a.state='sending' AND i.stage='sending' AND i.receipt IS NULL""",
+              (row["id"],task,data["source"],row["revision"],now)).fetchone()
+        if not case or not case["source"].startswith(step.site+"/"):return False
+        if not c.execute("""INSERT OR IGNORE INTO job_cases VALUES(?,?,?,?,'sending',NULL,NULL,?,NULL)""",
+                         (row["id"],task,case["employer"],case["source"],now)).rowcount:return False
+    else:
+        case=c.execute("SELECT * FROM job_cases WHERE id=? AND task=? AND stage='sending'",
+                       (row["id"],task)).fetchone()
+        if not case or not case["source"].startswith(step.site+"/"):return False
+        current=live(c,task,now)
+        if not current or current["revision"]!=row["revision"]:return False
     w.goals.settle(c,w,row,"held",None,now)
     c.execute("DELETE FROM goal_attempts WHERE approval=? AND state='review'",(row["id"],))
     c.execute("UPDATE job_cases SET stage='connection',question=? WHERE id=? AND stage='review'",
               (str(step),row["id"]))
     c.execute("""UPDATE goal_items SET stage='connection',detail=? WHERE task=? AND identity=? AND stage='review'""",
               (str(step),task,case["employer"]))
+    generation=w.site.generation(w.ROOT,step.site)
+    if data["action"]=="web_form":
+        # A connection might have changed between preview and dispatch.
+        generation=c.execute("SELECT generation FROM site_checks WHERE approval=?",(row["id"],)).fetchone()[0]
+        c.execute("""UPDATE work SET due=min(due,?) WHERE id=? AND status='waiting'
+                     AND id IN (SELECT task FROM goals WHERE automatic=1)""",(now+1,task))
     binding=w.site.vault_request(w.ROOT,step.site).get("binding","") if step.kind=="login" else None
-    if w.batches.hold_site(c,(task,row["revision"],step.site),w.site.generation(w.ROOT,step.site),binding):
+    if w.batches.hold_site(c,(task,row["revision"],step.site),generation,binding):
         w.operations.notice(w,c,"q",str(step)+" I’ll keep going with the other applications.",now)
     return True
 

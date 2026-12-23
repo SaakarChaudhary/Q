@@ -203,14 +203,38 @@ def reconnect(w):
     with w.db() as c:
         waiting=c.execute("""SELECT DISTINCT a.site FROM goal_login_wait a JOIN work w
             ON a.task=w.id AND a.revision=w.revision WHERE w.status='waiting' AND w.expires>?""",(now,)).fetchall()
-    # Status queries only. Reauthentication stays in the original private read path.
+        # Profile-less uploads have no separate campaign reader to restore
+        # the session. Validate the exact site outside the database transaction.
+        uploads=c.execute("""SELECT DISTINCT h.task,h.revision,h.site,h.generation,a.binding
+            FROM goal_site_holds h LEFT JOIN goal_login_wait a USING(task,revision,site)
+            JOIN work w ON w.id=h.task AND w.revision=h.revision JOIN job_cases j ON j.task=w.id
+            WHERE j.stage='connection' AND instr(j.source,h.site||'/')=1
+            AND w.status='waiting' AND w.expires>? AND NOT EXISTS
+            (SELECT 1 FROM job_runs r WHERE r.task=h.task)""",(now,)).fetchall()
     grants={x["site"]:w.site.vault_request(w.ROOT,x["site"]) for x in waiting}
+    ready={}
+    for record in uploads:
+        site=record["site"]
+        key=record["task"],record["revision"],site
+        ready[key]=False
+        grant=grants.get(site,{})
+        try:
+            if w.site.generation(w.ROOT,site)<=record["generation"]:
+                if not (record["binding"] is not None and grant.get("status")=="ready"
+                        and grant.get("binding") and grant["binding"]!=record["binding"]):continue
+                if not w.site.connect(w.ROOT,site):continue
+            w.site.read_state(w.ROOT,site)
+            ready[key]=True
+        except (OSError,ValueError,RuntimeError):
+            continue
     with w.db() as c:
         holds=c.execute("""SELECT h.*,g.automatic,a.binding FROM goal_site_holds h
             LEFT JOIN goal_login_wait a USING(task,revision,site) JOIN work w
             ON h.task=w.id AND h.revision=w.revision JOIN goals g ON g.task=w.id
             WHERE w.status='waiting' AND w.expires>?""",(now,)).fetchall()
         for h in holds:
+            key=h["task"],h["revision"],h["site"]
+            if key in ready and not ready[key]:continue
             grant=grants.get(h["site"],{})
             changed=(h["binding"] is not None and grant.get("status")=="ready"
                      and grant.get("binding") and grant["binding"]!=h["binding"])
@@ -228,7 +252,8 @@ def reconnect(w):
             for case in cases:
                 if not case["source"].startswith(h["site"]+"/"):
                     continue
-                if c.execute("""UPDATE goal_items SET stage='candidate',updated=? WHERE task=?
+                if c.execute("""UPDATE goal_items SET stage='candidate',updated=?,
+                          detail='Access restored. Recheck the exact listing and prepare a fresh preview.' WHERE task=?
                           AND identity=? AND source=? AND stage='connection'""",
                           (now,h["task"],case["employer"],case["source"])).rowcount:
                     c.execute("INSERT OR IGNORE INTO journal VALUES(?,?,?,?,?)",

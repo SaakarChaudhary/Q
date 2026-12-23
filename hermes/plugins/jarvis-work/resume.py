@@ -87,7 +87,7 @@ def reconcile(w):
             spec=dict(url=a["verify_url"],verify_url=a["verify_url"],expected=a["expected"],public=portal and payload.get("public",False),
                       receipt_only=True,generation=row["generation"])
             if upload:
-                spec.update(application=a["title"],application_account=a["account"],public=True,
+                spec.update(application=a["title"],application_account=a["account"],public=not a.get("connected"),
                             inline=a["url"]==a["verify_url"])
             if portal:
                 spec.update(application=payload["title"],application_account=payload["account"],

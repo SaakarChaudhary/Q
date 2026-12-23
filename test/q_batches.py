@@ -253,6 +253,71 @@ def exercise(root):
         assert state(task)["status"]=="completed"
         print("PASS Two owner-approved upload forms bind exact employers and CV, count distinct receipts and never repeat")
 
+        # One-off application batches do not have a recurring job profile.
+        batch=make("Independent form recovery",2,allow_proposals=["web_form"])
+        finish(w.claim(batch),[candidate(71),candidate(72)])
+        limit=state(batch)["expires"]
+        def preview(i,mid):
+            job=advance(batch)
+            with patch.object(w.campaign,"current_cv",return_value={"file":str(pdf)}):
+                plan={"plan":{"step":"propose","proposal":proposal(i)}}
+                w.planner.prepare(w,job,plan)
+                assert plan["_prepared"]
+            finish(job)
+            shown=[]
+            w.planner.deliver_previews(w,lambda body:shown.append(body) or mid)
+            assert len(shown)==1
+            return shown[0]
+        def approve_form(body,mid):
+            with w.db() as c:assert w.operations.confirm(w,c,"q",body,mid,"approve")
+        original=preview(71,"801")
+        approve_form(original,"801")
+        with patch.object(w.site,"run",side_effect=w.site.HumanStep("https://firm71.example","challenge")) as challenged:
+            w.operations.process(w)
+            w.operations.process(w)
+            assert challenged.call_count==1
+        def stages():
+            return {i["label"]:i["stage"] for i in state(batch)["quantity"]["items"]}
+        assert stages()=={"Firm 71":"connection","Firm 72":"candidate"},stages()
+        assert state(batch)["status"]=="waiting" and state(batch)["expires"]==limit
+        with w.db() as c:
+            assert not w.goals.committed(c,batch)
+            assert not c.execute("SELECT 1 FROM goal_attempts WHERE task=?",(batch,)).fetchone()
+            assert not c.execute("SELECT 1 FROM job_writes WHERE task=?",(batch,)).fetchone()
+        approve_form(preview(72,"802"),"802")
+        with patch.object(w.site,"run",return_value={"verified":True}):
+            w.operations.process(w)
+        assert stages()=={"Firm 71":"connection","Firm 72":"confirmed"}
+        old=q,w
+        q,w=restart()
+        with patch.object(w.site,"generation",side_effect=lambda root,site:10 if "firm72" in site else 0):
+            w.batches.reconnect(w)
+            assert stages()["Firm 71"]=="connection"
+        with patch.object(w.site,"generation",return_value=12),patch.object(w.site,"read_state",
+                side_effect=w.site.HumanStep("https://firm71.example","login")):
+            w.batches.reconnect(w)
+            assert stages()["Firm 71"]=="connection"
+        with patch.object(w.site,"generation",return_value=12),patch.object(w.site,"read_state",return_value=(now[0]+3600,{})):
+            w.batches.reconnect(w)
+            assert stages()["Firm 71"]=="candidate" and state(batch)["expires"]==limit
+            with patch.object(w.site,"run",side_effect=AssertionError):
+                w.operations.process(w)
+            fresh=preview(71,"803")
+            assert fresh!=original and "connected" in fresh.lower()
+            with w.db() as c:
+                assert not w.operations.confirm(w,c,"q",original,"801","approve")
+            approve_form(fresh,"803")
+            def authenticated(root,spec,*,before_post):
+                assert not spec["public"] and spec["generation"]==12 and before_post()
+                return {"verified":True}
+            with patch.object(w.site,"run",side_effect=authenticated) as attempt:
+                w.operations.process(w)
+                w.operations.process(w)
+                assert attempt.call_count==1
+        assert state(batch)["status"]=="completed" and state(batch)["quantity"]["confirmed"]==2
+        print("PASS One-off form challenge survives restart, releases one slot and requires a new preview after exact reconnection")
+
+        q,w=old
         manual=make("Late form receipt",1,allow_proposals=["web_form"])
         finish(w.claim(manual),[candidate(67)])
         job=advance(manual)

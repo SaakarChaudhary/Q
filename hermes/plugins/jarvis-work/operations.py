@@ -219,6 +219,14 @@ def stage(w,origin,a,*,job=None):
                             or c.execute("SELECT 1 FROM job_runs WHERE task=?",(task,)).fetchone()):
                         raise ValueError("Use one unattempted employer on its original site.")
                     payload["source"]=item["source"]
+                    if c.execute("""SELECT 1 FROM journal WHERE task=? AND revision=?
+                            AND event='portal_reconnected' AND marker=?""",
+                            (task,revision,w.key(item["source"],site))).fetchone():
+                        # Bind the newly reviewed form to a live session for this exact site.
+                        try:w.site.read_state(w.ROOT,site)
+                        except w.site.HumanStep as exc:
+                            raise ValueError("The site needs a fresh private session.") from exc
+                        payload["connected"]=True
                 elif kind!="email":
                     raise ValueError("Choose an email or verified application form.")
                 if job:
@@ -328,11 +336,12 @@ def execute(w,row,*,verify_ref=None):
             try:pdf=w.campaign.cv_bytes(w,a["cv_pdf"])
             except (OSError,ValueError):
                 return "held",None,"The approved CV changed. I’ve held this application."
-            spec.update(public=True,inline=a["url"]==a["verify_url"],application=a["title"],
+            spec.update(public=not a.get("connected"),inline=a["url"]==a["verify_url"],application=a["title"],
                         application_account=a["account"],pdf_field=a["pdf_field"],
                         pdf_sha256=a["cv_pdf"]["sha256"],pdf_bytes=base64.b64encode(pdf).decode())
             try:result=w.site.run(w.ROOT,spec,before_post=authorized)
-            except w.site.HumanStep:
+            except w.site.HumanStep as step:
+                if step.kind in ("login","challenge"):raise
                 return "held",None,"I couldn’t complete this form. I’ll continue with the other employers."
         else:
             result=w.site.run(w.ROOT,spec)
@@ -481,10 +490,16 @@ def dispatch(w,row):
                    else ("held","The mail connection didn’t recover. I couldn’t send the email."))
     except w.site.HumanStep as step:
         with w.db() as c:
-            c.execute("UPDATE approvals SET state='interrupted',payload=NULL,preview=NULL,changed=? WHERE id=?",(now,row["id"]))
-            if (json.loads(row["payload"])["action"]=="job_portal" and
-                    w.campaign.wait_for_connection(w,c,row,step,now)):
-                return
+            if not c.execute("""UPDATE approvals SET state='interrupted',payload=NULL,preview=NULL,changed=?
+                            WHERE id=? AND state='sending' AND changed=?""",(now,row["id"],now)).rowcount:return
+            payload=json.loads(row["payload"])
+            upload=payload["action"]=="web_form" and payload.get("cv_pdf")
+            if payload["action"]=="job_portal" or upload:
+                stamp=int(time.time())
+                if w.campaign.wait_for_connection(w,c,row,step,stamp):return
+                if upload:
+                    w.goals.settle(c,w,row,"held",None,stamp)
+                    return
             if not row["task"] or not w.resume.pause(w,c,row["task"],row["revision"],step,now):
                 if row["task"]:
                     c.execute("UPDATE work SET status='blocked',due=NULL,summary=?,claim=NULL WHERE id=? AND revision=? AND status='waiting'",

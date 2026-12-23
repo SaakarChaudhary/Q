@@ -84,6 +84,10 @@ def result_count(frame,pattern):
     ) && getComputedStyle(n).opacity!=='0').length""")
 
 
+def addresses_in(text):
+    return {x.casefold() for x in re.findall(r"[\w.+-]+@[\w.-]+\.[a-z]+",text,re.I)}
+
+
 def snapshot(page,frame,spec,inline_response=False):
     summary=check_page(page,spec["origin"])
     if not frame.url.startswith(spec["origin"]+"/"):
@@ -106,8 +110,7 @@ def snapshot(page,frame,spec,inline_response=False):
         # thank-you language accepted immediately after a matching form POST.
         if spec.get("application") and not inline_response:
             account=(spec.get("application_account") or "").casefold()
-            addresses={x.casefold() for x in re.findall(r"[\w.+-]+@[\w.-]+\.[a-z]+",
-                                                         frame.locator("body").inner_text(),re.I)}
+            addresses=addresses_in(frame.locator("body").inner_text())
             if (spec.get("inline") or (account and addresses)) and addresses!={account}:
                 return "ambiguous"
         return "confirmed"
@@ -231,9 +234,11 @@ def prepare(page,spec,site,receipt,private_fields):
         if meta["overflow"]:raise Pause("manual")
         if form.locator("input[type=password],input[autocomplete=one-time-code]").count():raise Pause("login")
         if spec.get("application"):
-            if initial and (spec["application"].casefold() not in summary.casefold() or
-                    (not spec.get("public") and (spec.get("application_account") or values.get("email","")).casefold() not in summary.casefold())):
-                raise Pause("manual")
+            if initial:
+                if spec["application"].casefold() not in summary.casefold():raise Pause("manual")
+                account=(spec.get("application_account") or values.get("email","")).casefold()
+                if not spec.get("public") and (not account or addresses_in(summary)!={account}):
+                    raise Pause("manual")
             if (SENSITIVE.search(summary) or any(SENSITIVE.search(x["label"]) or
                     x["type"] not in {"text","email","url","textarea","tel","select-one"} for x in meta["controls"])
                     or form.locator('input[type=checkbox],input[type=radio],[role=checkbox],[role=radio]').count()):

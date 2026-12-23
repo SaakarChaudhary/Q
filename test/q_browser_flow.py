@@ -1,5 +1,5 @@
 """Exercise private Telegram selection, approval, and real Chromium with only synthetic HTTP."""
-import base64,json,shutil,sqlite3,tempfile,time
+import base64,hashlib,json,shutil,sqlite3,tempfile,time
 from pathlib import Path
 from types import SimpleNamespace as Obj
 from unittest.mock import patch
@@ -76,6 +76,80 @@ def check(root):
     latest=w.manage("q","777","44",dict(action="get",id=task))
     assert len(received)==1 and latest["quantity"]["confirmed"]==1 and latest["status"]=="completed",latest["quantity"]
     print("PASS Telegram shortlist to one approved browser upload, confirmed once with no public CV link")
+
+    # A one-off application uses the approved upload and a single site. Run
+    # the actual browser twice against this transport, with no live network.
+    task=w.create("q",dict(source_id="reconnect",title="Recover application",instructions="Apply with my uploaded CV.",
+                     target=1,metric="applications",allow_proposals=["web_form"]),"777","51")["id"]
+    site="https://second.example.org"
+    posting=site+"/engineer"
+    url=site+"/apply"
+    candidate=dict(label="Second",source=posting,detail="Engineer")
+    w.finish(w.claim(task),dict(state="watch",summary="Review",signal="found",evidence="Fixture",items=[candidate]))
+    attempts=[]
+    def local(host,request,content):
+        assert host==site and request["url"]==url
+        attempts.append(request["method"])
+        if len(attempts)==1:
+            return dict(status=403,headers={},body=base64.b64encode(b"Verify you are human").decode())
+        assert "fixture=connected" in str(request["headers"]).lower()
+        if request["method"]=="POST":
+            assert pdf in content and b"fixture@example.org" in content
+            html="<h1>We have received your application</h1>"
+        else:
+            html="""<h1>Engineer</h1><p>Signed in as fixture@example.org</p>
+                <form method="post" action="/apply" enctype="multipart/form-data">
+                <input name="full_name" required><input name="email" type="email" required>
+                <input name="resume" type="file" required><button>Submit Application</button></form>"""
+        return dict(status=200,headers={"content-type":"text/html"},body=base64.b64encode(html.encode()).decode())
+    def dispatch(mid):
+        with w.db() as c:c.execute("UPDATE work SET due=? WHERE id=?",(int(time.time()),task))
+        job=w.claim(task)
+        form=dict(action="web_form",employer="Second",source=posting,title="Engineer",url=url,post=url,
+                  expected="Application received — Engineer",verify_url=url,fields=json.dumps(
+                  {"full_name":"Synthetic Applicant","email":"fixture@example.org"}),resume="uploaded",pdf_field="resume")
+        result=dict(plan=dict(step="propose",proposal=form),state="watch",summary="Review",signal="preview",evidence="Fixture")
+        w.planner.prepare(w,job,result)
+        assert result["_prepared"]
+        w.finish(job,result)
+        shown=[]
+        w.planner.deliver_previews(w,lambda body:shown.append(body) or mid)
+        assert len(shown)==1 and ("connected" in shown[0].lower())==(mid=="53")
+        with w.db() as c:assert w.operations.confirm(w,c,"q",shown[0],mid,"approve")
+        w.operations.process(w)
+    with patch.object(w.site,"run",side_effect=lambda root,spec,**k:original(root,spec,local,**k)):
+        dispatch("52")
+        with w.db() as c:
+            assert w.goals.ledger(c,task)[0]["stage"]=="connection"
+        assert attempts==["GET"],attempts
+        cookie=dict(name="fixture",value="connected",domain="second.example.org",path="/",secure=True)
+        w.site.write_state(h,site,dict(cookies=[cookie]),time.time()+3600)
+        w.site.locations(h,site)[1].with_suffix(".connected").touch()
+        w.batches.reconnect(w)
+        w.operations.process(w)
+        assert attempts==["GET"]
+        dispatch("53")
+        w.operations.process(w)
+    assert attempts==["GET","GET","POST"],attempts
+    with w.db() as c:assert w.goals.context(c,task)["confirmed"]==1
+    # A different signed-in account may contain the approved address as a suffix.
+    def wrong_account(origin,request,content):
+        assert request["method"]=="GET"
+        data=local(origin,request,content)
+        data["body"]=base64.b64encode(base64.b64decode(data["body"]).replace(
+            b"fixture@example.org",b"otherfixture@example.org")).decode()
+        return data
+    armed=[]
+    probe=dict(url=url,post=url,verify_url=url,inline=True,application="Engineer",
+               application_account="fixture@example.org",expected="Application received — Engineer",
+               values={"full_name":"Synthetic Applicant","email":"fixture@example.org"},pdf_field="resume",
+               pdf_bytes=base64.b64encode(pdf).decode(),pdf_sha256=hashlib.sha256(pdf).hexdigest())
+    try:original(h,probe,wrong_account,before_post=lambda:armed.append(True))
+    except w.site.HumanStep as step:assert step.kind=="manual"
+    else:raise AssertionError("Mismatched signed-in account")
+    assert not armed
+    print("PASS An approved address inside another account cannot arm the form")
+    print("PASS Chromium pauses before upload, restores the exact session and posts once after fresh approval")
 
 with tempfile.TemporaryDirectory() as d,patch.object(Path,"home",return_value=Path(d)),patch("socket.socket.connect",side_effect=AssertionError):
     check(Path(d))
