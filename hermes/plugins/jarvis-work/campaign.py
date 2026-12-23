@@ -47,8 +47,15 @@ def intent(c,anchor,body):
         return
     match=re.fullmatch(r"(?i)\s*(?:please )?(?:find and )?apply (?:to |for )?([1-9]\d{0,2}) (?:new |matching |more )?(?:jobs|employers|roles)(?: for me)?(?: using (?:my )?saved (?:profile|criteria))?[.!]?\s*",body)
     c.execute("DELETE FROM job_intents WHERE created<?",(time.time()-900,))
-    if match and scope(c):
-        c.execute("INSERT OR IGNORE INTO job_intents VALUES(?,?,?)",(anchor,int(match[1]),int(time.time())))
+    if not match:return
+    p=scope(c)
+    if not p:return
+    settings=json.loads(p["settings"])
+    if settings.get("selection") or settings.get("start_now") or settings["daily"]:return
+    amount=int(match[1])
+    if amount>settings["target"]:return
+    c.execute("INSERT OR IGNORE INTO job_intents VALUES(?,?,?)",(anchor,amount,int(time.time())))
+    return amount
 
 
 def scope(c):
@@ -464,7 +471,8 @@ def handle(w,a,anchor):
              ON q.task=i.task AND q.identity=i.identity AND q.answer IS NULL
              WHERE r.profile=? AND w.status IN ('running','waiting') AND i.stage IN ('question','review','connection') LIMIT 40""",(p["id"],))]
         msg=c.execute("SELECT * FROM job_intents WHERE anchor=? AND created>?",(anchor,time.time()-900)).fetchone()
-        if settings["daily"]:raise ValueError("Daily goal already active. Check job_status.")
+        if settings["daily"] or settings.get("selection") or settings.get("start_now"):
+            raise ValueError("This profile is limited to its original run. Check job_status.")
         if not msg or msg["amount"]!=a.get("target") or msg["amount"]>settings["target"]:
             raise ValueError("Use the count requested in the current owner message, within the saved limit.")
         existing=c.execute("SELECT task FROM job_runs WHERE anchor=?",(anchor,)).fetchone()
@@ -1282,6 +1290,52 @@ def responses(w):
         if coverage=="ok":
             c.execute("INSERT OR REPLACE INTO job_scans VALUES(?,?)",(w.key(account),now))
     return events,coverage
+
+
+def linked_request(w,chat,mid,text):
+    """Admit one explicit vacancy directive. No write authority is implied by saving a task."""
+    match=re.fullmatch(r"(?i)\s*(?:(?:please|can you|could you) )?apply(?: here| (?:to|for) (?:this|the)"
+                       r"(?: job| role| position| opening)?)?(?: (?:using|with) my (?:cv|resume))?"
+                       r"[.?!:]?\s+(https://[^\s?#]{1,212})\s*",text)
+    if not match:return
+    url=match[1]
+    route=workday_route(url)
+    if not route or w.SECRET.search(url) or chat!=w.owner():return
+    host=urlsplit(url).hostname
+    company=host.split(".")[0]
+    key=w.continuity.target(url)
+    with w.db() as c:
+        if w.continuity.seen(c,url):
+            return {"_quick":"status","text":"I have a record for this opening. I’ll leave it alone to avoid applying twice."}
+        # Reuse tasks made through the agent as well as direct requests. A
+        # research task about a role is not an application to it.
+        for row in c.execute("""SELECT w.id,p.links FROM work w JOIN plans p ON p.task=w.id
+            JOIN contracts a ON a.task=w.id WHERE w.origin='q' AND w.chat=? AND w.kind='watch'
+            AND w.status IN ('waiting','running','blocked') AND (w.expires IS NULL OR w.expires>?)
+            AND a.steps LIKE '%"web_form"%' AND p.links LIKE ?""",(chat,time.time(),"%"+host+"/%")):
+            links=json.loads(row["links"])
+            if not any(x["kind"]=="site" and w.continuity.target(x["id"])==key for x in links):continue
+            answer=w.conversation.task_status(c,chat,row["id"])
+            w.conversation.pointer(c,chat,mid,row["id"])
+            return {"_quick":"status","text":answer if answer and not w.SECRET.search(answer) else
+                    "I already have this application open. I haven’t started another one."}
+        # Concurrent aliases share a source even when both arrive before the
+        # first insert. An explicit new request after closure can start again.
+        prefix="vacancy:"+key+":"
+        generation=c.execute("SELECT count(*) FROM work WHERE origin='q' AND chat=? AND source LIKE ?",
+                             (chat,prefix+"%")).fetchone()[0]
+    # Track the same goal and proposal contract as a full-agent turn. The
+    # scheduler owns the read, the owner reviews any proposed submission.
+    saved=w.create("q",dict(title="Apply to "+company+" — "+route[1],
+        source_id=prefix+str(generation),instructions=text.strip(),
+        links=[dict(kind="site",id=url)],family="job_application",
+        steps=["web_form"],allow_proposals=["web_form"],
+        criteria=["Check the exact employer, requisition, prior submissions and matching CV.",
+                  "Keep missing facts and consent decisions with the owner.",
+                  "Only a verified receipt for this vacancy counts as submitted."]),
+        chat,mid)
+    with w.db() as c:w.conversation.pointer(c,chat,mid,saved["id"])
+    return {"_quick":"resume","action":"skip","reason":"Saved one application goal"}
 
 
 def displayed_roles(w,chat,mid,reply,text,index):

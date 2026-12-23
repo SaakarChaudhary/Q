@@ -47,3 +47,9 @@ Q retries temporary listing failures after one, five and fifteen minutes while t
 With a supported Workday vacancy URL, job_access checks the public account screen. It reports a fixed category such as human verification or a consent prompt. This check sends no forms and returns no field values. Missing employer metadata never authorizes a submission. The private Vault service handles registration for supported forms. Dynamic Workday sign-up and legal consent still require review.
 
 On a host with the isolated browser image installed, run `python3 -B test/q_ten_forms.py --mixed` to exercise 20 simulated receipts plus a held site and a replacement. The scenario supplies fixture listings and synthetic responses. It makes no requests to employers.
+
+## Short chat turns
+
+For an owner asking about a specific task, Q checks the current revision, actual approvals and pending verification records. A reply to an old message stays bound to that message. A named lookup requires a unique subject. Ambiguous questions and requests that combine a status check with another instruction stay with the full agent.
+
+A direct count such as “Apply to 20 jobs for me” starts a background search only with an approved reusable profile that covers the count. One-time and daily approvals cannot authorize another batch. A simple request with one supported Workday link creates a tracked application goal with a review step. Saving the request grants no account or submission permission. A reaction acknowledges queuing. A receipt confirms an action. More complex instructions stay with the full agent.

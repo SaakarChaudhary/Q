@@ -446,6 +446,29 @@ def incoming(event,gateway,**kwargs):
             result={"action":"skip","reason":"Private preview reply handled"}
             if message=="I’m sending it now." or profile=="confirmed":result["_quick"]="queued"
             return result
+    if (origin=="q" and plain and not event.reply_to_message_id and not getattr(raw,"quote",None)
+            and str(event.message_id).isdigit() and re.search(r"(?i)\bapply\b",event.text or "")):
+        # Parse only an unqualified count in this authenticated owner turn. A selected
+        # list, a one-time approval and a routine cannot become reusable permission.
+        mid=str(event.message_id)
+        if "https://" in event.text:
+            try:
+                linked=work.campaign.linked_request(work,owner,mid,event.text)
+            except (ValueError,OSError,sqlite3.Error):
+                return
+            if linked:return linked
+        with work.db() as c:
+            amount=work.campaign.intent(c,mid,event.text)
+        if amount:
+            try:
+                saved=work.campaign.handle(work,dict(action="job_start",target=amount),mid)
+            except (ValueError,OSError,sqlite3.Error):
+                return
+            with work.db() as c:
+                work.conversation.pointer(c,owner,mid,saved["id"])
+            if saved.get("duplicate"):
+                return {"_quick":"status","text":"I already have that search. I didn’t start another one."}
+            return {"_quick":"resume","action":"skip","reason":"Saved application goal"}
     if (origin=="q" and re.match(r"(?i)^\s*(?:please )?apply\b",event.text or "")
         and plain and (not event.reply_to_message_id or reply)):
         result=work.campaign.from_display(work,str(src.chat_id),str(event.message_id),reply,event.text,sent(origin))
@@ -459,11 +482,12 @@ def incoming(event,gateway,**kwargs):
                 work.conversation.observe(c,str(src.chat_id),event.message_id,event.reply_to_message_id,event.text or "",
                                           remember_words=plain and not work.SECRET.search(event.text or ""),
                                           partial=bool(getattr(raw,"quote",None)))
+            if plain and not event.reply_to_message_id and not getattr(raw,"quote",None):
+                answer=work.conversation.named_status(work,c,owner,event.message_id,event.text or "")
+                if answer:return {"_quick":"status","text":answer}
             if re.fullmatch(r"(?i)\s*(?:stop|pause|cancel) (?:my )?job (?:search|applications)[.!]?\s*",event.text or ""):
                 work.campaign.deactivate(c)
                 return {"action":"rewrite","text":"Saved job searches paused. Acknowledge briefly. No new dispatches."}
-            if not reply:
-                work.campaign.intent(c,str(event.message_id),event.text or "")
         if reply and origin=="q" and plain:
             body=(event.text or "").strip()
             if work.conversation.STATUS.fullmatch(body):

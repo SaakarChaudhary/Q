@@ -298,3 +298,45 @@ with tempfile.TemporaryDirectory() as tmp,patch.object(Path,'home',return_value=
   file.write_text('broken')
   assert 'couldn’t check' in receive(915,None,'Show my routines')['text']
   print('PASS Live activity combines owner schedules and current tasks, separates one-offs and reports missed delivery')
+
+ with patch("time.time",return_value=stamp):
+  with w.db() as c:
+   c.execute("UPDATE work SET title='Apply to Juniper in City',status='blocked',expires=? WHERE id='3'",(stamp+86400,))
+   c.execute("INSERT INTO site_pauses VALUES('3',1,'https://careers.example.org','challenge',0,?,NULL)",(stamp,))
+  assert 'verification' in receive(920,103,'any update?')['text']
+  assert 'verification' in receive(921,None,'Did you apply to Juniper?')['text']
+  assert view(921)[0]=='3'
+  assert 'verification' in receive(922,None,'Any update on my Juniper application?')['text']
+  assert 'Supplier comparison' in receive(923,None,'How is the supplier comparison going?')['text']
+  assert not receive(924,None,'Any update on Juniper and please email them?')
+  assert not receive(925,None,'Any update on Juniper Analytics?')
+  assert not receive(926,None,'Did you apply to City?')
+  with w.db() as c:
+   c.execute("UPDATE work SET title='Apply to Juniper in Paris' WHERE id='4'")
+  assert not receive(927,None,'Did you apply to Juniper?')
+  assert not receive(928,None,'Did you apply to Juniper in Paris and how about City?')
+  assert not receive(929,104,'Did you apply to Juniper?')
+  print("PASS Named and quoted task checks reuse live evidence without crossing subjects or swallowing instructions")
+
+  vacancy="https://orchard.wd3.myworkdayjobs.com/en-US/External/job/City/Data-Engineer_AP-67890"
+  with patch.object(plugin,"sent",return_value={}):
+   assert not receive(930,None,"Don't apply here "+vacancy)
+   assert not receive(931,None,"Apply here and remind me tomorrow "+vacancy)
+   assert not receive(932,None,"Apply here "+vacancy+" "+vacancy.replace("67890","67891"))
+   assert not receive(933,None,"Apply here "+vacancy+"?secret=value")
+   response=receive(934,None,"Please apply to this role with my CV. "+vacancy)
+   assert response and response["_quick"]=="resume",response
+   task=view(934)[0]
+   assert task
+   with w.db() as c:
+    row=c.execute("SELECT id,revision,goal FROM work WHERE id=?",(task,)).fetchone()
+    assert vacancy in row["goal"] and "my CV" in row["goal"]
+    assert w.outcomes.contract(c,task)["steps"]==["web_form"]
+    assert w.resume.pause(w,c,task,row["revision"],w.site.HumanStep(w.site.origin(vacancy),"challenge"),stamp)
+   response=receive(935,None,"Apply here "+vacancy+"/apply")
+   assert "verification" in response["text"] and view(935)[0]==task
+   with w.db() as c:
+    assert c.execute("SELECT count(*) FROM work WHERE kind='watch' AND goal LIKE '%AP-67890%'").fetchone()[0]==1
+    assert not c.execute("SELECT 1 FROM approvals WHERE task=?",(task,)).fetchone()
+    assert not c.execute("SELECT 1 FROM job_registrations WHERE task=?",(task,)).fetchone()
+   print("PASS A single linked request persists before the reaction and repeats bind to its hold with no new authority")

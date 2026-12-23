@@ -238,7 +238,52 @@ def status_line(c,chat,mid):
     if task=="stale":return "That update is out of date. Which version do you mean?"
     if task=="ambiguous":return "Which task do you mean?"
     if not task:return
-    row=c.execute("SELECT title,status,revision,kind FROM work WHERE id=?",(task,)).fetchone()
+    return task_status(c,chat,task)
+
+
+# A read-only status question must identify one subject. Never use the last
+# focused task as a substitute when the user explicitly names another one.
+NAMED=re.compile(r"(?:(?:any (?:news|updates?) (?:on|about)|(?:what(?:'s| is) (?:the )?)?status (?:of|on|for)|"
+                 r"how(?:'s| is)|what happened (?:to|with)|where are we (?:on|with)|"
+                 r"(?P<applied>did you apply (?:to|for))) (?:my |the |that )?)"
+                 r"(?P<subject>[\w' -]{2,100}?)(?: going| doing| yet)?[?!. ]*",re.I)
+
+
+def named_status(w,c,chat,mid,text):
+    match=NAMED.fullmatch(text.strip().replace("’","'"))
+    if not match:return
+    subject=match["subject"].casefold().strip()
+    if re.search(r"\b(and|or|but|then|also|stop|send|cancel|apply|pause|resume|change|remind)\b",subject):return
+    application=bool(match["applied"] or re.search(r"\bapplication\b",subject))
+    subject=re.sub(r"\s+(?:job )?application$","",subject).strip()
+    if len(subject)<3 or subject in ("it","that","this","job","application","role","task","work","project","search","email"):return
+    candidates=[]
+    for row in c.execute("""SELECT id,title,kind FROM work WHERE origin='q' AND chat=?
+            AND kind IN ('watch','action','reminder') AND status!='cancelled'""",(chat,)):
+        title=row["title"].casefold().replace("’","'")
+        if application and not re.search(r"\b(?:apply|applications?)\b",title):continue
+        # Exact title or the leading named subject after a task verb. Incidental
+        # words such as a city inside another task do not select that task.
+        topic=re.sub(r"^(?:apply (?:to|for)|(?:job )?application (?:to|for)|compare|review|track|research|check) ","",title)
+        if title==subject or topic==subject or topic.startswith((subject+" ",subject+":")):
+            candidates.append(row["id"])
+            if len(candidates)>1:return
+    if not candidates:return
+    task=candidates[0]
+    if application and c.execute("SELECT 1 FROM work WHERE id=? AND status='completed'",(task,)).fetchone():
+        verified=c.execute("""SELECT 1 FROM approvals a JOIN work w ON w.id=a.task AND w.revision=a.revision
+            WHERE a.task=? AND a.state='verified' AND a.receipt IS NOT NULL""",(task,)).fetchone()
+        if not verified:return
+    answer=task_status(c,chat,task)
+    if answer and not w.SECRET.search(answer):
+        pointer(c,chat,mid,task)
+        return answer
+
+
+def task_status(c,chat,task):
+    row=c.execute("""SELECT title,status,revision,kind,expires FROM work
+        WHERE id=? AND chat=? AND origin='q' AND status!='cancelled'""",(task,chat)).fetchone()
+    if not row:return
     goal=c.execute("SELECT target,unit FROM goals WHERE task=?",(task,)).fetchone()
     if goal:
         n=c.execute("SELECT count(*) FROM goal_items WHERE task=? AND stage='confirmed'",(task,)).fetchone()[0]
@@ -258,6 +303,17 @@ def status_line(c,chat,mid):
         if state[0]=="accepted":return "It was accepted for sending. Delivery is still unconfirmed."
         if state[0]=="verified" and state[1] and row["status"]=="waiting":
             return f"The last step for “{name}” went through. I’m still tracking it."
+    if row["status"]=="blocked" and (not row["expires"] or row["expires"]>time.time()):
+        pause=c.execute("""SELECT reason FROM site_pauses
+            WHERE task=? AND revision=? AND resumed IS NULL LIMIT 1""",(task,row["revision"])).fetchone()
+        if pause and pause["reason"] in ("challenge","login"):
+            need="verification" if pause["reason"]=="challenge" else "sign-in"
+            answer=f"“{name}” is waiting for {need} in Connect Q."
+            if not state and not c.execute("SELECT 1 FROM job_writes WHERE task=?",(task,)).fetchone() and re.search(
+                    r"(?i)\b(?:apply|application)\b",name):
+                label=re.sub(r"(?i)^apply (?:to|for) ","",name)
+                answer=f"I still need {need} in Connect Q for {label}. No submission confirmed yet."
+            return answer
     if row["status"]=="running":return f"I’m working on “{name}” now."
     if row["status"]=="completed":return f"“{name}” is done."
     if row["status"]=="waiting":return f"“{name}” is still open."

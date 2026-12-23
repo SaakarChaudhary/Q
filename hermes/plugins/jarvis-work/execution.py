@@ -273,11 +273,21 @@ def feedback(tool_name,args,result,status):
     failed=(status in ("error","failed") or data.get("error") or data.get("ok") is False
             or data.get("successful") is False or data.get("unavailable") or data.get("partial")
             or data.get("truncated"))
-    if not failed:
-        return
     name=tool_name.casefold()
     if name=="jarvis_work":
         name=str(args.get("action","")).casefold()
+        if (name in ("create","start_goal") and not failed and data.get("found") and data.get("id")
+                and data.get("dispatch") in ("queued","running","waiting")):
+            hint=("The background worker owns this exact goal now. Don’t repeat its tools or wait for its result. "
+                  "Finish any separate requests in this turn. Acknowledge the saved task briefly without claiming completion.")
+            return json.dumps(dict(data,q_recovery=hint),ensure_ascii=False)
+        if (name in ("public_page","site_read","job_access") and
+                (data.get("gate")=="challenge" or data.get("account_screen")=="challenge")):
+            hint=("This site requires human verification. Do not retry this site through another tool or URL. "
+                  "Retain the existing task, continue independent work and give one short update only if needed.")
+            return json.dumps(dict(data,q_recovery=hint),ensure_ascii=False)
+    if not failed:
+        return
     if name in ("tool_call","mcp_call") or "multi_execute" in name:
         # A batch can include writes. Resolve each result before considering further work.
         hint="Inspect the result of each call. Keep successful items. Check any uncertain write at its destination. Never repeat the batch."

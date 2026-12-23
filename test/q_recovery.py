@@ -34,6 +34,15 @@ def exercise(tmp):
     assert partial["items"]==[1] and "smaller pages" in partial["q_recovery"]
     assert "Never retry" in hint("send_email",{"error":"timeout"})
     assert "Never repeat the batch" in hint("tool_call",{"error":"partial"})
+    def feedback(action,data):
+        return json.loads(mod.recovery_hint(tool_name="jarvis_work",args={"action":action},result=json.dumps(data)))["q_recovery"]
+    assert "Do not retry" in feedback("public_page",{"unavailable":True,"gate":"challenge"})
+    assert "Do not retry" in feedback("job_access",{"account_screen":"challenge","read_only":True})
+    assert "another supported read" in feedback("site_read",{"unavailable":True})
+    assert "background" in feedback("start_goal",{"id":"one","dispatch":"queued","found":True})
+    assert "background" in feedback("create",{"id":"one","duplicate":True,"dispatch":"running","found":True})
+    assert "background" not in feedback("create",{"error":"missing owner"})
+    print("PASS The chat hands queued goals to the worker and distinguishes verification from a temporary read failure")
     with patch.object(mod,"identity",side_effect=ValueError):
         assert hint("mail_search",{"partial":True}) is None
     print("PASS Direct chat preserves partial reads and distinguishes uncertain writes and mixed batches")

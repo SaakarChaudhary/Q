@@ -28,10 +28,24 @@ def exercise(tmp,mixed):
     with patch.object(w.connected,"mailbox",return_value=(None,"fixture")):
         offer=json.loads(plugin.handle(dict(action="job_profile",target=target,account="fixture@gmail.com",
             name="Fictional Candidate",resume="uploaded",roles=["Data Engineer"],locations=["Example City"],
-            forms=True,domains=list(firms),min_lpa=15,max_lpa=20,start_now=True)))
+            forms=True,domains=list(firms),min_lpa=15,max_lpa=20,start_now=not mixed)))
     with w.db() as c:
         assert w.operations.confirm(w,c,"q",offer["show_exactly"],"43","approve")
     w.operations.process(w)
+    if mixed:
+        src=Obj(platform=Obj(value="telegram"),chat_type="dm",chat_id="777",user_id="777",profile="q",is_bot=False)
+        gw=Obj(_is_user_authorized_for_source=lambda *a,**kw:True)
+        def ask(mid,text):
+            event=Obj(source=src,internal=False,message_id=str(mid),reply_to_message_id=None,
+                      reply_to_is_own_message=False,text=text)
+            return plugin.incoming(event,gw)
+        with patch.object(plugin,"sent",return_value={}):
+            assert not ask(49,"If I ask you to apply to 20 jobs for me, what happens?")
+            assert not ask(50,"Apply to 20 jobs except Example3")
+            assert not ask(51,"Apply to 21 jobs for me")
+            result=ask(52,"Apply to 20 jobs for me")
+            assert result and result["_quick"]=="resume",result
+            assert ask(53,"Please apply to 20 jobs for me")["_quick"]=="status"
     w.campaign.start_scheduled(w)
     with w.db() as c:
         runs=c.execute("select task from job_runs").fetchall()
