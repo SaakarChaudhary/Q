@@ -891,6 +891,31 @@ def warm_client(w):
     Thread(target=context.run,args=(prepare,),name="q-client-setup",daemon=True).start()
 
 
+def supported_answer(question,reply,items):
+    """Require one scoped record to support the short answer, including numbers."""
+    def facts(text):
+        return set(re.findall(r"[^\W_]+",text.casefold()))-_IGNORE-{
+            "a","an","it","is","he","she","her","him","his","in","at","of","on","as","by","to",
+            "we","i","my","you","your","our","us","they","their","or","s","the","be","been",
+            "mentioned","earlier","said","previously","again","remember","called","named"}
+    asked=facts(question)
+    claimed=facts(reply)
+    if not claimed:return False
+    # For a pronoun, don't go fishing through lower-ranked records for
+    # a different subject with an answer to the same kind of question.
+    if re.search(r"(?i)\b(?:he|she|it|his|her|their|they|that|this)\b",question):
+        items=items[:1]
+    for item in items:
+        source=item.get("source","")
+        body=item.get("text","")
+        answer=prior_answer(source,body) if source in ("past chat","past answer") else body
+        if not answer or not claimed<=facts(answer):continue
+        if asked and not asked<=facts(body):continue
+        if re.search(r"(?i)\b(?:corrected|incorrect|actually|instead|superseded|unconfirmed)\b",answer):continue
+        return True
+    return False
+
+
 def small_answer(w,text,items,*,recap=False):
     model=model_settings(w)
     if not model:return
@@ -916,6 +941,8 @@ def small_answer(w,text,items,*,recap=False):
             if not any(a-b and b-a for i,a in enumerate(supported) for b in supported[i+1:]):return
         if re.search(r"(?i)\b(?:sent|applied|submitted|approved|scheduled|cancelled|paid|booked|completed|contacted)\b",result):return
         if set(re.findall(r"\d+",result))-set(re.findall(r"\d+"," ".join(items))):return
+    elif not supported_answer(text,result,items):
+        return
     if (safe(w,result) and len(result)<=480 and not re.search(r'(?i)\bPASS\b|https?://|\[SILENT\]',result)
             and response.choices[0].finish_reason!='length'):
         return result

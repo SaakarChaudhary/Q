@@ -190,6 +190,16 @@ with tempfile.TemporaryDirectory() as folder, patch.object(Path, 'home',return_v
     client=Obj(call_llm=Mock())
     with patch.dict(sys.modules,{"agent.auxiliary_client":client}),patch.object(r,"model_settings",
             return_value=dict(provider="openai-codex",default="fixture")):
+        records_for_person=[dict(source="past chat",text="User: Who is Soren Vale? / Q: Soren Vale was born on 11 June 1970."),
+                            dict(source="previous Telegram reply",text="Ava was born in Wellington in 1972.")]
+        for result in ("He was born in Quebec.","He was born in wellington.","He was born on 12 June 1970."):
+            client.call_llm.return_value=completion(result)
+            assert not r.small_answer(w,"Where was Soren Vale born?",records_for_person)
+        client.call_llm.return_value=completion("He was born in Quebec.")
+        assert not r.small_answer(w,"Where was he born?",records_for_person)
+        records_for_person[0]["text"]+=" His birthplace was Quebec."
+        assert r.small_answer(w,"Where was Soren Vale born?",records_for_person)
+        print("PASS An unsupported fact or another subject's detail cannot be supplied from fast memory")
         for bad in ("PASS","Aurora had skylights.","I booked Cedar and Aurora.",
                     "Aurora had skylights. Cedar had 70 rooms."):
             client.call_llm.return_value=completion(bad)
