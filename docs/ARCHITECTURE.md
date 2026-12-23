@@ -81,3 +81,9 @@ Explicit city and remote-country alternatives narrow these public reads. The ran
 On Hermes installations with the shared session queue, Q keeps private owner replies and standalone questions separate before the adapter groups rapid messages. The same Hermes authorization and delivery path handles each message. Ordinary text fragments keep the default debounce. Legacy adapters retain their original behavior.
 
 Run `python3 -B test/q_threads.py --hermes` in the Hermes environment to exercise simultaneous replies to different earlier messages with the native burst handler and a simulated transport.
+
+## Incoming confirmation checks
+
+Q reopens a candidate acknowledgement through the selected mailbox before closing a tracked application. It checks the message ID, sender, recipient when supplied, timestamp and content. It leaves ambiguous or truncated records unresolved. A positive preview cannot override a refusal in the reopened message.
+
+For counted submissions, the mailbox and listing must match a recorded attempt. Form receipts also have to identify the approved role. A matched delayed email closes that attempt and cancels any further browser receipt check in the same transaction. A read-only request to monitor existing receipts can still observe externally submitted applications.

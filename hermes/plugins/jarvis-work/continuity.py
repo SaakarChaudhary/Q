@@ -355,6 +355,14 @@ def replies(w):
                         # Require delivery to the chosen inbox; never count an unrelated acknowledgement.
                         if not re.search(r"(?i)received your application|application (?:has been |was )?received",
                                          w.campaign.preview_text(m)+" "+topic):continue
+                        try:
+                            record=w.campaign.read_receipt(w,mail,acct,account,m["messageId"])
+                        except (ValueError,TypeError,IndexError,KeyError,RuntimeError,OSError):
+                            coverage="partial"
+                            continue
+                        if not record:continue
+                        sender,subject,received,_=record
+                        if sender!=address or subject_key(subject)!=topic or int(received)!=stamp:continue
                     with w.db() as c:
                         if not c.execute("""SELECT 1 FROM work WHERE id=? AND revision=? AND status!='cancelled'""",
                                          (x["task"],x["revision"])).fetchone():continue

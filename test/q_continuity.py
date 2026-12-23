@@ -167,9 +167,22 @@ def exercise(root):
                subject="Re: Application for Engineer",preview="We received your application.")
     assert w.campaign.response_kind(dict(reply,preview="Application received? No. Submission failed."))!="acknowledgement"
     mail.run.return_value={"messages":[reply]}
-    with patch.object(w.connected,'mailbox',return_value=(mail,'acct')):
+    full=dict(reply,to="owner@example.org",messageText="We received your application.")
+    with patch.object(w.connected,'mailbox',return_value=(mail,'acct')),patch.object(w.connected,"read") as reread:
+        for wrong in (dict(full,sender="other@company.example"),dict(full,to="second@example.org"),
+                      dict(full,messageId="changed"),dict(full,labelIds=["TRASH"]),dict(full,truncated=True),
+                      dict(full,subject="Re: Another position"),
+                      dict(full,messageText="We received your application. We decided not to move forward.")):
+            reread.return_value=[wrong]
+            assert not w.continuity.replies(w)[0]
+            assert call("goal_status",id=a["task"])["status"]=="waiting"
+        reread.side_effect=TimeoutError()
+        assert w.continuity.replies(w)==({},"partial")
+        reread.side_effect=None
+        reread.return_value=[full]
         assert len(w.continuity.replies(w)[0])==1
         assert not w.continuity.replies(w)[0]
+    print("PASS A positive inbox snippet requires an independent matching provider record before closing an application")
     assert call("goal_status",id=a["task"])["status"]=="completed"
     assert call("job_status")["tracked"][0]["acknowledged"]
     with w.db() as c:assert w.continuity.seen(c,url+"/apply")
@@ -266,5 +279,10 @@ def structured_mail():
     small=connected.compact(msg)[0]
     assert campaign.response_kind(small)=='acknowledgement' and isinstance(small['preview'],str)
     assert campaign.response_kind(dict(msg,messageText='Submission failed.'))!='acknowledgement'
+    long_reply=dict(msg,messageText="We received your application."+" "*1700+"We will not move forward.")
+    assert connected.compact(long_reply)[0]["truncated"]
+    complete=connected.compact(long_reply,full_message=True)[0]
+    assert not complete["truncated"] and not campaign.acknowledgement(complete["messageText"])
+    assert connected.compact(dict(msg,messageText="a"*24001),full_message=True)[0]["truncated"]
     print('PASS Structured and reopened mail agree, and contradictory mail never counts')
 structured_mail()

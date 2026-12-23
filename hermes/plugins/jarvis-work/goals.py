@@ -164,19 +164,39 @@ def receipt_domain(row):
     return site
 
 
+def tracks_dispatch(c,task):
+    """A submission goal must not acquire credit from an unrelated monitored receipt."""
+    return c.execute("""SELECT 1 FROM job_runs WHERE task=?
+        UNION ALL SELECT 1 FROM goal_attempts WHERE task=?
+        UNION ALL SELECT 1 FROM autonomy a,json_each(a.actions) x
+            WHERE a.task=? AND x.value IN ('email','web_form')
+        LIMIT 1""",(task,task,task)).fetchone() is not None
+
+
+def matches_role(body,title):
+    """A title must fill the role phrase. 'Analyst' is not 'Senior Analyst' or 'Analyst II'."""
+    if not title:return False
+    phrase=r"\s+".join(map(re.escape,title.split()))
+    return bool(phrase and re.search(
+        r"(?:^|[:|–—-]\s*|\b(?:for|to|role of|position of|as)\s+(?:the\s+|an?\s+)?)"
+        r"[\"'“‘]?"+phrase+r"[\"'”’]?(?=\s*(?:$|[.,;:!?|()]|\b(?:role|position|at|with|job|opening)\b))",
+        body,re.I|re.M))
+
+
 def proof(w,job,result):
     """Re-read the actual provider record. Never accept a model's receipt list as proof."""
-    from email.utils import parseaddr
     g=job["details"]["quantity"]
     if g["metric"]!="applications":
         return []
     with w.db() as c:
-        scoped=c.execute("SELECT 1 FROM job_runs WHERE task=?",(job["id"],)).fetchone()
-        attempts={r["identity"]:r for r in c.execute("""SELECT i.identity,i.source,t.stamp,
+        scoped=tracks_dispatch(c,job["id"])
+        attempts={r["identity"]:r for r in c.execute("""SELECT i.identity,i.label,i.source,t.stamp,
             json_extract(a.payload,'$.title') role,json_extract(a.payload,'$.action') action,
             json_extract(a.payload,'$.account') account,json_extract(a.payload,'$.to') recipient FROM goal_attempts t
             JOIN approvals a ON a.id=t.approval JOIN goal_items i ON i.task=t.task AND i.identity=t.identity
-            WHERE t.task=? AND i.stage IN ('submitted','uncertain')""",(job["id"],))}
+            JOIN work current ON current.id=t.task AND current.revision=a.revision
+            WHERE t.task=? AND a.task=t.task AND t.state=i.stage AND i.stage IN ('submitted','uncertain')
+            AND current.status IN ('running','waiting')""",(job["id"],))}
     records=[]
     boxes={}
     timeout=time.monotonic()+200
@@ -188,22 +208,20 @@ def proof(w,job,result):
             attempted=attempts.get(identity(item["label"]))
             if scoped and (not attempted or attempted["source"]!=item["source"] or attempted["account"]!=account):
                 continue
+            if attempted:item=dict(item,label=attempted["label"])
             if account not in boxes:
                 boxes[account]=w.connected.mailbox(account)
             mid=item["message_id"]
-            msg=w.connected.read(*boxes[account],mid,False)[0]
-            sender=parseaddr(msg["sender"])[1].split("@")[-1].lower()
+            receipt=w.campaign.read_receipt(w,*boxes[account],account,mid)
+            if not receipt:continue
+            address,_,when,body=receipt
+            sender=address.rpartition("@")[2]
             domain=receipt_domain(attempted) if attempted else (urlsplit(item["source"]).hostname or "").lower().removeprefix("www.")
-            when=datetime.fromisoformat(msg["messageTimestamp"].replace("Z","+00:00")).timestamp()
-            body=msg["subject"]+" "+msg["messageText"]
-            if (msg["messageId"]!=mid or (attempted and when<attempted["stamp"]) or set(msg["labelIds"]) & {"SENT","DRAFT","SPAM","TRASH"}
-                or not job["details"]["quantity"]["started"]<=when<=job["expires"]
+            if ((attempted and when<attempted["stamp"]) or not g["started"]<=when<=job["expires"]
                 or not domain or "." not in domain or not (sender==domain or sender.endswith("."+domain))
-                or not re.search(r"(?<!\w)"+re.escape(item["label"])+r"(?!\w)",body,re.I)
-                or not w.campaign.acknowledgement(body)):
+                or not re.search(r"(?<!\w)"+re.escape(item["label"])+r"(?!\w)",body,re.I)):
                 continue
-            if attempted and attempted["action"]=="job_portal" and (
-                    not attempted["role"] or not re.search(r"(?<!\w)"+re.escape(attempted["role"])+r"(?!\w)",body,re.I)):
+            if attempted and attempted["action"] in ("job_portal","web_form") and not matches_role(body,attempted["role"]):
                 continue
             records.append((item,"gmail:"+mid))
         except (IndexError,KeyError,TypeError,AttributeError,ValueError,OSError,RuntimeError):
@@ -219,9 +237,9 @@ def progress(c,w,row,result,proofs,now,decision=None):
     expired=now>=row["expires"]
     count=before["confirmed"]
     if not expired:
+        scoped=tracks_dispatch(c,task) if proofs else False
         for item,receipt in proofs:
-            if c.execute("SELECT 1 FROM goal_items WHERE task!=? AND receipt=?",(task,receipt)).fetchone() and c.execute(
-                    "SELECT 1 FROM job_runs WHERE task=?",(task,)).fetchone():
+            if scoped and c.execute("SELECT 1 FROM goal_items WHERE task!=? AND receipt=?",(task,receipt)).fetchone():
                 continue
             if count>=g["target"]:
                 break
@@ -233,11 +251,13 @@ def progress(c,w,row,result,proofs,now,decision=None):
                 if receipt.startswith("gmail:"):
                     resolved=c.execute("""UPDATE approvals SET state='verified',receipt=?,changed=?
                         WHERE task=? AND revision=? AND state='uncertain'
-                        AND json_extract(payload,'$.action')='job_portal'
+                        AND json_extract(payload,'$.action') IN ('job_portal','web_form')
                         AND id IN (SELECT approval FROM goal_attempts WHERE task=? AND identity=? AND state='uncertain')
                         RETURNING id""",(receipt,now,task,row["revision"],task,identity(item["label"]))).fetchone()
+                    c.execute("""UPDATE goal_attempts SET state='confirmed'
+                        WHERE task=? AND identity=? AND state IN ('submitted','uncertain')""",
+                        (task,identity(item["label"])))
                     if resolved:
-                        c.execute("UPDATE goal_attempts SET state='confirmed' WHERE approval=?",(resolved[0],))
                         c.execute("UPDATE site_checks SET due=NULL WHERE approval=?",(resolved[0],))
                 count+=1
         for item in w.shortlist.harvest(c,w,row,result,candidates(w,result)):
@@ -399,7 +419,7 @@ def reserve(c,row,now):
 
 def settle(c,w,row,state,ref,now):
     attempt=c.execute("SELECT * FROM goal_attempts WHERE approval=?",(row["id"],)).fetchone()
-    if not attempt:
+    if not attempt or attempt["state"]=="confirmed":
         return
     task=attempt["task"]
     g=get(c,task)

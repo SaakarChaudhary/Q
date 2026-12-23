@@ -253,6 +253,59 @@ def exercise(root):
         assert state(task)["status"]=="completed"
         print("PASS Two owner-approved upload forms bind exact employers and CV, count distinct receipts and never repeat")
 
+        manual=make("Late form receipt",1,allow_proposals=["web_form"])
+        finish(w.claim(manual),[candidate(67)])
+        job=advance(manual)
+        approve={"plan":{"step":"propose","proposal":proposal(67)}}
+        w.planner.prepare(w,job,approve)
+        finish(job)
+        previews=[]
+        w.planner.deliver_previews(w,lambda body:previews.append(body) or "770")
+        with w.db() as c:
+            assert w.operations.confirm(w,c,"q",previews[0],"770","approve")
+        with patch.object(w.site,"run",side_effect=w.site.Uncertain()) as website:
+            w.operations.process(w)
+            w.operations.process(w)
+            assert website.call_count==1
+        assert state(manual)["quantity"]["confirmed"]==0
+        now[0]+=300
+        q,w=restart()
+        row=state(manual)
+        resumed=dict(id=manual,expires=w.timestamp(row["expires"]),details=dict(quantity=row["quantity"]))
+        item=candidate(67,account="fixture@example.org",message_id="delayed-receipt")
+        msg=dict(messageId=item["message_id"],labelIds=["INBOX"],sender="hr@firm67.example",
+                 messageTimestamp=datetime.fromtimestamp(now[0],timezone.utc).isoformat(),
+                 subject="Application received",messageText="Thanks for applying to Firm 67 for Analyst.")
+        with patch.object(w.connected,"mailbox",return_value=(None,"fixture")),patch.object(w.connected,"read") as read:
+            read.return_value=[msg]
+            for wrong in (dict(item,account="different@example.org"),dict(item,source=item["source"]+"/different"),
+                          dict(item,label="Firm 68")):
+                assert not w.goals.proof(w,resumed,dict(items=[wrong])),wrong
+            read.assert_not_called()
+            for wrong in (dict(msg,messageText="Thanks for applying to Firm 67 for Designer."),
+                          dict(msg,messageText="Thanks for applying to Firm 67 for Senior Analyst."),
+                          dict(msg,messageText="Thanks for applying to Firm 67 for Analyst II."),
+                          dict(msg,messageText="Thanks for applying to Firm 67 for Analyst. We won’t be moving forward."),
+                          dict(msg,messageText="Thanks for applying to Firm 67 for Analyst. Submission was not successful."),
+                          dict(msg,sender="hr@firm67.example.invalid"),dict(msg,labelIds=["SENT"])):
+                read.return_value=[wrong]
+                assert not w.goals.proof(w,resumed,dict(items=[item])),wrong
+            read.return_value=[msg]
+            proofs=w.goals.proof(w,resumed,dict(items=[item]))
+            assert len(proofs)==1
+            with w.db() as c:
+                active=c.execute("SELECT * FROM work WHERE id=?",(manual,)).fetchone()
+                w.goals.progress(c,w,active,{},proofs,now[0])
+                status=c.execute("""SELECT a.state,a.receipt,t.state,s.due FROM approvals a JOIN goal_attempts t
+                    ON a.id=t.approval JOIN site_checks s ON s.approval=a.id WHERE a.task=?""",(manual,)).fetchone()
+                assert tuple(status)==("verified","gmail:delayed-receipt","confirmed",None),tuple(status)
+            assert state(manual)["status"]=="completed" and state(manual)["quantity"]["confirmed"]==1
+            assert not w.goals.proof(w,resumed,dict(items=[item]))
+        with patch.object(w.site,"run",side_effect=AssertionError):
+            w.resume.reconcile(w)
+            w.operations.process(w)
+        print("PASS A delayed receipt after restart must match the approved form, employer, role and mailbox and settles once")
+
 
 if __name__=="__main__":
     with tempfile.TemporaryDirectory() as tmp,patch.object(Path,"home",return_value=Path(tmp)), \

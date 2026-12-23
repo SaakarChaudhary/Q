@@ -96,7 +96,7 @@ def preview_address(account):
     return client.address(acct)
 
 
-def compact(data):
+def compact(data,full_message=False):
     keys=["labelIds","messageId","messageTimestamp","threadId","sender","subject","to","messageText"]
     rows=data.get("messages",[data])
     if not rows or data.get("nextPageToken"):
@@ -110,7 +110,9 @@ def compact(data):
         preview=m.get("preview")
         if isinstance(preview,dict):preview=preview.get("body")
         return preview[:700] if isinstance(preview,str) else ""
-    return [dict({k:(m.get(k) or "")[:1400] for k in keys},preview=snippet(m),
+    limit=24000 if full_message else 1400
+    return [dict({k:(m.get(k) or "")[:limit if k=="messageText" else 1400] for k in keys},
+                 truncated=len(m.get("messageText") or "")>limit,preview=snippet(m),
                  attachments=list(files(m.get("payload") or {}))[:20]) for m in rows[-5:]]
 
 
@@ -123,12 +125,12 @@ def read(mail,acct,ident,thread=True):
     if not item.get("successful"):
         raise ValueError("Mail read unavailable")
     if "data" in item:
-        return compact(item["data"])
+        return compact(item["data"],full_message=not thread)
     path=result["remote_file_info"]["file_path"]
     if not re.fullmatch(r"/mnt/files/mex/[A-Za-z0-9_.-]+\.json",path):
         raise ValueError("Unexpected export path")
     code=("import json\n"+inspect.getsource(compact)+f"\nwith open({path!r}) as f: data=json.load(f)['results'][0]['response']['data']\n"
-          +"print(json.dumps(compact(data)))")
+          +f"print(json.dumps(compact(data,full_message={not thread})))")
     out=mail.call("COMPOSIO_REMOTE_WORKBENCH",dict(code_to_execute=code,session_id=mail.session))
     return json.loads(out["data"]["stdout"])
 

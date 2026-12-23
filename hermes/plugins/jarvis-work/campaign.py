@@ -1308,9 +1308,19 @@ def submit(w,row,payload):
     return "verified",w.key(spec["verify_url"],spec["expected"],payload["employer"]),""
 
 
+_REJECTED=re.compile(
+    r"\b(?:not (?:be )?(?:mov(?:e|ing)|go|going|proceed|proceeding) (?:forward|ahead)|not proceeding|"
+    r"(?:cannot|can['’]t|won['’]t|unable to|decided not to) (?:be )?(?:mov(?:e|ing)|go|proceed|progress|advance|continue|pursue)|"
+    r"regret to (?:inform|let)|not (?:been )?(?:selected|shortlisted|successful)|"
+    r"other candidates|position (?:has been |was )?filled|submission (?:was |is )?unsuccessful)\b",re.I)
+
+
 def acknowledgement(text):
     """A question, failure or rejection cannot serve as a delivery receipt."""
-    if re.search(r"\b(?:failed|unsuccessful|declined|rejected|invalid|nothing was saved|"
+    if _REJECTED.search(text) or re.search(
+                 r"\b(?:(?:haven['’]t|hasn['’]t|never|not) (?:yet )?(?:been )?(?:received|submitted|accepted)|"
+                 r"could(?:n['’]t| not) be (?:saved|processed|submitted)|incomplete application|"
+                 r"failed|unsuccessful|declined|rejected|invalid|nothing was saved|"
                  r"unable to (?:submit|process)|not (?:been |yet )?(?:received|accepted|submitted|saved)|"
                  r"regret to inform|not moving forward|not (?:been )?selected|undeliverable|"
                  r"delivery failed|try again|could not (?:submit|process))\b",text,re.I):
@@ -1319,6 +1329,33 @@ def acknowledgement(text):
                          r"application (?:was |has been )?received)\b",line,re.I)
                and "?" not in line and not re.search(r"\b(?:if|whether|how to)\b",line,re.I)
                for line in re.split(r"[\n.!]+",text))
+
+
+def read_receipt(w,mail,acct,account,mid):
+    """Retrieve an inbound message from the selected mailbox. Keep the body out of the ledger."""
+    from email.utils import getaddresses,parseaddr
+    messages=w.connected.read(mail,acct,mid,False)
+    if len(messages)!=1:return
+    message=messages[0]
+    if (message.get("messageId")!=mid or message.get("truncated") or w.connected.sensitive_notice(message)
+            or set(message["labelIds"]) & {"SENT","DRAFT","SPAM","TRASH"}):return
+    address=parseaddr(message["sender"])[1].casefold()
+    if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+",address):return
+    recipients=message.get("to")
+    if recipients:
+        recipients=recipients if isinstance(recipients,list) else [recipients]
+        if account.casefold() not in {email.casefold() for _,email in getaddresses(recipients)}:return
+    stamp=datetime.fromisoformat(message["messageTimestamp"].replace("Z","+00:00"))
+    if not stamp.tzinfo or stamp.timestamp()>time.time():return
+    text=message.get("messageText") or ""
+    if not text.strip():return
+    text=re.sub(r"(?is)<(style|script|head|blockquote)\b[^>]*>.*?</\1>"," ",text)
+    text=html.unescape(re.sub(r"(?s)<[^>]+>"," ",text))
+    text=re.split(r"(?im)^\s*(?:>+|on .{1,180} wrote:|[- ]*original message[- ]*)",text)[0]
+    subject=message["subject"]
+    body=subject+"\n"+" ".join(text.split())
+    if not acknowledgement(body):return
+    return address,subject,stamp.timestamp(),body
 
 
 def preview_text(message):
@@ -1331,7 +1368,7 @@ def response_kind(message):
     """Classify an inbound lead for review. Never use these hints as application proof."""
     text="\n".join((str(message.get("subject") or ""),preview_text(message),
                     str(message.get("messageText") or "")[:1400])).casefold()
-    if re.search(r"not moving forward|regret to inform|not (?:been )?selected|other candidates|not proceeding",text):
+    if _REJECTED.search(text):
         return "rejection"
     if re.search(r"undeliverable|delivery status notification|delivery failed",text):
         return "bounce"
