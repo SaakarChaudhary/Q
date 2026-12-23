@@ -183,3 +183,84 @@ with tempfile.TemporaryDirectory() as d, patch.object(Path,"home",return_value=P
             assert c.execute("SELECT passes FROM goals WHERE task=?",(second,)).fetchone()[0]==1
         assert probe.call_count and all(a.args[0]=="https://api.lever.co" for a in probe.call_args_list)
     print("PASS Idle search refreshes expired feeds only for a live goal and respects provider holds")
+
+    # A large feed must progress across timer turns. A temporary interruption
+    # cannot drop another page of live jobs or fabricate salary information.
+    from urllib.parse import urlsplit,parse_qs
+    board="wideboard"
+    def post(i):
+        key="00000000-0000-4000-a000-"+str(i).zfill(12)
+        return dict(text="Data Engineer",hostedUrl="https://jobs.lever.co/"+board+"/"+key,
+                    categories={"location":"Mumbai"},descriptionPlain="A public role requiring 4 years of experience.",
+                    lists=[dict(text="Compensation",content="<p>₹16–18 LPA</p>" if i==26 else "Not disclosed.")])
+    with w.db() as c:
+        c.execute("DELETE FROM public_boards")
+        c.execute("DELETE FROM public_roles")
+    w.discovery.observe(w,[post(1)["hostedUrl"]])
+    def page(jobs):
+        return dict(status=200,headers={"content-type":"application/json"},body=base64.b64encode(json.dumps(jobs).encode()).decode())
+    reads=[]
+    def feed(origin,req,body):
+        assert origin=="https://api.lever.co" and req["method"]=="GET" and not req["headers"] and not body
+        parts=urlsplit(req["url"])
+        assert parts.path=="/v0/postings/wideboard"
+        params=parse_qs(parts.query)
+        size,skip=int(params["limit"][0]),int(params.get("skip",["0"])[0])
+        reads.append((skip,size))
+        if len(reads)==2:raise TimeoutError()
+        return page([post(i) for i in range(skip,min(skip+size,29))])
+    def due():
+        with w.db(readonly=True) as c:
+            return c.execute("SELECT due FROM public_boards WHERE tenant=?",(board,)).fetchone()[0]
+    def lookup(at):
+        return w.discovery.search(w,"Data engineer Mumbai",now=at,inspect=True)
+    with patch.object(w.site,"request",side_effect=feed):
+        first=lookup(now+930)
+        assert reads==[(0,25)] and len(first["leads"])==12 and first["coverage"]=={"partial":1},reads
+        assert all(x.get("experience_mentions")==["4 years"] for x in first["leads"])
+        assert not any(x.get("salary") or x.get("pay_mentions") for x in first["leads"])
+        interrupted=lookup(due())
+        assert len(interrupted["leads"])==12 and reads[-1]==(25,25)
+        assert not any(x.get("pay_mentions") for x in interrupted["leads"])
+    w.close_db()
+    w=reload()
+    with patch.object(w.site,"request",side_effect=feed):
+        recovered=lookup(due())
+        assert reads==[(0,25),(25,25),(25,25)] and recovered["coverage"]=={"ok":1},reads
+        assert recovered["leads"][0]["pay_mentions"]==["₹16–18 LPA"]
+        assert not recovered["leads"][0]["salary"]
+        with w.db(readonly=True) as c:
+            assert c.execute("SELECT count(*) FROM public_roles").fetchone()[0]==29
+    print("PASS A later Lever page survives read timeout and reload, keeps earlier roles and reuses public evidence")
+
+    with patch.object(w.site,"request",side_effect=ValueError("Response exceeds limit")):
+        large=lookup(due())
+    with patch.object(w.site,"request",return_value=page([post(i) for i in range(12)])) as small:
+        lookup(due())
+        assert "limit=12&" in small.call_args.args[1]["url"]
+        duplicate=lookup(due())
+        assert duplicate["coverage"]=={"partial":1} and small.call_count==2
+    with patch.object(w.site,"request",return_value=dict(status=429)) as limited:
+        pause=due()
+        lookup(pause)
+        lookup(pause+300)
+        assert limited.call_count==1 and due()>=pause+7200
+    print("PASS Oversized responses shrink the next page, repeated pages stop and provider throttling wins")
+
+    markup=dict(post(190),descriptionPlain="",description="<p>Experience: 5 years</p>",lists=[],
+                salaryDescriptionPlain="CTC of 16.5L to 18L per year.")
+    with patch.object(w.site,"request",return_value=page([markup])) as source:
+        leads=lookup(due())["leads"]
+        assert source.call_count==1 and len(leads)==1 and leads[0]["experience_mentions"]==["5 years"]
+        assert leads[0]["pay_mentions"]==["16.5L to 18L"] and not leads[0]["salary"]
+    print("PASS Public HTML and stand-alone salary descriptions inform ranking without approving an offer")
+    with w.db() as c:
+        for i in range(180):
+            raw=post(i)
+            candidate=w.discovery.listing("lever",board,raw,now+990)
+            c.execute("INSERT OR REPLACE INTO public_roles VALUES(?,?,?,?,?,?,?)",candidate)
+        c.execute("INSERT OR REPLACE INTO public_role_details VALUES(?,?,?,?)",
+                  (post(179)["hostedUrl"],now+990,"ok",json.dumps({"pay_mentions":["18 LPA"]})))
+    _,ranked=w.discovery.ranked_roles(w,"Data Engineer India",now+995)
+    assert len(ranked)==160 and post(179)["hostedUrl"] in {x[2]["url"] for x in ranked}
+    print("PASS A published pay signal beyond the first 160 titles survives the candidate cap")

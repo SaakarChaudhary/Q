@@ -19,6 +19,9 @@ def schema(c):
     CREATE TABLE IF NOT EXISTS public_boards(
       provider TEXT,tenant TEXT,seen INTEGER,checked INTEGER DEFAULT 0,due INTEGER DEFAULT 0,
       state TEXT DEFAULT 'new',PRIMARY KEY(provider,tenant));
+    CREATE TABLE IF NOT EXISTS public_lever_cursor(
+      tenant TEXT PRIMARY KEY,offset_rows INTEGER,page_size INTEGER,started INTEGER,
+      last_url TEXT,partial INTEGER);
     CREATE TABLE IF NOT EXISTS public_roles(
       provider TEXT,tenant TEXT,url TEXT,title TEXT,location TEXT,salary TEXT,expires INTEGER,
       PRIMARY KEY(provider,tenant,url));
@@ -104,53 +107,121 @@ def listing(provider,tenant,j,now):
     return (provider,tenant,url,title,place,json.dumps(salary(provider,j)),expires)
 
 
-def read(w,key,now):
+def description_text(data):
+    """Normalize provider fields without keeping any original job-page text."""
+    parts=[]
+    for names in (("salaryDescriptionPlain","salaryDescription"),("content","descriptionPlain","description"),
+                  ("openingPlain","opening"),("descriptionBodyPlain","descriptionBody"),("additionalPlain","additional")):
+        field=next((t for name in names if isinstance(t:=data.get(name),str) and t.strip()),None)
+        if field:parts.append(field)
+    if isinstance(data.get("lists"),list):
+        parts.extend(x["content"] for x in data["lists"][:40] if isinstance(x,dict) and isinstance(x.get("content"),str))
+    return " ".join(re.sub(r"<[^>]{1,1024}>"," ",html.unescape(" ".join(parts)[:120000])).split())
+
+
+_PAY=re.compile(
+    r"(?i)(?:₹|\bINR|\bRs\.?)\s*\d[\d,.]{0,13}(?:\s*(?:LPA|lakhs?|L))?\s*(?:–|—|-|to)\s*"
+    r"(?:₹|INR|Rs\.?)?\s*\d[\d,.]{0,13}(?:\s*(?:LPA|lakhs?|L|per annum)\b)?"
+    r"|\b\d{1,2}(?:\.\d{1,2})?\s*(?:LPA|lakhs?|L)?\s*(?:–|—|-|to)\s*\d{1,2}(?:\.\d{1,2})?\s*(?:LPA|lakhs?|L)\b"
+    r"|\b\d{1,2}(?:\.\d{1,2})?\s*(?:LPA|lakhs? (?:a year|per annum))\b")
+
+
+def posting_signals(data,row,description=None):
+    """Save only bounded evidence. A pay mention is never an approved salary band."""
+    signals={}
+    if description is None:description=description_text(data)
+    pay=_PAY.findall(description)
+    years=re.findall(r"(?i)\b\d{1,2}(?:\s*(?:-|–|to)\s*\d{1,2})?\+?\s+years?\b",description)
+    if pay:signals["pay_mentions"]=list(dict.fromkeys(pay))[:3]
+    if years:signals["experience_mentions"]=list(dict.fromkeys(years))[:3]
+    band=json.loads(row[5])
+    if band:signals["salary"]=band
+    return signals
+
+
+def read(w,key,now,cursor=None):
     provider,tenant=key
+    skip,size,started,last,partial=cursor or (0,25,now,None,False)
+    def error(state):
+        return key,state,[],[],cursor
     try:
-        if not re.fullmatch(TENANT,tenant) or provider not in HOSTS:return key,"invalid",[]
+        if not re.fullmatch(TENANT,tenant) or provider not in HOSTS:return error("invalid")
         origin="https://"+HOSTS[provider]
-        path={"lever":"/v0/postings/"+tenant+"?mode=json&limit=100",
+        path={"lever":f"/v0/postings/{tenant}?mode=json&limit={size}&skip={skip}",
               "greenhouse":"/v1/boards/"+tenant+"/jobs",
               "ashby":"/posting-api/job-board/"+tenant+"?includeCompensation=true"}[provider]
-        response=w.site.request(origin,dict(url=origin+path,headers={},method="GET"),b"")
-        if response["status"] in (401,403,404):return key,"denied",[]
-        if response["status"]==429:return key,"limited",[]
-        if response["status"]!=200:return key,"unavailable",[]
-        if "json" not in response["headers"].get("content-type","").lower():return key,"invalid",[]
+        try:
+            response=w.site.request(origin,dict(url=origin+path,headers={},method="GET"),b"")
+        except ValueError as exc:
+            if provider!="lever" or str(exc)!="Response exceeds limit" or size<=1:raise
+            return key,"partial",[],[],(skip,size//2,started,last,partial)
+        if response["status"] in (401,403,404):return error("denied")
+        if response["status"]==429:return error("limited")
+        if response["status"]!=200:return error("unavailable")
+        if "json" not in response["headers"].get("content-type","").lower():return error("invalid")
         data=json.loads(base64.b64decode(response["body"],validate=True))
         jobs=data if provider=="lever" else data["jobs"]
-        if not isinstance(jobs,list):return key,"invalid",[]
+        if not isinstance(jobs,list):return error("invalid")
         rows=[]
-        for j in jobs[:1000]:
-            try:item=listing(provider,tenant,j,now)
+        details=[]
+        for job in jobs[:1000]:
+            try:item=listing(provider,tenant,job,now)
             except (ValueError,TypeError,AttributeError,OverflowError):continue
-            if item:rows.append(item)
-        partial=(len(jobs)>1000 or (provider=="lever" and len(jobs)>=100) or len(rows)<len(jobs))
-        state="partial" if partial else "ok"
-        return key,state,rows
+            if not item:continue
+            rows.append(item)
+            if provider=="lever" and (description:=description_text(job)):
+                try:signals=posting_signals(job,item,description)
+                except (ValueError,TypeError,AttributeError):continue
+                details.append((item[2],now,"ok",json.dumps(dict(signals,feed_detail=True))))
+        partial=bool(partial or len(rows)!=len(jobs) or now-started>=TTL)
+        if provider=="lever" and len(jobs)>=size:
+            # One page per tick, even when an endpoint ignores its offset.
+            if len(jobs)>size or not rows or rows[-1][2]==last:
+                return key,"partial",rows,details,None
+            cursor=(skip+len(jobs),size,started,rows[-1][2],partial)
+            return key,"partial",rows,details,cursor
+        return key,"partial" if partial else "ok",rows,details,None
     except Exception:
-        return key,"unavailable",[]
+        return error("unavailable")
 
 
 def refresh(w,now,limit=9):
     with w.db() as c:
         c.execute("DELETE FROM public_boards WHERE seen<?",(now-30*86400,))
+        c.execute("DELETE FROM public_lever_cursor WHERE tenant NOT IN (SELECT tenant FROM public_boards WHERE provider='lever')")
         c.execute("DELETE FROM public_roles WHERE expires<=?",(now,))
         c.execute("DELETE FROM public_role_details WHERE checked<=?",(now-86400,))
         batch=list(map(tuple,c.execute("""SELECT provider,tenant FROM public_boards WHERE due<=?
              ORDER BY checked,seen DESC,tenant LIMIT ?""",(now,limit))))
+        cursors={("lever",x[0]):tuple(x)[1:] for x in c.execute("SELECT * FROM public_lever_cursor")}
         c.executemany("UPDATE public_boards SET due=? WHERE provider=? AND tenant=?",
                       [(now+90,*key) for key in batch])
     if not batch:return
     with ThreadPoolExecutor(max_workers=3) as pool:
-        for key,state,rows in pool.map(lambda k:read(w,k,now),batch):
-            delay={"denied":86400,"limited":7200,"unavailable":900,"invalid":7200}.get(state,TTL-300)
+        for key,state,rows,details,cursor in pool.map(lambda k:read(w,k,now,cursors.get(k)),batch):
+            delay={"denied":86400,"limited":7200,"unavailable":180,"invalid":7200}.get(state,TTL-300)
+            previous=cursors.get(key)
+            if state=="partial" and cursor:delay=60
+            elif previous and state in ("ok","partial"):delay=max(120,delay-(now-previous[2]))
             with w.db() as c:
                 if not c.execute("""UPDATE public_boards SET state=?,checked=?,due=?
                     WHERE provider=? AND tenant=? AND due=?""",(state,now,now+delay,*key,now+90)).rowcount:
                     continue
-                c.execute("DELETE FROM public_roles WHERE provider=? AND tenant=?",key)
-                c.executemany("INSERT OR IGNORE INTO public_roles VALUES(?,?,?,?,?,?,?)",rows)
+                if key[0]=="lever":
+                    if cursor:
+                        c.execute("INSERT OR REPLACE INTO public_lever_cursor VALUES(?,?,?,?,?,?)",(key[1],*cursor))
+                    else:
+                        c.execute("DELETE FROM public_lever_cursor WHERE tenant=?",(key[1],))
+                # Merge live pages. Do not erase prior pages after a temporary
+                # outage. Every role retains its own hard expiry.
+                if state in ("denied","invalid") or (not previous and not cursor and state=="ok"):
+                    c.execute("DELETE FROM public_roles WHERE provider=? AND tenant=?",key)
+                c.executemany("INSERT OR REPLACE INTO public_roles VALUES(?,?,?,?,?,?,?)",rows)
+                c.executemany("""INSERT INTO public_role_details VALUES(?,?,?,?)
+                    ON CONFLICT(url) DO UPDATE SET checked=excluded.checked,state='ok',signals=excluded.signals
+                    WHERE public_role_details.checked<excluded.checked AND
+                    (public_role_details.state IN ('ok','failed') OR public_role_details.checked<=?)""",
+                    [(*x,now-TTL) for x in details])
 
 
 def fresh(state,checked,now):
@@ -190,14 +261,7 @@ def role_detail(w,item,now):
             data=json.loads(base64.b64decode(resp["body"],validate=True))
             row=listing(provider,tenant,data,now)
             if row and row[2]==url and row[3]==item["title"]:
-                raw=(data.get("content") or data.get("descriptionPlain") or "")+" "+(data.get("additionalPlain") or "")
-                description=" ".join(re.sub(r"<[^>]+>"," ",html.unescape(raw)).split())
-                pay=re.findall(r"(?i)(?:₹|INR|Rs\.?)\s*[\d,.]+(?:\s*(?:L|lakhs?))?\s*(?:–|—|-|to)\s*(?:₹|INR|Rs\.?)?\s*[\d,.]+(?:\s*(?:LPA|lakhs?|L|per annum))?|\b\d{1,2}\s*(?:–|—|-|to)\s*\d{1,2}\s*(?:LPA|lakhs?)\b",description)
-                years=re.findall(r"(?i)\b\d{1,2}(?:\s*(?:-|–|to)\s*\d{1,2})?\+?\s+years?\b",description)
-                if pay:signals["pay_mentions"]=list(dict.fromkeys(pay))[:3]
-                if years:signals["experience_mentions"]=list(dict.fromkeys(years))[:3]
-                band=json.loads(row[5])
-                if band:signals["salary"]=band
+                signals=posting_signals(data,row)
                 state="ok"
             else:state="mismatch"
     except Exception:
@@ -279,7 +343,8 @@ def ranked_roles(w,query,now):
             candidate.update(detail)
             ranked.append((score,row["checked"] or 0,candidate))
         shortlist=[]
-        for score,checked,item in sorted(ranked,key=lambda x:(-x[0],x[2]["url"])):
+        for score,checked,item in sorted(ranked,key=lambda x:(
+                not bool(x[2]["salary"] or x[2].get("pay_mentions")),-x[0],x[2]["url"])):
             if w.continuity.seen(c,item["url"]) or w.SECRET.search(item["title"]+item["location"]):continue
             shortlist.append((score,checked,item))
             if len(shortlist)>=160:break
