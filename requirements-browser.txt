@@ -1,0 +1,2 @@
+# Host-side encryption of private browser sessions. Playwright runs inside Docker.
+cryptography>=43

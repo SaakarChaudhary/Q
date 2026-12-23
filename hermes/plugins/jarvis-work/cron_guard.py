@@ -1,0 +1,104 @@
+"""Hold deployments outside scheduler dispatch, and group Q's private service notices."""
+from contextlib import ExitStack, contextmanager
+from datetime import datetime
+import fcntl
+import json
+from pathlib import Path
+import sqlite3
+import time
+
+# Optional per-installation job labels. No schedules are created here.
+REPORTS={}
+
+
+def stores(root):
+    for path in [root/"cron",root/"profiles/q/cron"]:
+        if (path/"jobs.json").exists():
+            yield path
+
+
+def active(root, near=0):
+    for folder in stores(root):
+        jobs=json.loads((folder/"jobs.json").read_text())["jobs"]
+        for j in jobs:
+            if j.get("fire_claim") or j.get("run_claim") or j.get("manual_run_at"):
+                return True
+            if near and j.get("enabled") and j.get("next_run_at"):
+                delta=datetime.fromisoformat(j["next_run_at"].replace("Z","+00:00")).timestamp()-time.time()
+                if -90<=delta<=near:return True
+        if any((folder/"admissions").glob("*.json")):return True
+        for filename,table,states in (
+            ("executions.db","executions","'claimed','running','admitted','starting'"),
+            ("deliveries.db","deliveries","'pending','queued','sending'")):
+            db=folder/filename
+            if not db.exists():continue
+            con=sqlite3.connect(db.as_uri()+"?mode=ro",uri=True,timeout=2)
+            try:
+                if con.execute(f"SELECT 1 FROM {table} WHERE status IN ({states}) LIMIT 1").fetchone():
+                    return True
+            finally:con.close()
+    return False
+
+
+@contextmanager
+def quiet_window(root,timeout=420):
+    """Grab Hermes' own tick locks only once idle, then check again under lock."""
+    limit=time.monotonic()+timeout
+    while True:
+        if not active(root,near=75):
+            with ExitStack() as stack:
+                try:
+                    for folder in stores(root):
+                        fd=stack.enter_context((folder/".tick.lock").open("a+"))
+                        fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+                except BlockingIOError:
+                    pass
+                else:
+                    if not active(root,near=75):
+                        yield
+                        return
+        if time.monotonic()>=limit:
+            raise RuntimeError("No idle cron window. Gateway left running.")
+        time.sleep(2)
+
+
+def drain(root,timeout=210):
+    """Bounded pre-stop wait for service-manager restarts outside the installer."""
+    limit=time.monotonic()+timeout
+    while active(root):
+        if time.monotonic()>=limit:
+            print("Cron wait ended at the service stop deadline",flush=True)
+            return False
+        time.sleep(2)
+    return True
+
+
+def notices(w):
+    """The event timer is separate from the gateway. Emit one alert per failure episode."""
+    folder=w.home("q")/"cron"
+    if not (folder/"jobs.json").exists():return
+    jobs=json.loads((folder/"jobs.json").read_text())["jobs"]
+    now=int(time.time())
+    with w.db() as c:
+        c.execute("""CREATE TABLE IF NOT EXISTS q_report_issues(
+                     job TEXT PRIMARY KEY, first_seen INTEGER, notified INTEGER)""")
+        due=[]
+        for j in jobs:
+            key=j["id"]
+            if key not in REPORTS or j.get("failure_deliver")!="local" or not j.get("enabled"):continue
+            if j.get("last_status")=="ok" and not j.get("last_delivery_error"):
+                c.execute("DELETE FROM q_report_issues WHERE job=?",(key,))
+                continue
+            if j.get("last_status")!="error" and not j.get("last_delivery_error"):continue
+            c.execute("INSERT OR IGNORE INTO q_report_issues VALUES(?,?,NULL)",(key,now))
+            first,sent=c.execute("SELECT first_seen,notified FROM q_report_issues WHERE job=?",(key,)).fetchone()
+            if sent is None and now-first>=180 and not j.get("fire_claim") and not j.get("manual_run_at"):
+                due.append(key)
+        if not due:return
+        names=" and ".join(REPORTS[k] for k in due) if len(due)<=2 else f"{len(due)} scheduled updates"
+        w.operations.notice(w,c,"q",f"I couldn’t confirm the {names}. I’ll check again at the usual time.",now)
+        c.executemany("UPDATE q_report_issues SET notified=? WHERE job=?",[(now,k) for k in due])
+
+
+if __name__=="__main__":
+    drain(Path.home()/".hermes")

@@ -1,0 +1,11 @@
+[Unit]
+Description=Reconcile Jarvis commitments independently of research
+
+[Timer]
+OnActiveSec=10s
+OnUnitInactiveSec=30s
+AccuracySec=2s
+Unit=jarvis-events.service
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,168 @@
+"""Isolated Telegram interaction replay. No credentials, network or real delivery."""
+import time, shutil, tempfile,sys,socket
+from pathlib import Path
+from unittest.mock import patch
+from types import SimpleNamespace as Obj
+import asyncio
+from unittest.mock import AsyncMock
+from jarvis_work_audit import load, PLUGIN
+with tempfile.TemporaryDirectory() as tmp,patch.object(Path,'home',return_value=Path(tmp)),patch('socket.socket.connect',side_effect=AssertionError),patch('subprocess.Popen',side_effect=AssertionError):
+ h=Path(tmp)/".hermes";(h/'profiles/q').mkdir(parents=True);(h/'profiles/q/config.yaml').touch()
+ (h/'.env').write_text('TELEGRAM_HOME_CHANNEL=777\n');shutil.copytree(PLUGIN,h/'jarvis-work')
+ plugin=load('study',PLUGIN/'__init__.py');w=plugin.work;now=int(time.time())
+ src=Obj(platform=Obj(value="telegram"),chat_type="dm",chat_id="777",user_id="777",profile="q",is_bot=False)
+ def receive(mid,reply,body,quote=""):
+  ev=Obj(source=src,internal=False,message_id=str(mid),reply_to_message_id=str(reply) if reply else None,reply_to_text=quote,reply_to_is_own_message=bool(reply),text=body)
+  return plugin.incoming(ev,Obj(_is_user_authorized_for_source=lambda *a,**kw:True))
+ def view(mid):
+  with w.db() as c:
+   v=w.conversation.snapshot(c,"777",str(mid),"any update?")
+   return v['focus'],[r['task'] for r in v['work']]
+ with w.db() as c:
+  for i in range(1,16):
+   c.execute("""insert into work (id,origin,worker,source,title,goal,status,kind,chat,revision,changed,expires)
+       values (?,'q','q',?,?,?,'waiting','watch','777',1,?,?)""",(str(i),"t"+str(i),"Task "+str(i),"Sample",now-16+i,now+86400))
+   c.execute("""insert into deliveries(task,slot,channel,target,revision,body,status,receipt,updated)
+       values (?,?,'telegram','777',1,?,'accepted',?,?)""",(str(i),i,'Task '+str(i),str(100+i),now))
+
+ receive(201,101,'any update?')
+ receive(202,115,'how is it going with that one?')
+ assert view(201)==('1',['1']) and view(202)==('15',['15'])
+ plugin=load('reloaded',PLUGIN/'__init__.py');w=plugin.work
+ assert view(201)==('1',['1']) and view(202)==('15',['15'])
+ with w.db() as c:
+  w.conversation.pointer(c,'777','201','7')
+ assert view(201)==('1',['1']) and view(202)==('15',['15'])
+ print("PASS Overlapping replies to first and last of 15 survive reload and tool lookups")
+ receive(203,101,'any update?')
+ receive(204,None,'make the second one shorter')
+ assert view(204)[0]=='1'
+ sent={'777:170':{'t':'Subject: Tuesday. Caption: A longer idea.'}}
+ plugin.sent=lambda origin:sent
+ receive(205,170,'make the second one shorter',sent['777:170']['t'])
+ def context(mid,text):
+  plugin.identity=lambda:('q','777',str(mid))
+  return plugin.before_turn(platform="telegram",user_message=text,session_id="session",turn_id=str(mid))["context"]
+ assert view(205)==(None,[])
+ assert "A longer idea" in context(205,"make the second one shorter")
+ assert "A longer idea" not in context(205,"hi")
+ assert "A longer idea" not in context(201,"any update?")
+ with w.db() as c:
+  c.execute("update work set revision=2 where id='1'")
+ receive(206,101,'any update?')
+ assert view(206)==(None,[]) and view(201)==(None,[])
+ assert 'stale' in context(206,'any update?')
+ assert 'Task 15' not in context(206,'any update?')
+ print("PASS Short follow-ups, quoted copy, greetings and stale revisions stay isolated")
+
+
+ async def native():
+  send=AsyncMock(return_value=Obj(success=True,message_id="211"))
+  adapter=Obj(send=send,_set_reaction=AsyncMock(return_value=True))
+  gateway=Obj(_delivery_adapter_for=lambda source:adapter,_is_user_authorized_for_source=lambda *a,**kw:True,
+              _busy_input_modes_by_profile={"other":"interrupt"},_busy_text_modes_by_profile={})
+  async def turn(mid,quote,text,**kw):
+   event=Obj(source=src,internal=False,message_id=str(mid),reply_to_message_id=str(quote) if quote else None,
+             reply_to_text="",reply_to_is_own_message=bool(quote),text=text,**kw)
+   return await plugin.dispatch_turn(event,gateway)
+  assert (await turn(210,102,'any update?'))["action"]=="skip"
+  assert send.await_count==1 and send.await_args.kwargs['reply_to']=="210"
+  assert "Task 2" in send.await_args.args[1]
+  assert gateway._busy_input_modes_by_profile=={"other":"interrupt","q":"queue"}
+  assert gateway._busy_text_modes_by_profile=={"q":"queue"}
+  assert not await turn(212,211,"please expand the first part")
+  assert view(212)==("2",["2"])
+  assert (await turn(213,211,"thanks"))["action"]=="skip"
+  adapter._set_reaction.assert_awaited_once_with("777","213","❤")
+  assert send.await_count==1
+  adapter._set_reaction.side_effect=TimeoutError
+  assert (await turn(214,None,'thanks bro'))["action"]=="skip" and send.await_count==1
+  assert not await turn(215,None,"thanks, can you check on that too?")
+  assert not await turn(216,211,"thanks",raw_message=Obj(forward_origin=True))
+  assert not await turn(217,211,"thanks",edit_revision=2)
+  assert adapter._set_reaction.await_count==2
+  print("PASS Native reply-to-reply, direct status, profile queue and reaction-only thanks")
+  with w.db() as c:
+   w.operations.notice(w,c,"q","The report is ready",now,task="8")
+  d=w.delivery()
+  w.record_delivery(d,"accepted","218")
+  assert not await turn(219,218,"explain the last bit")
+  assert view(219)==("8",["8"])
+  print("PASS A receipt points back to its task instead of an unrelated notification")
+  t=w.create("q",dict(title="Choose a day",instructions="Compare two options",source_id="question"),"777","220")["id"]
+  with patch.dict(sys.modules,{"work":w}):
+   runner=load("runner",PLUGIN/"runner.py")
+  ask=dict(state="blocked",summary="Which day works?",evidence="Choice needed",signal="missing",
+           plan=dict(step="ask",blocker="owner_decision",strategy="Check options"))
+  with patch.object(runner,"examine",return_value=ask):runner.run(t)
+  d=w.delivery()
+  assert d["task"]==t
+  w.record_delivery(d,"accepted","221")
+  with patch.object(plugin,"wake_work") as wake:
+   assert not await turn(222,221,"what were the options?")
+   assert not wake.called
+   assert (await turn(223,221,"Friday"))["action"]=="skip"
+   assert wake.call_count==1
+   adapter._set_reaction.assert_awaited_with("777","223","👍")
+   await turn(223,221,"Friday")
+   assert wake.call_count==1
+  with w.db() as c:
+   assert c.execute("SELECT status FROM work WHERE id=?",(t,)).fetchone()[0]=="waiting"
+   assert c.execute("SELECT count(*) FROM journal WHERE task=? AND event='owner_answer'",(t,)).fetchone()[0]==1
+   assert "Friday" in c.execute("SELECT context FROM plans WHERE task=?",(t,)).fetchone()[0]
+   assert not c.execute("SELECT 1 FROM approvals").fetchone()
+  print("PASS A question about a question saves nothing. A real answer wakes one job once without granting authority")
+ asyncio.run(native())
+
+ async def switches():
+  api=AsyncMock(side_effect=[Obj(success=True,message_id="301"),Obj(success=True,message_id="303")])
+  adapter=Obj(send=api)
+  gateway=Obj(_delivery_adapter_for=lambda source:adapter,_is_user_authorized_for_source=lambda *a,**kw:True)
+  async def ask(mid,text,reply=None,raw=None):
+   e=Obj(source=src,internal=False,message_id=mid,reply_to_message_id=reply,reply_to_is_own_message=bool(reply),
+         reply_to_text="",text=text,raw_message=raw)
+   return await plugin.dispatch_turn(e,gateway)
+  assert not await ask("300","name a playlist for a rainy drive")
+  sent["777:301"]={"t":"Window Seat"}
+  await adapter.send("777","Window Seat",reply_to="300")
+  assert not await ask("302","write a subject and caption")
+  sent["777:303"]={"t":"Subject: A new chapter. Caption: A longer line to revise."}
+  await adapter.send("777",sent["777:303"]["t"],reply_to="302")
+  question="what song would you open that playlist with?"
+  assert not await ask("304",question)
+  assert "Window Seat" in context(304,question) and "new chapter" not in context(304,question)
+  edit="keep the first one and shorten the second"
+  assert not await ask("305",edit,"303")
+  assert "new chapter" in context(305,edit) and "Window Seat" not in context(305,edit)
+  assert not await ask("306","just this bit","303",Obj(quote=True))
+  assert "new chapter" not in context(306,"just this bit")
+  assert "reference_only" not in plugin.recall("q","777","306",{})
+  assert not await ask("307","make this shorter","999")
+  assert "new chapter" not in context(307,"make this shorter") and view(307)==(None,[])
+  print("PASS Named topic returns to playlist, ordinal edit selects older pair, partial or missing quotes stay narrow")
+ asyncio.run(switches())
+
+ # Fast answers are only for direct local questions, never quoted tasks.
+ with patch("time.time",return_value=1800000000):
+  assert receive(310,None,"What time is it?")["text"]=="It’s 1:30 PM IST."
+  assert "2027" in receive(311,None,"What's today's date?")["text"]
+  for other in ("What time is it in London?", "What time is it and what meetings do I have?", "What time is it there?"):
+   assert w.continuity.clock_reply(other) is None
+  assert not receive(312,115,"What time is it?")
+ print("PASS Direct local clock questions skip the model. Quotes, mixed requests and other zones stay contextual")
+
+ # Exercise the provider payload, since the last unrelated answer can distract
+ # the model even when a correct quote has reached the context hook.
+ request=dict(input=[dict(role="developer",content="Keep confirmations private."),
+                     dict(role="assistant",content="Window Seat"),
+                     dict(role="user",content=context(305,"make the second shorter")+"\nmake the second shorter")],
+              tools=[{"type":"function","name":"lookup"}],tool_choice="auto")
+ params=dict(platform="telegram",provider="openai-codex",model="fixture",
+             api_mode="codex_responses",session_id="session",turn_id="305",api_call_count=1)
+ payload=plugin.adaptive.adapt(request=request,**params)["request"]
+ assert len(request["input"])==3 and payload["input"]==[request["input"][0],request["input"][2]]
+ assert payload["tool_choice"]=="none" and request["tool_choice"]=="auto"
+ assert not plugin.adaptive.adapt(request=dict(request,previous_response_id="bound"),**params)
+ assert not plugin.adaptive.adapt(request=request,**dict(params,turn_id="elsewhere"))
+ assert not plugin.adaptive.selected_edit("session","305","shorten and send it","Draft")
+ print("PASS Selected edit preserves instructions and the quoted pair, excludes the newer topic and disables tools")

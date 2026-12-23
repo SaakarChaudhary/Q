@@ -1,0 +1,46 @@
+"""Exercise only the selected release code, never real owner state or transports."""
+from pathlib import Path
+import argparse
+import shutil
+import subprocess
+import sys
+import tempfile
+
+base=Path(__file__).resolve().parents[1]
+runtime=("continuity","conversation","execution","voice","cron_guard","careers_reader","adaptive","batches","campaign","shortlist","work","goals","runner","operations","planner",
+         "site","page_worker","coord","opportunities","connected","google_super","resume","outcomes")
+fixtures=("q_storage","q_threads","q_continuity","q_mail_retries","q_recovery","q_voice","q_cron_guard","q_careers","q_parallel","q_batches","q_campaign","q_adaptive","q_initiative")
+
+
+def exercise(installed):
+    package=base/"hermes/plugins/jarvis-work"
+    deployed=Path.home()/".hermes"
+    with tempfile.TemporaryDirectory() as tmp:
+        root=Path(tmp)
+        staging=root/"hermes/plugins/jarvis-work"
+        staging.mkdir(parents=True)
+        for name in (*runtime,"__init__"):
+            rel=name+".py"
+            source=package/rel
+            if installed:
+                actual=(deployed/("profiles/q/plugins/jarvis-work" if name=="__init__" else "jarvis-work"))/rel
+                if actual.is_symlink() or actual.read_bytes()!=source.read_bytes():
+                    raise ValueError("Deployment mismatch in "+rel)
+                if name=="opportunities" and not (deployed/"jarvis-work/portable").exists():
+                    reader=deployed/"profiles/q/scripts/q-opportunities.py"
+                    if reader.is_symlink() or not reader.is_file() or reader.read_bytes()!=source.read_bytes():
+                        raise ValueError("Scheduled inbox reader does not match the release")
+                source=actual
+            shutil.copyfile(source,staging/rel)
+        tests=root/"test"
+        tests.mkdir()
+        for name in (*fixtures,"jarvis_work_audit"):
+            shutil.copyfile(base/"test"/(name+".py"),tests/(name+".py"))
+        for name in fixtures:
+            subprocess.run([sys.executable,"-B",str(tests/(name+".py"))],cwd=tmp,check=True,timeout=120)
+
+
+if __name__=="__main__":
+    parser=argparse.ArgumentParser()
+    parser.add_argument("--installed",action="store_true")
+    exercise(parser.parse_args().installed)

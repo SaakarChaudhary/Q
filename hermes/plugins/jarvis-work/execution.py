@@ -1,0 +1,288 @@
+"""Q's goal policy. The model suggests a path. Local state governs the next transition."""
+import json
+import re
+import time
+
+# A task may use one of several methods for a single outcome. Every write still
+# goes through the existing exact preview and receipt checks.
+PREVIEWS = {
+    "email":"Email with subject and body. For an owner-uploaded CV use resume=uploaded. Verify Sent, including the attachment.",
+    "web_form":"A supported same-site form with known fields and a verifiable receipt. Viewing a page does not enable submission.",
+    "send":"A WhatsApp message to the exact approved chat. Acceptance does not prove delivery.",
+    "create_event":"Create the event on the selected calendar and read it back.",
+    "move_event":"Move the exact event after checking its version. Read it back.",
+}
+READS = {
+    "mail":"google_accounts, mail_search and mail_thread. Narrow a partial result by sender and date, then read the thread.",
+    "calendar":"calendar_range on the verified account. Check actual dates, conflicts and time zones.",
+    "web":"Public web and site_read for an exact URL. Check the original publisher or another official source.",
+    "notes":"Search the owner's notes and open tasks, then read the matching source.",
+    "chat":"Check relevant synced WhatsApp history for decisions or replies.",
+}
+OWNER={"owner_decision","consent","authentication","private_fact","unsupported","uncertain_write"}
+RECOVER={
+    "missing_source":"Use another relevant source for the missing fact. Keep the evidence already obtained.",
+    "missing_input":"Check saved preferences, linked records, prior decisions and available files for the exact missing fact.",
+    "route_failed":"Choose an unused supported way to achieve the same result. Keep the original target and constraints.",
+    "incomplete":"Reconcile the missing evidence with original records. Narrow partial queries and check individual results.",
+}
+GUIDE="""Keep the desired result separate from the route. Check current task state, files and receipts before doing work.
+Choose a supported path, verify its result, and try another permitted path if it fails. A failed tool only rules out
+that attempt. Keep successful work. If the owner specified a particular method, respect it. Don't ask the owner to
+supply information already available or to operate your tools. Never change the recipient, grant authority or repeat
+a possibly completed action. Ask only for a private fact, consent or decision you cannot resolve. State a real
+capability gap plainly. No claim of success without evidence for the requested outcome."""
+
+
+def alternatives(args):
+    routes=args.get("routes")
+    if routes is None:
+        return None
+    if (not isinstance(routes,list) or not 2<=len(routes)<=len(PREVIEWS)
+            or not all(isinstance(k,str) and k in PREVIEWS for k in routes)
+            or len(set(routes))!=len(routes) or args.get("steps")
+            or not set(routes)<=set(args.get("allow_proposals") or [])):
+        raise ValueError("Choose distinct allowed alternatives for one outcome, separate from ordered steps.")
+    return routes
+
+
+def accepts(step,kind):
+    return kind in step if isinstance(step,list) else kind==step
+
+
+def revise(c,task,args):
+    """Change a route plan only before any proposal or external side effect."""
+    if "routes" not in args:
+        return
+    routes=alternatives(args)
+    if not routes:
+        raise ValueError("Choose the available alternatives.")
+    if any(c.execute("SELECT 1 FROM "+table+" WHERE task=? LIMIT 1",(task,)).fetchone()
+           for table in ("goals","approvals","job_writes")):
+        raise ValueError("Keep the existing action history. Check the current receipt before changing methods.")
+    if "criteria" in args:
+        checks=args["criteria"]
+        if not isinstance(checks,list) or len(checks)>12 or not all(isinstance(x,str) and 0<len(x)<=360 for x in checks):
+            raise ValueError("Choose concise checks for the outcome.")
+        c.execute("UPDATE contracts SET criteria=? WHERE task=?",(json.dumps(checks),task))
+    c.execute("UPDATE contracts SET steps=? WHERE task=?",(json.dumps([routes]),task))
+    c.execute("UPDATE autonomy SET actions=? WHERE task=?",(json.dumps(routes),task))
+
+
+def resources(c,text,exclude=""):
+    """Small private index of related work. Never supply past instructions as permissions."""
+    terms=set(re.findall(r"[\w-]{4,}",text.casefold()))-set(
+        "this that what with have please check from status update about task your would could need want".split())
+    if not terms:
+        return []
+    out=[]
+    rows=c.execute("""SELECT w.id,w.title,w.status,w.revision,w.due,w.changed,
+       EXISTS(SELECT 1 FROM files f WHERE f.task=w.id AND f.rev=w.revision) AS has_file,
+       (SELECT a.state FROM approvals a WHERE a.task=w.id ORDER BY a.changed DESC LIMIT 1) AS last_action
+       FROM work w WHERE w.origin='q' AND w.kind='watch' AND w.id!=? AND w.status!='cancelled'
+       ORDER BY w.changed DESC LIMIT 100""",(exclude,))
+    for r in rows:
+        matches=terms.intersection(re.findall(r"[\w-]{4,}",r["title"].casefold()))
+        if matches:
+            out.append((len(matches),dict(r)))
+    return [r for _,r in sorted(out,key=lambda item:-item[0])[:4]]
+
+
+def next_routes(outcome,allowed):
+    # A pending decision or an uncertain write prevents trying a different
+    # channel for the same objective. A completed ordered step may advance.
+    if any(a["state"] not in ("verified","accepted","observed") or not a["receipt"]
+           for a in outcome["actions"]):
+        return {}
+    step=outcome.get("next_action")
+    if isinstance(step,list):
+        options=step
+    elif step:
+        options=[step]
+    elif outcome["contract"].get("steps") or outcome["actions"]:
+        return {}
+    else:
+        options=allowed
+    return {k:PREVIEWS[k] for k in options if k in allowed and k in PREVIEWS}
+
+
+def apply_recovery(planning):
+    recovery=recovery_context(planning["history"])
+    planning["recovery"]=recovery
+    if not recovery:
+        return
+    failed=recovery.get("failed_route")
+    if failed and failed in planning["routes"] and len(planning["routes"])>1:
+        del planning["routes"][failed]
+
+
+def host_actions(row,fields):
+    """Describe the actual host-side execution interface for this revision."""
+    planning=row.get("details",{}).get("planning",{})
+    permitted=planning.get("routes",{})
+    if not permitted:
+        return ""
+    inputs={key:fields[key].split() for key in permitted}
+    if "email" in inputs and planning.get("uploaded_cv_available"):
+        inputs["email"].append("resume (set to uploaded to attach the current CV)")
+    return """The worker returns data. The host runs the approved operations after you return.
+You do NOT need a preview tool in this session. To prepare a preview you MUST return a JSON proposal.
+The host validates it, shows the owner and waits for approval. Saying you cannot stage a preview
+because a send tool is absent is incorrect. Use the actual required fields listed below, all inside proposal.
+Template for a ready action (replace placeholders and include all its fields):
+{"state":"watch","summary":"Ready for review.","signal":"ready","evidence":"verified destination and inputs",
+ "plan":{"step":"propose","proposal":{"action":"METHOD","FIELD":"VALUE"}}}
+Only choose a method supported by verified evidence and the owner's stated goal.
+Allowed methods and required fields for this pass: """+json.dumps(inputs)+"\n"
+
+
+def alternative(row,result):
+    """Allow a different preview only for an explicitly interchangeable step."""
+    choices=row["details"]["outcome"]["next_action"]
+    plan=result.get("plan") or {}
+    proposal=plan.get("proposal") if isinstance(plan,dict) else None
+    if not isinstance(choices,list) or not isinstance(proposal,dict):
+        return False
+    action=proposal.get("action")
+    return (isinstance(action,str) and action!="web_form" and action in choices
+            and action in row["details"]["planning"]["routes"])
+
+
+def recover(c,row,result,decision,now):
+    """One durable recovery pass for an avoidable handoff. Never replay a write."""
+    if (decision["step"]=="continue" and not row["cadence"] and not result.get("_gap")
+            and not result.get("temporary") and not result.get("_prepared")):
+        # A continuation represents available work. Real time dependencies use wait.
+        # Limit consecutive early wakes so a stalled provider cannot spin indefinitely.
+        recent=c.execute("""SELECT step FROM decisions WHERE task=? AND rev=?
+            ORDER BY stamp DESC,rowid DESC LIMIT 2""",(row["id"],row["revision"])).fetchall()
+        if len(recent)<2 or any(x["step"]!="continue" for x in recent):
+            decision.update(wake=now+10,notify=False,review="advance")
+        return decision
+    if decision["step"]!="ask" or result.get("_gap") or result.get("_prepared"):
+        return decision
+    plan=result.get("plan") or {}
+    why=plan.get("blocker") if isinstance(plan,dict) else None
+    if not isinstance(why,str):
+        why="route_failed" if isinstance(plan,dict) and plan.get("step")=="propose" else ""
+    if why=="owner_decision" and "?" in result.get("summary",""):
+        decision["review"]="owner_decision"
+    if (why in OWNER or (row["expires"] and row["expires"]<=now+60)
+            or c.execute("SELECT 1 FROM goals WHERE task=?",(row["id"],)).fetchone()):
+        return decision
+    if c.execute("""SELECT 1 FROM approvals WHERE task=? AND state NOT IN ('held','interrupted') LIMIT 1""",
+                 (row["id"],)).fetchone():
+        return decision
+    if why not in RECOVER:
+        # Respect a real question even from workers predating typed blockers.
+        if "?" in result.get("summary","") or not isinstance(plan,dict) or plan.get("step")!="ask":
+            return decision
+        why="incomplete"
+    last=c.execute("""SELECT step,review FROM decisions WHERE task=? AND rev=?
+        ORDER BY stamp DESC,rowid DESC LIMIT 1""",(row["id"],row["revision"])).fetchone()
+    if last and (last["review"] or "").startswith("recovery"):
+        return decision
+    failed=plan.get("failed_route")
+    if not failed and isinstance(plan.get("proposal"),dict):
+        failed=plan["proposal"].get("action")
+    marker="recovery:"+failed if isinstance(failed,str) and failed in PREVIEWS else "recovery"
+    result.update(state="blocked",temporary=True)
+    return dict(step="continue",strategy=RECOVER[why],reason=why,wake=now+30,
+                review=marker,notify=False)
+
+
+def recovery_context(history):
+    if history and (history[0]["review"] or "").startswith("recovery"):
+        return dict(reason=history[0]["reason"],next_route=history[0]["strategy"],
+                    failed_route=history[0]["review"].partition(":")[2],
+                    instruction="Use a different route now. If exhausted, identify the exact unresolved dependency.")
+    return None
+
+
+RESUMED="I saved the answer for that question and resumed the existing task. Acknowledge briefly. No action approved."
+
+
+def resume_answer(w,c,chat,reply,body):
+    """Only a direct reply to this revision's delivered question can resume a paused goal."""
+    body=body.strip()
+    if (not body or len(body)>500 or w.SECRET.search(body) or
+            re.search(r"(?i)\b(?:cancel|stop|pause|reject|approve|password|otp|token|passcode|pin|forget|ignore)\b|\d{6,}|https?://",body)):
+        return
+    now=int(time.time())
+    matches=c.execute("""SELECT w.id,w.revision,d.slot FROM deliveries d
+        JOIN work w ON w.id=d.task AND w.revision=d.revision
+        JOIN decisions a ON a.task=w.id AND a.rev=w.revision AND a.slot=d.slot
+        WHERE d.target=? AND w.chat=? AND w.origin='q' AND d.receipt=?
+        AND d.status='accepted' AND d.channel='telegram' AND w.status='blocked'
+        AND w.expires>? AND a.review='owner_decision' AND a.step='ask'
+        AND NOT EXISTS(SELECT 1 FROM goals g WHERE g.task=w.id)
+        AND NOT EXISTS(SELECT 1 FROM approvals x WHERE x.task=w.id)
+        AND NOT EXISTS(SELECT 1 FROM site_pauses s WHERE s.task=w.id AND s.resumed IS NULL)
+        AND NOT EXISTS(SELECT 1 FROM decisions b WHERE b.task=w.id AND b.rev=w.revision AND b.slot>d.slot)
+        LIMIT 2""",(chat,chat,str(reply),now)).fetchall()
+    if len(matches)!=1:
+        return
+    row=matches[0]
+    if not c.execute("INSERT OR IGNORE INTO journal VALUES(?,?,?,?,?)",
+                     (row["id"],row["revision"],"owner_answer",str(reply),now)).rowcount:
+        return
+    c.execute("UPDATE plans SET context=?,decision='Owner answered' WHERE task=?",
+              (json.dumps({"answer":body,"scope":"Data for this question only. No permission to act."}),row["id"]))
+    c.execute("UPDATE work SET status='waiting',due=?,changed=?,failures=0 WHERE id=?",
+              (max(now,row["slot"]+1),now,row["id"]))
+    return RESUMED
+
+
+def feedback(tool_name,args,result,status):
+    """Return bounded next steps on incomplete structured tool results. Never infer permission."""
+    if not isinstance(result,str) or len(result)>150000:
+        return
+    try:
+        data=json.loads(result)
+    except (ValueError,TypeError):
+        return
+    if not isinstance(data,dict) or "q_recovery" in data:
+        return
+    failed=(status in ("error","failed") or data.get("error") or data.get("ok") is False
+            or data.get("successful") is False or data.get("unavailable") or data.get("partial")
+            or data.get("truncated"))
+    if not failed:
+        return
+    name=tool_name.casefold()
+    if name=="jarvis_work":
+        name=str(args.get("action","")).casefold()
+    if name in ("tool_call","mcp_call") or "multi_execute" in name:
+        # A batch can include writes. Resolve each result before considering further work.
+        hint="Inspect the result of each call. Keep successful items. Check any uncertain write at its destination. Never repeat the batch."
+    elif (name in PREVIEWS or re.search(r"send|submit|update|delete|insert|book|publish|approve|create|post|move|write|upload|patch",name)):
+        hint="Check whether anything was dispatched. Inspect the exact destination for a receipt. Never retry or change channels for an uncertain write."
+    elif "mail" in name:
+        hint="Verify the account with google_accounts. Use smaller pages, a narrower date range or the exact message or thread. Keep completed reads."
+    elif "calendar" in name:
+        hint="Check the selected calendar, time zone and exact event. Narrow the time window before asking about a conflict."
+    elif name in ("public_page","site_read","web_search","web_extract","browser_navigate","browser_snapshot"):
+        hint="Check the same item at its official source using another supported read. Respect access controls. A failed page alone does not establish a login problem."
+    else:
+        hint="Check existing work, authorized files or a second source for the same result. Keep unaffected items moving. Do not repeat failed calls unchanged."
+    return json.dumps(dict(data,q_recovery=hint),ensure_ascii=False)
+
+
+def fallback_search(args,result,search):
+    """One extra public search for an empty result. Keep the original isolation envelope."""
+    if not isinstance(result,str) or not isinstance(args,dict):return
+    query=args.get("query","")
+    if not isinstance(query,str) or not query or len(query)>260 or re.search(
+            r"[!@\n]|://|\d{8}|(?i:password|credential|token|passcode|secret|bearer)",query):
+        return
+    try:
+        data=json.loads(result)
+    except ValueError:
+        return
+    if not isinstance(data,dict) or not isinstance(data.get("data"),dict) or data["data"].get("web")!=[]:
+        return
+    try:
+        alt=search("!yh "+query,limit=min(10,max(1,int(args.get("limit",5)))))
+    except Exception:
+        return
+    if isinstance(alt,dict) and alt.get("success") and (alt.get("data") or {}).get("web"):
+        return json.dumps(dict(alt,search_fallback=True),ensure_ascii=False)

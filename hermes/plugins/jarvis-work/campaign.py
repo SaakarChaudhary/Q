@@ -1,0 +1,1233 @@
+"""Explicit owner search mandate. Keep each employer independent of other open cases."""
+from concurrent.futures import ThreadPoolExecutor
+import base64
+import html
+import hashlib
+from types import SimpleNamespace
+import json
+import os
+import socket
+from pathlib import Path
+import re
+import time
+import uuid
+from datetime import datetime,timezone
+from html.parser import HTMLParser
+from urllib.parse import urlsplit,urljoin
+
+TICKETS=Path("/var/lib/q-job-requests")
+ACTIONS=["job_profile","job_start","job_answers","job_pause","job_status","job_renew"]
+
+
+
+def schema(c):
+    c.executescript("""
+    CREATE TABLE IF NOT EXISTS job_responses(ref TEXT PRIMARY KEY,case_id TEXT,kind TEXT,stamp INTEGER);
+    CREATE TABLE IF NOT EXISTS job_scans(account TEXT PRIMARY KEY,stamp INTEGER);
+    CREATE TABLE IF NOT EXISTS displayed_lists(task TEXT PRIMARY KEY,message TEXT,items TEXT);
+    CREATE TABLE IF NOT EXISTS job_profiles(id TEXT PRIMARY KEY,settings TEXT,active INTEGER,created INTEGER);
+    CREATE TABLE IF NOT EXISTS job_intents(anchor TEXT PRIMARY KEY,amount INTEGER,created INTEGER);
+    CREATE TABLE IF NOT EXISTS job_runs(task TEXT PRIMARY KEY,profile TEXT,revision INTEGER,anchor TEXT UNIQUE);
+    CREATE TABLE IF NOT EXISTS job_cases(id TEXT PRIMARY KEY,task TEXT,employer TEXT,source TEXT,
+      stage TEXT,question TEXT,answer TEXT,stamp INTEGER,receipt TEXT,UNIQUE(task,employer));
+    CREATE TABLE IF NOT EXISTS job_registrations(
+        id TEXT PRIMARY KEY,task TEXT,employer TEXT,site TEXT,stamp INTEGER,state TEXT,
+        UNIQUE(task,employer),UNIQUE(task,site));
+    CREATE TABLE IF NOT EXISTS job_writes(id TEXT PRIMARY KEY,task TEXT,employer TEXT,
+      source TEXT UNIQUE,stamp INTEGER,kind TEXT);
+    """)
+
+
+def intent(c,anchor,body):
+    # Only an authenticated inbound owner message can establish the numeric cap.
+    if not isinstance(body,str):
+        return
+    match=re.fullmatch(r"(?i)\s*(?:please )?(?:find and )?apply (?:to |for )?([1-9]\d{0,2}) (?:new |matching |more )?(?:jobs|employers|roles)(?: using (?:my )?saved (?:profile|criteria))?[.!]?\s*",body)
+    c.execute("DELETE FROM job_intents WHERE created<?",(time.time()-900,))
+    if match and scope(c):
+        c.execute("INSERT OR IGNORE INTO job_intents VALUES(?,?,?)",(anchor,int(match[1]),int(time.time())))
+
+
+def scope(c):
+    return c.execute("SELECT * FROM job_profiles WHERE active=1").fetchone()
+
+
+def defaults(c):
+    """Keep reusable facts across a pause. Never silently reactivate a schedule or delivery."""
+    row=c.execute("SELECT settings,active FROM job_profiles ORDER BY active DESC,rowid DESC LIMIT 1").fetchone()
+    if not row:
+        return {}
+    saved=json.loads(row["settings"])
+    saved.pop("start_now",None)
+    saved.pop("selection",None)
+    if not row["active"]:
+        for k in ("domains","daily","published","forms","register","verification_senders","discover_employers","signup_email"):
+            saved.pop(k,None)
+    return saved
+
+
+def approved_cv(w):
+    """Bind a preview to the specific PDF supplied by the owner."""
+    upload=current_cv(w)
+    if not upload:raise ValueError("No recent CV found in Q uploads")
+    file=Path(upload["file"])
+    if (file.parent!=w.home("q")/"cache/documents" or file.is_symlink() or
+            not 40<=file.stat().st_size<=5_000_000 or
+            not re.fullmatch(r"[\w ().+-]{1,210}\.pdf",file.name,re.I)):
+        raise ValueError("Check the CV file name and size")
+    document=dict(name=file.name,sha256=hashlib.sha256(file.read_bytes()).hexdigest())
+    cv_bytes(w,document)
+    return document
+
+
+_LPA=re.compile(r"(?i)(?:₹|INR|Rs\.?)?\s*(\d+(?:\.\d+)?)\s*(?:–|—|-|to)\s*(\d+(?:\.\d+)?)\s*(?:lakhs?|lacs?|LPA)\b")
+
+
+def pay_range(a):
+    """Annual INR, expressed in lakhs. Never turn an unparsed pay restriction into no filter."""
+    fields=(a.get("min_lpa"),a.get("max_lpa"))
+    rules=" ".join([a.get("instructions") or "",*a.get("required",[]),*a.get("review_rules",[])])
+    matches=_LPA.findall(rules)
+    if fields==(None,None) and not matches:
+        if re.search(r"(?i)₹|\b(?:lpa|lakhs?|salary|compensation|pay range)\b",rules):
+            raise ValueError("Supply the annual INR range as min_lpa and max_lpa.")
+        return {}
+    if fields==(None,None):
+        fields=tuple(map(float,matches[0]))
+    lo,hi=fields
+    if not all(type(n) in (float,int) and 0<n<=10000 for n in fields) or lo>hi:
+        raise ValueError("Check min_lpa and max_lpa. Put the lower amount first.")
+    if any((float(x),float(y))!=(lo,hi) for x,y in matches):
+        raise ValueError("Conflicting pay ranges. Use a single confirmed annual range.")
+    return dict(min_lpa=lo,max_lpa=hi)
+
+
+def pay_matches(job,profile):
+    if "min_lpa" not in profile:
+        return True
+    salary=job.get("baseSalary")
+    if salary is None:
+        # Employer JobPosting text only. Never use a board's inferred salary.
+        text=html.unescape(re.sub("<[^>]*>"," ",job.get("description") or ""))
+        if re.search(r"(?i)\b(estimated?|projected|potential|including bonus|variable pay|up to)\b",text):return False
+        bands=list(_LPA.finditer(text))
+        if len(bands)!=1:return False
+        band=bands[0]
+        context=text[max(0,band.start()-60):band.end()+24]
+        if not re.search(r"(?i)\b(salary|base pay|annual compensation|ctc|pay range)\b",context):return False
+        if not re.search(r"(?i)\b(LPA|annual|annually|per annum|per year)\b",context):return False
+        if not re.search(r"(?i)₹|\b(?:INR|Rs|LPA)\b",context):return False
+        return profile["min_lpa"]<=float(band[1])<=float(band[2])<=profile["max_lpa"]
+    if not isinstance(salary,dict) or salary.get("currency")!="INR":
+        return False
+    value=salary.get("value")
+    if not isinstance(value,dict) or value.get("unitText") not in ("YEAR","MONTH"):
+        return False
+    low=value.get("minValue",value.get("value"))
+    high=value.get("maxValue",value.get("value"))
+    if not all(type(x) in (int,float) for x in (low,high)):
+        return False
+    scale=12 if value["unitText"]=="MONTH" else 1
+    return profile["min_lpa"]*100000<=low*scale<=high*scale<=profile["max_lpa"]*100000
+
+
+def location_matches(job,allowed):
+    def norm(value):
+        if isinstance(value,dict):value=value.get("name") or ""
+        text=" ".join(str(value or "").casefold().split())
+        return "india" if text=="in" else text
+    if job.get("jobLocationType")=="TELECOMMUTE":
+        areas=job.get("applicantLocationRequirements") or []
+        if not isinstance(areas,list):areas=[areas]
+        countries={norm(x) for x in areas if norm(x)}
+        for v in allowed:
+            match=re.fullmatch(r"(?:fully )?remote(?:[, ]+(?:in )?([^()]+?))?(?: \(fully remote only\))?",norm(v))
+            if match and (not match[1] or norm(match[1]) in countries):return True
+        return False
+    places=job.get("jobLocation") or []
+    if not isinstance(places,list):places=[places]
+    for place in places:
+        address=place.get("address") if isinstance(place,dict) else None
+        if not isinstance(address,dict):continue
+        city=norm(address.get("addressLocality"))
+        region=norm(address.get("addressRegion"))
+        country=norm(address.get("addressCountry"))
+        for v in allowed:
+            parts=[norm(x) for x in v.split(",")]
+            if city and parts[0]==city and not city.startswith("remote"):
+                if len(parts)==1:return True
+                if len(parts)==2 and parts[1] in (country,region):return True
+                if len(parts)==3 and parts[2]==country and (not region or region==parts[1]):return True
+    return False
+
+
+def excluded(terms,company,title,full):
+    def key(s):
+        return " ".join(re.findall(r"[^\W_]+",s.casefold()))
+    employer=key(company)
+    role=key(company+" "+title)
+    for term in terms:
+        if term.casefold() in full:
+            return True
+        for alias in term.split(" / "):
+            clean=key(alias.split(" (")[0].split(" — ")[0])
+            if clean and clean in (employer,role):
+                return True
+    return False
+
+
+def setup(w,a):
+    selected=""
+    with w.db() as c:
+        a={**defaults(c),**a}
+        if a.get("task"):
+            batch=c.execute("""SELECT l.items FROM displayed_lists l JOIN work w ON w.id=l.task WHERE w.id=?
+                AND w.status IN ('waiting','running') AND w.expires>? AND NOT EXISTS
+                (SELECT 1 FROM job_runs WHERE task=w.id)""",(a["task"],time.time())).fetchone()
+            if not batch or a.get("daily") or a.get("start_now"):
+                raise ValueError("Use one open shortlist without a new schedule.")
+            selected=", ".join(x["label"] for x in json.loads(batch[0]))
+    missing=[key for key in ("account","name","roles","locations","target") if not a.get(key)]
+    if missing:raise ValueError("Missing profile fields: "+", ".join(missing)+". Use job_status and the current CV.")
+    account=w.clean(a["account"],160).casefold()
+    if not re.fullmatch(r"[a-z0-9][a-z0-9.+_-]+@gmail\.com",account):
+        raise ValueError("Choose a connected Gmail address for job applications.")
+    resume=w.clean(a.get("resume") or "uploaded",360)
+    note=a.get("message") or ("Please find my CV attached for your consideration." if resume=="uploaded"
+                              else "Please find my CV below for your consideration.")
+    profile={"account":account,"name":w.clean(a["name"],120),"resume":resume,"message":w.clean(note,640)}
+    if resume=="uploaded":
+        profile["cv_pdf"]=approved_cv(w)
+        resume=profile["cv_pdf"]["name"]
+    else:
+        u=urlsplit(resume)
+        if u.scheme!="https" or not u.hostname or u.username or u.password or any(x.isspace() for x in resume):
+            raise ValueError("Use the uploaded PDF or an approved HTTPS résumé link")
+    if a.get("phone"):
+        profile["phone"]=w.clean(a["phone"],24)
+        if not re.fullmatch(r"[+0-9 ()-]{7,24}",profile["phone"]):raise ValueError("Check phone")
+    if a.get("linkedin"):
+        profile["linkedin"]=w.clean(a["linkedin"],150)
+        if not re.fullmatch(r"https://(?:www[.])?linkedin[.]com/in/[a-zA-Z0-9_-]+/?",profile["linkedin"]):
+            raise ValueError("Check profile link")
+    for k in ("roles","locations","required","exclude"):
+        data=a.get(k,[])
+        if not isinstance(data,list) or len(data)>20 or (not data and k in ("roles","locations")):
+            raise ValueError("Provide roles and locations as lists")
+        profile[k]=[w.clean(s,240 if k in ("required","exclude") else 100) for s in data]
+    profile.update(pay_range(a))
+    rules=list(a.get("review_rules",[]))
+    if a.get("instructions"):
+        if not isinstance(a["instructions"],str) or len(a["instructions"])>3000:
+            raise ValueError("Keep profile instructions under 3,000 characters. Put the pay range, skills and locations in their own fields.")
+        rules.append(w.clean(a["instructions"],3000))
+    for term in profile["required"][:]:
+        if len(term)>80 or _LPA.search(term):
+            rules.append(term)
+            profile["required"].remove(term)
+    if rules:profile["review_rules"]=list(dict.fromkeys(rules))
+    if type(a["target"]) is not int or not 1<=a["target"]<=100:
+        raise ValueError("Choose a maximum of 1–100 employers per request.")
+    profile["target"]=a["target"]
+    if selected:
+        if len(json.loads(batch[0]))>profile["target"]:raise ValueError("Shortlist exceeds the limit.")
+        profile["selection"]=a["task"]
+    profile["daily"]=a.get("daily") is True
+    # The daily scheduler already launches today's first run.
+    profile["start_now"]=a.get("start_now") is True and not profile["daily"]
+    facts={k:w.clean(a[k],480 if k in ("skills","work_mode") else 140) for k in ("skills","notice_period","availability","travel","relocation","work_mode") if a.get(k)}
+    for k,v in facts.items():
+        if re.search(r"[\r\n]|(?i:password|otp|https?://|@)|[0-9]{6}",v):
+            raise ValueError("Keep private details out of reusable application answers.")
+    profile.update(facts)
+    domains=a.get("domains",[])
+    if not isinstance(domains,list) or any(not isinstance(x,str) or not re.fullmatch(
+            r"(?i)[a-z0-9][a-z0-9.-]*\.[a-z]{2,}",x) for x in domains):
+        raise ValueError("Choose exact employer domains or leave blank for research only.")
+    profile["domains"]=sorted({x.lower() for x in domains})
+    profile["published"]=a.get("published") is True
+    # Existing PDF profiles approved form uploads only. Never widen them implicitly.
+    profile["email_cv"]=bool(profile.get("cv_pdf") and profile["published"])
+    profile["discover_employers"]=a.get("discover_employers") is True and a.get("forms") is True
+    profile["forms"]=(bool(domains) or profile["discover_employers"]) and a.get("forms") is True
+    if a.get("register") and Path(__file__).with_name("portable").is_file():
+        raise ValueError("Automatic registration requires an external sign-in service and is disabled in this distribution.")
+    profile["register"]=profile["forms"] and a.get("register") is True
+    profile["signup_email"]=profile["register"] and a.get("signup_email") is True
+    senders=a.get("verification_senders",[]) if profile["register"] else []
+    if not isinstance(senders,list):
+        raise ValueError("Provide the approved sender addresses as a list.")
+    verified={}
+    for value in senders:
+        sender=w.clean(value,160).lower()
+        if not re.fullmatch(r"[a-z0-9][a-z0-9._+-]{0,63}@[a-z0-9][a-z0-9.-]+[.][a-z]{2,24}",sender):
+            raise ValueError("Use the exact approved sender address.")
+        host=sender.split("@")[1]
+        if (host in verified or host=="gmail.com" or ".." in host or
+            not any(host==d or host.endswith("."+d) for d in profile["domains"])):
+            raise ValueError("Use one verification sender per approved employer host.")
+        verified[host]=sender
+    profile["verification_senders"]=sorted(verified.values())
+    if re.search(r"[\u202a-\u202e\u2066-\u2069]",json.dumps(profile,ensure_ascii=False)):
+        raise ValueError("Remove hidden formatting")
+    if any(re.search(r"[\r\n\x00-\x1f]",s) for s in [profile['name'],*profile["roles"],*profile["locations"],*profile["required"],*profile["exclude"]]):
+        raise ValueError("Check profile text")
+    w.connected.mailbox(account)
+    join=lambda k:", ".join(profile[k]) or "None"
+    facts_preview="".join(f"{k.replace('_',' ').title()} · {v}\n" for k,v in facts.items())
+    if "min_lpa" in profile:
+        facts_preview+=f"Verified employer pay · ₹{profile['min_lpa']:g}–{profile['max_lpa']:g} LPA. Skip missing or out-of-range pay.\n"
+    if rules:
+        facts_preview+="Review criteria · "+" ".join(profile["review_rules"])+"\n"
+    if profile.get("cv_pdf") and not (profile["forms"] or profile["email_cv"]):
+        raise ValueError("Choose forms or published employer email addresses for the uploaded PDF.")
+    facts_preview+="".join(f"{k.title()} · {profile[k]}\n" for k in ("phone","linkedin") if profile.get(k))
+    body=(f"Use these settings for future job searches until I turn them off?\n"
+          f"{profile['name']} · {account}\nRoles · {join('roles')}\nLocations · {join('locations')}\n"
+          f"Must include · {join('required')}\nExclude · {join('exclude')}\n"
+          f"{facts_preview}Résumé · {resume}\nApplication note · {profile['message']}\n"
+          f"Daily limit · {profile['target']} distinct employers. "
+          +("Apply only to this shortlist now · "+selected+". " if selected else
+            "Start now and repeat each IST day until paused. " if profile["daily"] else
+            "Start once on approval, through midnight IST. " if profile["start_now"] else
+            "Start only on a new direct request like ‘apply to 30 jobs’. ")+
+          ("Email this note, your name and the attached PDF to published application addresses on approved domains and recruiting inboxes listed on matching employer job pages. Subject is Application — role title." if profile["email_cv"] else
+           "No application emails. Attach this PDF directly to matching employer forms." if profile.get("cv_pdf") else "Send this note, name and résumé link to published application addresses on these employer domains "
+           "without asking again · "+join("domains")+". Subject is Application — role title." if domains else
+           ("Send this note, name and résumé link to publicly listed recruiting mailboxes on matching employers’ own job pages. Subject is Application — role title." if profile["published"] else
+            "No application emails." if profile["forms"] else "Prepare matches only. No automatic sends."))+
+          (" Also cover other employers’ published recruiting mailboxes." if domains and profile["published"] and not profile["email_cv"] else "")+
+          (" Submit matching browser forms on approved sites with the details above." if profile["forms"] else " No automatic forms.")+
+          (" Include newly discovered career sites linked from matching employers’ own websites, without asking separately for each employer." if profile["discover_employers"] else "")+
+          (" Create required employer logins within that daily limit and save them in Q Vault." if profile["register"] else " No new accounts.")+
+          (" For a new signup, let Vault verify an authenticated email from that exact site and remember its sender after success." if profile["signup_email"] else "")+
+          (" Use site-matched email verification for registration and future sign-in from "+join("verification_senders")+"." if verified else "")+
+          "\nOther sites require review. No payments, new legal consents or invented answers. "
+          "Track replies from employer domains for 30 days while active. Replaces any previous search. Pause with ‘pause job applications’.")
+    ident=uuid.uuid4().hex
+    preview=body+f"\nReference {ident[:12]}\nReply to this preview with yes or no."
+    if len(preview.encode('utf-16-le'))>7900:
+        raise ValueError("Shorten the profile preview by removing repeated details from instructions. Keep all hard filters.")
+    preview=w.clean(preview,3950)
+    if len(search_instructions(profile))>4000:
+        raise ValueError("The search criteria exceed 4,000 characters. Condense the notes before approval.")
+    now=int(time.time())
+    expires=w.goals.deadline("today",now,now) if profile["start_now"] else w.operations.OPEN_DRAFT
+    with w.db() as c:
+        if selected:
+            expires=c.execute("SELECT expires FROM work WHERE id=?",(profile["selection"],)).fetchone()[0]
+        c.execute("UPDATE approvals SET state='cancelled' WHERE state='pending' AND json_extract(payload,'$.action')='job_profile'")
+        c.execute("""INSERT INTO approvals(id,origin,preview,expires,payload,state,changed)
+            VALUES(?,'q',?,?,?,'pending',?)""",(ident,preview,expires,json.dumps(dict(action="job_profile",profile=profile)),now))
+    return dict(show_exactly=preview,id=ident,state="pending")
+
+
+def deactivate(c):
+    for (ident,) in c.execute("SELECT id FROM job_registrations WHERE state='pending'"):
+        if re.fullmatch(r"[a-f0-9]{32}",ident):
+            (TICKETS/ident).unlink(missing_ok=True)
+    c.execute("UPDATE job_registrations SET state='revoked' WHERE state='pending'")
+    c.execute("DELETE FROM job_intents")
+    c.execute("UPDATE approvals SET state='cancelled' WHERE task IN (SELECT task FROM job_runs) AND state IN ('pending','ready')")
+    c.execute("UPDATE job_profiles SET active=0 WHERE active=1")
+    c.execute("""UPDATE work SET status='cancelled',claim=NULL,revision=revision+1,due=NULL
+       WHERE id IN (SELECT task FROM job_runs) AND status IN ('running','waiting','blocked')""")
+    c.execute("UPDATE approvals SET state='cancelled' WHERE state IN ('pending','ready') AND json_extract(payload,'$.action')='job_profile'")
+
+
+def activate(w,row,profile):
+    if profile.get("cv_pdf") and approved_cv(w)!=profile["cv_pdf"]:
+        return "held",None,"The CV has changed. I held the search until you review the new version."
+    now=int(time.time())
+    with w.db() as c:
+        origin=c.execute("SELECT * FROM approvals WHERE id=? AND origin='q' AND state='sending' AND mid IS NOT NULL AND expires>?",
+                         (row["id"],now)).fetchone()
+        if not origin or json.loads(origin["payload"])["profile"]!=profile:
+            raise ValueError("Exact owner approval missing")
+        selected=profile.get("selection")
+        if selected:
+            active=c.execute("""SELECT revision FROM work WHERE id=? AND status IN ('waiting','running')
+                  AND expires>? AND id IN (SELECT task FROM displayed_lists)""",(selected,now)).fetchone()
+            if not active:raise ValueError("Shortlist closed")
+        deactivate(c)
+        if selected:
+            c.execute("INSERT INTO job_runs VALUES(?,?,?,?)",(selected,row["id"],active[0],"listed:"+selected))
+            c.execute("UPDATE work SET due=? WHERE id=? AND status='waiting'",(now,selected))
+        c.execute("INSERT INTO job_profiles VALUES(?,?,1,?)",(row["id"],json.dumps(profile),now))
+    message=("I’ll continue with the shortlisted roles." if selected else "Daily search enabled." if profile["daily"] else
+             "One search approved for today." if profile.get("start_now") else "Search settings saved.")
+    return "verified",row["id"],message+" Say “pause job applications” to stop."
+
+
+def external_receipts(c):
+    """Receipt-backed external work survives profile changes and is never Q's credit."""
+    rows=c.execute("""SELECT j.employer,j.source,j.stamp,w.title,w.evidence,
+        (SELECT MAX(s.stamp) FROM journal s WHERE s.task=w.id AND s.revision=w.revision
+         AND s.event='screening_confirmed' AND s.stamp>=j.stamp
+         AND s.marker LIKE 'external:gmail:%') AS screening
+        FROM job_writes j JOIN work w ON w.id=j.task
+        WHERE j.kind='external_confirmed' AND w.origin='q' AND w.status='completed' AND j.id=w.evidence
+        ORDER BY j.stamp DESC LIMIT 100""")
+    return [dict(employer=r["employer"],title=r["title"],source=r["source"],application_received_at=r["stamp"],
+                 screening_received_at=r["screening"],submitted_by_q=False)
+            for r in rows if re.fullmatch(r"external:gmail:[a-f0-9]{64}",r["evidence"] or "")]
+
+
+def handle(w,a,anchor):
+    action=a["action"]
+    if action=="job_profile":
+        return setup(w,a)
+    if action=="job_renew":
+        with w.db() as c:
+            prior=c.execute("""SELECT payload,state FROM approvals WHERE origin='q'
+                AND json_extract(payload,'$.action')='job_profile' ORDER BY rowid DESC LIMIT 1""").fetchone()
+            if not prior or prior["state"]!="expired":
+                raise ValueError("No expired search preview available. Check current settings first.")
+            settings=json.loads(prior["payload"])["profile"]
+            if settings.get("selection"):raise ValueError("Check the original shortlist before preparing a new preview.")
+        return setup(w,settings)
+    with w.db() as c:
+        if action=="job_pause":
+            deactivate(c)
+            return {"active":False}
+        p=scope(c)
+        if action=="job_status":
+            cases=c.execute("""SELECT j.id,j.employer,j.source,j.stage,j.question,j.receipt FROM job_cases j
+                 JOIN job_runs r ON r.task=j.task WHERE r.profile=? ORDER BY j.stamp DESC LIMIT 100""",
+                 (p["id"] if p else "",)).fetchall()
+            registrations=c.execute("""SELECT a.site,a.state,a.stamp FROM job_registrations a
+                JOIN job_runs r ON r.task=a.task WHERE r.profile=? ORDER BY a.stamp DESC LIMIT 100""",
+                (p["id"] if p else "",)).fetchall()
+            signals=c.execute("""SELECT i.label,s.kind,s.stamp FROM job_responses s JOIN job_cases j ON j.id=s.case_id
+                      JOIN goal_items i ON i.task=j.task AND i.identity=j.employer
+                      ORDER BY s.stamp DESC LIMIT 100""").fetchall()
+            preview=c.execute("""SELECT state,expires FROM approvals WHERE origin='q' AND
+                json_extract(payload,'$.action')='job_profile' ORDER BY rowid DESC LIMIT 1""").fetchone()
+            tracked=[dict(r) for r in c.execute("""SELECT w.title, f.stamp, f.confirmed IS NOT NULL AS acknowledged
+                FROM followups f JOIN work w ON w.id=f.task WHERE f.kind='application'
+                ORDER BY f.stamp DESC LIMIT 100""")]
+            return dict(last_setup=dict(preview) if preview else None,tracked=tracked,
+                        external_confirmations=external_receipts(c),
+                        uploaded_cv=current_cv(w),profile=json.loads(p["settings"]) if p else None,saved=defaults(c),cases=[dict(x) for x in cases],
+                        registrations=[dict(x) for x in registrations],reply_signals=[dict(s) for s in signals])
+        if not p:
+            raise ValueError("Ask once for a mailbox, job criteria and approved application details, then use job_profile.")
+        settings=json.loads(p["settings"])
+        if action=="job_answers":
+            return [dict(x) for x in c.execute("""SELECT i.label,i.source,i.stage,q.field FROM goal_items i
+             JOIN job_runs r ON i.task=r.task JOIN work w ON w.id=r.task LEFT JOIN goal_questions q
+             ON q.task=i.task AND q.identity=i.identity AND q.answer IS NULL
+             WHERE r.profile=? AND w.status IN ('running','waiting') AND i.stage IN ('question','review','connection') LIMIT 40""",(p["id"],))]
+        msg=c.execute("SELECT * FROM job_intents WHERE anchor=? AND created>?",(anchor,time.time()-900)).fetchone()
+        if settings["daily"]:raise ValueError("Daily goal already active. Check job_status.")
+        if not msg or msg["amount"]!=a.get("target") or msg["amount"]>settings["target"]:
+            raise ValueError("Use the count requested in the current owner message, within the saved limit.")
+        existing=c.execute("SELECT task FROM job_runs WHERE anchor=?",(anchor,)).fetchone()
+        if existing:return dict(id=existing["task"],duplicate=True)
+    return launch(w,p,anchor,msg["amount"])
+
+
+PUBLIC_SEARCH = ("For public job searches, use short queries. On SearXNG, if the default engines "
+    "return empty results, try one short web_search query prefixed with !yh, then verify the "
+    "opening on the employer's site. Never include applicant details, private text or personal identifiers.")
+
+
+def search_instructions(settings):
+    criteria={k:settings[k] for k in ("roles","locations","required","exclude","review_rules","min_lpa","max_lpa","skills","notice_period","availability","travel","relocation","work_mode") if k in settings}
+    return ("Find active jobs matching all saved criteria. Prefer employer career pages with JobPosting markup. "
+        "Each item needs a direct public HTTPS source URL for one live opening and the official organization name. "
+        "Use individual postings rather than aggregators. Other code handles approved applications. Never apply, message, "
+        "register, use passwords or request codes in this research step. Continue looking independently. "
+        "Do not include the current employer, staffing intermediaries, inactive or stale postings. "
+        "Use links from employer homepages and official career indexes. Prefer the actual apply page over a board mirror. "
+        +PUBLIC_SEARCH+" "+json.dumps(criteria,ensure_ascii=False))
+
+
+def launch(w,p,anchor,amount):
+    now=int(time.time())
+    settings=json.loads(p["settings"])
+    expires=w.goals.deadline("today",now,now)
+    if expires<=now+1:
+        raise ValueError("Day ending")
+    task=w.create("q",dict(title="Job search",source_id="jobs:"+anchor,parallel=True,target=amount,unit="employers",
+        metric="applications",family="job_search",expires=datetime.fromtimestamp(expires,timezone.utc).isoformat(),
+        instructions=search_instructions(settings)),w.owner(),anchor)
+    with w.db() as c:
+        active=scope(c)
+        if not active or active["id"]!=p["id"]:
+            c.execute("UPDATE work SET status='cancelled',due=NULL WHERE id=?",(task["id"],))
+            raise ValueError("Profile changed")
+        c.execute("INSERT OR IGNORE INTO job_runs VALUES(?,?,?,?)",(task["id"],p["id"],task["revision"],anchor))
+    return task
+
+
+class JobPage(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.scripts=[]
+        self.links=[]
+        self.script=None
+        self.link=None
+    def handle_starttag(self,tag,attrs):
+        d=dict(attrs)
+        if tag=="script" and d.get("type")=="application/ld+json":
+            self.script=[]
+        if tag=="a" and d.get("href"):
+            self.link=[d["href"],""]
+    def handle_data(self,data):
+        if self.script is not None:self.script.append(data)
+        if self.link:self.link[1]+=data
+    def handle_endtag(self,tag):
+        if tag=="script" and self.script is not None:
+            try:
+                doc=json.loads("".join(self.script))
+                self.scripts.extend(doc if isinstance(doc,list) else doc.get("@graph",[doc]))
+            except (ValueError,AttributeError):pass
+            self.script=None
+        if tag=="a" and self.link:
+            self.links.append(self.link)
+            self.link=None
+
+
+def public_page(w,url):
+    site=w.site.origin(url)
+    res=w.site.request(site,dict(url=url,method="GET",headers={"accept":"text/html"}),b"")
+    if res["status"]!=200:raise ValueError("Posting unavailable")
+    parsed=JobPage()
+    parsed.feed(base64.b64decode(res["body"]).decode("utf8","replace"))
+    return parsed
+
+
+def registrable(domain):
+    """Require a registrable apex rather than trusting an arbitrary subdomain as an employer."""
+    import ctypes
+    try:
+        lib=ctypes.CDLL("libpsl.so.5")
+        lib.psl_builtin.restype=ctypes.c_void_p
+        lib.psl_registrable_domain.argtypes=(ctypes.c_void_p,ctypes.c_char_p)
+        lib.psl_registrable_domain.restype=ctypes.c_char_p
+        ctx=lib.psl_builtin()
+        return bool(ctx) and lib.psl_registrable_domain(ctx,domain.encode("ascii"))==domain.encode("ascii")
+    except (AttributeError,OSError,UnicodeError):
+        return False
+
+
+def verified_careers(w,source,label,home,domain):
+    """Require a separate link from the employer's site. A listing cannot authorize itself."""
+    origin=w.site.origin(source)
+    host=urlsplit(source).hostname
+    company=w.goals.identity(label)
+    if not company or not isinstance(home,str) or not registrable(domain):return False
+    base=urlsplit(home)
+    if (base.scheme!="https" or base.hostname not in {domain,"www."+domain} or
+        base.username or base.password or base.port or base.query or base.fragment):
+        return False
+    first_party=host==domain or host.endswith("."+domain)
+    # Shared ATS hosts must have a dedicated tenant origin. Never share credentials across path tenants.
+    tenant=host.split(".")[0]
+    if not first_party and not (host.endswith((".myworkdayjobs.com",".successfactors.com",".successfactors.eu"))
+            and len(tenant)>=3 and w.goals.identity(tenant)==company):
+        return False
+    root=f"https://{base.hostname}/"
+    if source.rstrip("/")==root.rstrip("/"):return False
+    page=public_page(w,root)
+    brand=domain.split(".")[0].replace("-","")
+    names=[x.get("name") for x in page.scripts if isinstance(x,dict) and x.get("@type") in
+           ("Organization","Corporation","LocalBusiness") and isinstance(x.get("name"),str)]
+    if names:
+        if company not in {w.goals.identity(x) for x in names}:return False
+    elif brand!=company or len(brand)<3:
+        return False
+    def linked(document,base_url):
+        for href,text in document.links:
+            target=urljoin(base_url,href).split("#")[0]
+            try:
+                dest=w.site.origin(target)
+            except ValueError:
+                continue
+            if target.rstrip("/")==source.rstrip("/"):
+                return True
+            path=urlsplit(target).path.rstrip("/")
+            if (dest==origin and dest!=root.rstrip("/") and
+                re.fullmatch(r"(?i)(?:our |search |view |all |explore )?(careers|jobs|open positions|job openings|vacancies|join us)",text.strip())
+                and (not path or urlsplit(source).path.startswith(path+"/"))):
+                return True
+        return False
+    if linked(page,root):return True
+    # One internal careers index is enough to corroborate the dedicated portal.
+    for href,text in page.links:
+        if not re.fullmatch(r"(?i)(?:our |view )?(careers|jobs|join us|open positions)",text.strip()):
+            continue
+        index=urljoin(root,href).split("#")[0]
+        if (index.startswith(root) and index.rstrip("/") not in (source.rstrip("/"),root.rstrip("/"))):
+            return linked(public_page(w,index),index)
+    return False
+
+
+def portal_links(w,page,url,origin):
+    choices={}
+    for href,text in page.links:
+        dest=urljoin(url,href)
+        try:
+            if w.site.origin(dest)!=origin:continue
+        except ValueError:
+            continue
+        title=" ".join(text.split())
+        for key,pattern in (
+            ("signup",r"register|create (?:an? )?(?:candidate )?account|sign up|new user"),
+            ("login",r"sign in|log in|login|candidate login|already registered"),
+            ("receipt",r"my applications|application status|view applications|my job applications|candidate home"),
+            ("apply",r"apply(?: now| online| for this (?:job|role|position))?|submit application")
+        ):
+            if re.fullmatch(pattern,title,re.I):
+                choices.setdefault(key,set()).add(dest)
+    if any(len(v)!=1 for v in choices.values()):
+        raise ValueError("Ambiguous portal route")
+    return {k:next(iter(v)) for k,v in choices.items()}
+
+
+def listing(w,source,label,profile,*,restored=False):
+    site=w.site.origin(source)
+    if profile.get("cv_pdf"):
+        rendered=(w.site.inspect(w,source,job_listing=True)["untrusted_page"] if restored
+                  else w.site.browser_page(w,source))
+        parsed=SimpleNamespace(links=rendered.get("links",[]),scripts=rendered.get("postings",[]))
+    else:
+        parsed=public_page(w,source)
+    records=[x for x in parsed.scripts if isinstance(x,dict) and x.get("@type")=="JobPosting"]
+    if len(records)!=1:raise ValueError("Unsupported posting structure")
+    job=records[0]
+    org=job["hiringOrganization"]
+    if w.goals.identity(org["name"])!=w.goals.identity(label):raise ValueError("Employer mismatch")
+    host=urlsplit(site).hostname
+    home=org.get("url") or org["sameAs"]
+    domain=urlsplit(home).hostname.lower().removeprefix("www.")
+    if (not re.fullmatch(r"[a-z0-9.-]+\.[a-z]{2,}",domain) or ".." in domain or
+        domain in {"co.in","co.uk","com.au","com.br","github.io","pages.dev","netlify.app","vercel.app","gmail.com"}):
+        raise ValueError("Employer site required")
+    direct=host==domain or host.endswith("."+domain)
+    if "." not in domain or not (direct or profile.get("discover_employers")):
+        raise ValueError("No direct employer domain match")
+    expires=datetime.fromisoformat(job["validThrough"].replace("Z","+00:00"))
+    if not expires.tzinfo or expires.timestamp()<=time.time():
+        raise ValueError("Closing time unavailable or passed")
+    title=w.clean(job["title"],140)
+    if re.search(r"[\r\n\x00-\x1f]",title):raise ValueError("Invalid title")
+    description=html.unescape(re.sub("<[^>]*>"," ",job.get("description","")))
+    full=" ".join((title,org["name"],description)).casefold()
+    if (title.casefold() not in {x.casefold() for x in profile["roles"]} or
+        not location_matches(job,profile["locations"]) or
+        not pay_matches(job,profile) or
+        not all(t.casefold() in full for t in profile["required"]) or
+        excluded(profile["exclude"],org["name"],title,full)):
+        return None
+    links=portal_links(w,parsed,source,site)
+    addresses={href[7:].split("?")[0] for href,text in parsed.links if href.startswith("mailto:") and
+               re.fullmatch(r"(?i)apply(?: now| by email)?|submit application",text.strip())}
+    if len(addresses)==1:
+        addr=next(iter(addresses))
+        if direct and re.fullmatch(r"[\w.+-]+@"+re.escape(domain),addr,re.I):links["email"]=addr
+    allowed=direct and domain in profile["domains"]
+    if profile.get("cv_pdf"):links.setdefault("apply",source)
+    if not allowed and profile.get("discover_employers") and links.get("apply"):
+        allowed=verified_careers(w,source,label,home,domain)
+    if not direct and not allowed:raise ValueError("No verified employer link")
+    return dict(site=site,domain=domain,title=title,expires=int(expires.timestamp()),links=links,portal_allowed=allowed)
+
+
+def day_start(w,now):
+    return w.goals.deadline("today",now,now)-86400
+
+
+def start_scheduled(w):
+    now=int(time.time())
+    with w.db() as c:
+        p=scope(c)
+        if not p:return
+        settings=json.loads(p["settings"])
+        start=day_start(w,now)
+        if settings["daily"]:
+            anchor=f"daily:{p['id']}:{start}"
+        elif settings.get("start_now") and p["created"]>=start:
+            anchor=f"once:{p['id']}"
+        else:
+            return
+        if c.execute("SELECT 1 FROM job_runs WHERE anchor=?",(anchor,)).fetchone():return
+        used=c.execute("SELECT count(*) FROM job_writes WHERE stamp>=?",(start,)).fetchone()[0]
+    if settings["target"]>used:
+        launch(w,p,anchor,settings["target"]-used)
+
+
+def live(c,task,now):
+    return c.execute("""SELECT p.settings,w.revision,w.expires FROM job_runs r JOIN work w
+        ON w.id=r.task AND w.revision=r.revision JOIN job_profiles p ON p.id=r.profile
+        WHERE p.active=1 AND r.task=? AND w.status IN ('waiting','running') AND w.expires>?""",
+        (task,now)).fetchone()
+
+
+def prepare(w,candidate):
+    task=candidate["task"]
+    key=candidate["identity"]
+    url=candidate["source"]
+    with w.db() as c:
+        run=live(c,task,time.time())
+        if not run:return
+        settings=json.loads(run["settings"])
+    kind="review"
+    question="Review the employer portal before applying."
+    post=None
+    form=None
+    try:
+        if w.site.careers_view(url):
+            # Public portal inspection cannot establish consent or authorize a write.
+            view=w.site.browser_page(w,url)
+            if view["view"]=="listing" and view["links"]:
+                view=w.site.browser_page(w,view["links"][0][0])
+            if view["view"]=="application" and view["fields"]:
+                mandatory=[x for x in view["fields"] if x["required"]]
+                question=("The employer’s form is open. The privacy notice needs your review." if any(
+                    x["type"]=="checkbox" and "privacy" in x["label"].casefold() for x in mandatory)
+                    else "The application form is open. It needs a separate review before submission.")
+            post={}
+        else:
+            restored=False
+            if settings.get("cv_pdf"):
+                with w.db() as c:
+                    restored=bool(c.execute("""SELECT 1 FROM journal WHERE task=? AND revision=?
+                        AND event='portal_reconnected' AND marker=?""",
+                        (task,run["revision"],w.key(url,w.site.origin(url)))).fetchone())
+            post=listing(w,url,candidate["label"],settings,restored=restored)
+        if post is None:
+            kind,question="excluded","Outside saved criteria."
+        elif not post:
+            kind="review"
+        elif (not settings.get("cv_pdf") or settings.get("email_cv")) and post["links"].get("email") and (post["domain"] in settings["domains"] or (
+                settings["published"] and re.fullmatch(r"(?i)(?:jobs|careers|recruitment|hiring|applications|talent)@[^@]+",
+                                                       post["links"]["email"]))):
+            kind,question="ready",None
+        elif settings["forms"] and post["links"].get("apply") and post.get("portal_allowed"):
+            form=portal(w,candidate,post,settings)
+            if form:
+                kind,question="ready",None
+    except w.site.HumanStep as step:
+        # An initial listing can challenge before we know its apply link.
+        # Reconnect only an approved host or a recognized dedicated Workday tenant.
+        host=urlsplit(url).hostname or ""
+        known=host in settings["domains"] or (settings.get("discover_employers") and
+               re.fullmatch(r"[a-z0-9-]+\.wd[0-9]+\.myworkdayjobs\.com",host))
+        if (post is None and known and settings["forms"] and settings.get("cv_pdf")
+                and step.site==w.site.origin(url) and not w.site.careers_view(url)):
+            post=dict(site=step.site)
+        if step.kind in ("challenge","login") and post and step.site==post["site"]:
+            kind,question="connection",str(step)
+            generation=w.site.generation(w.ROOT,step.site)
+            binding=w.site.vault_request(w.ROOT,step.site).get("binding","") if step.kind=="login" else None
+    except (OSError,RuntimeError):
+        if post is None:
+            with w.db() as c:
+                c.execute("UPDATE goal_items SET updated=? WHERE task=? AND identity=? AND stage='candidate'",
+                          (int(time.time()),task,key))
+            return
+    except (KeyError,AttributeError,TypeError,ValueError):
+        pass
+    now=int(time.time())
+    with w.db() as c:
+        current=live(c,task,now)
+        if not current or current["revision"]!=run["revision"]:return
+        if not c.execute("""SELECT 1 FROM goal_items WHERE task=? AND identity=? AND source=? AND stage='candidate'""",
+                         (task,key,url)).fetchone():return
+        ident=uuid.uuid4().hex
+        if not c.execute("INSERT OR IGNORE INTO job_cases VALUES(?,?,?,?,?,?,NULL,?,NULL)",
+                         (ident,task,key,url,kind,question,now)).rowcount:return
+        if kind=="connection":
+            if w.batches.hold_site(c,(task,run["revision"],post["site"]),generation,binding):
+                w.operations.notice(w,c,"q",f"{candidate['label']} needs a site check. {question} I’ll continue with other matches.",now)
+        if kind=="ready":
+            payload=form or dict(action="email",employer=candidate["label"],account=settings["account"],
+                         to=post["links"]["email"],subject="Application — "+post["title"],
+                         body=settings["message"]+"\n\n"+settings["name"],campaign=ident)
+            if not form:
+                payload["source"]=url
+                if settings.get("email_cv"):
+                    payload["cv_pdf"]=settings["cv_pdf"]
+                else:
+                    payload["body"]+="\n"+settings["resume"]
+            payload["campaign"]=ident
+            if form:
+                c.execute("INSERT INTO site_checks VALUES(?,?,0,NULL)",(ident,form["generation"]))
+            c.execute("""INSERT INTO approvals(id,origin,expires,payload,state,changed,task,revision)
+                         VALUES(?,'q',?,?,'ready',?,?,?)""",
+                (ident,min(now+900,run["expires"],post["expires"]),json.dumps(payload),now,task,run["revision"]))
+        else:
+            c.execute("UPDATE goal_items SET stage=?,detail=? WHERE task=? AND identity=?",(kind,question,task,key))
+            c.execute("UPDATE work SET due=min(due,?) WHERE id=? AND status='waiting'",(now+1,task))
+
+
+def reserve(c,w,row,now):
+    """In the same transaction as the goal slot. Unknown delivery keeps its reservation."""
+    run=live(c,row["task"],now)
+    case=c.execute("SELECT * FROM job_cases WHERE id=? AND task=? AND stage='ready'",
+                   (row["id"],row["task"])).fetchone()
+    if not run or not case:return False
+    settings=json.loads(run["settings"])
+    used=c.execute("SELECT count(*) FROM job_writes WHERE stamp>=?",(day_start(w,now),)).fetchone()[0]
+    if used>=settings["target"] or w.continuity.seen(c,case["source"]):return False
+    if c.execute("SELECT 1 FROM job_writes WHERE employer=? AND stamp>=?",(case["employer"],day_start(w,now))).fetchone():return False
+    if not c.execute("INSERT OR IGNORE INTO job_writes VALUES(?,?,?,?,?,?)",
+                     (row["id"],row["task"],case["employer"],case["source"],now,json.loads(row["payload"])["action"])).rowcount:return False
+    c.execute("UPDATE job_cases SET stage='sending' WHERE id=?",(row["id"],))
+    return True
+
+
+def tick(w):
+    start_scheduled(w)
+    now=int(time.time())
+    with w.db() as c:
+        c.execute("""UPDATE job_cases SET stage='review',question='Check the posting again.'
+                     WHERE stage='ready' AND id IN (SELECT id FROM approvals WHERE state IN ('cancelled','expired'))""")
+        cases=c.execute("""SELECT i.* FROM goal_items i JOIN job_runs r ON r.task=i.task
+            JOIN work w ON w.id=r.task AND w.revision=r.revision JOIN job_profiles p ON p.id=r.profile
+            LEFT JOIN job_cases j ON j.task=i.task AND j.employer=i.identity
+            WHERE w.status IN ('waiting','running') AND w.expires>? AND p.active=1 AND i.stage='candidate'
+            AND j.id IS NULL ORDER BY i.updated,i.rowid LIMIT 3""",(now,)).fetchall()
+    if cases:
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            futures=[pool.submit(prepare,w,candidate) for candidate in cases]
+            for f in futures:
+                f.result()
+
+
+def broker(site,action,**data):
+    with socket.socket(socket.AF_UNIX) as sock:
+        sock.settimeout(145)
+        sock.connect("/run/q-signin.sock")
+        sock.sendall(json.dumps(dict(site=site,action=action,**data)).encode()+b"\n")
+        return json.loads(sock.makefile("rb").readline(300000))
+
+
+def enroll(w,candidate,post,profile):
+    site=post["site"]
+    links=post["links"]
+    explicit=any(urlsplit(site).hostname==d or urlsplit(site).hostname.endswith("."+d) for d in profile["domains"])
+    if (not profile["register"] or w.site.origin(candidate["source"])!=site or
+        not (explicit or (profile.get("discover_employers") and post.get("portal_allowed"))) or
+        not all(k in links for k in ("login","signup"))):
+        return False
+    status=broker(site,"registration_status")
+    if not status.get("paired") or status.get("existing") is not False:return False
+    now=int(time.time())
+    with w.db() as c:
+        run=live(c,candidate["task"],now)
+        if not run or json.loads(run["settings"])!=profile:return False
+        if not c.execute("""SELECT 1 FROM goal_items WHERE task=? AND identity=? AND source=?
+                         AND stage='candidate'""",(candidate["task"],candidate["identity"],candidate["source"])).fetchone():
+            return False
+        if w.goals.committed(c,candidate["task"])>=w.goals.get(c,candidate["task"])["target"]:return False
+        if w.continuity.seen(c,candidate["source"]):return False
+        limit=min(profile["target"],w.goals.get(c,candidate["task"])["target"])
+        daily=c.execute("SELECT count(*) FROM job_registrations WHERE stamp>=?",(day_start(w,now),)).fetchone()[0]
+        issued=c.execute("SELECT count(*) FROM job_registrations WHERE task=?",(candidate["task"],)).fetchone()[0]
+        if issued>=limit or daily>=profile["target"]:return False
+        ident=uuid.uuid4().hex
+        if not c.execute("INSERT OR IGNORE INTO job_registrations VALUES(?,?,?,?,?,'pending')",
+                         (ident,candidate["task"],candidate["identity"],site,now)).rowcount:return False
+    ticket=dict(id=ident,created=now,expires=min(now+60,post["expires"],run["expires"]),
+                source=candidate["source"],signup=links["signup"],login=links["login"],account=profile["account"])
+    # The broker handles the challenge privately. No credential or code goes in the ticket.
+    host=urlsplit(site).hostname
+    sender=next((x for x in profile.get("verification_senders",[]) if x.split("@")[1]==host),None)
+    if sender:
+        ticket["sender"]=sender
+    elif profile.get("signup_email"):
+        ticket["signup_email"]=True
+    path=TICKETS/ident
+    outcome="uncertain"
+    try:
+        with path.open("x") as out:
+            json.dump(ticket,out)
+            os.fchmod(out.fileno(),0o640)
+        with w.db() as c:
+            if not live(c,candidate["task"],time.time()):return False
+        result=broker(site,"approved_job",id=ident)
+        if result.get("status")!="verified":return False
+        outcome="verified"
+        with w.db() as c:
+            if not live(c,candidate["task"],time.time()):return False
+        w.site.write_state(w.ROOT,site,result["state"],now+7*86400,result["binding"])
+        return True
+    finally:
+        path.unlink(missing_ok=True)
+        with w.db() as c:
+            c.execute("UPDATE job_registrations SET state=? WHERE id=? AND state='pending'",(outcome,ident))
+
+
+def cv_bytes(w,ref):
+    """Reopen only the document displayed in the owner's approval."""
+    import hashlib
+    folder=w.home("q")/"cache/documents"
+    path=folder/ref["name"]
+    if (path.parent!=folder or path.is_symlink() or not path.is_file() or path.suffix.lower()!=".pdf"
+        or not 40<=path.stat().st_size<=5_000_000):raise ValueError("The approved CV is unavailable")
+    content=path.read_bytes()
+    if not content.startswith(b"%PDF-") or hashlib.sha256(content).hexdigest()!=ref["sha256"]:
+        raise ValueError("The approved CV changed")
+    return content
+
+
+def field_name(name):
+    # Only flatten a single, known applicant namespace.
+    match=re.fullmatch(r"(?:applicant|candidate|application|profile)(?:\[([\w-]+)\]|\.([\w-]+))",name,re.I)
+    if match:name=match[1] or match[2]
+    return re.sub(r"[-_]","",name.lower())
+
+
+def application_values(fields,profile,complete=True):
+    """Resolve exact aliases only. Page text cannot introduce profile facts."""
+    aliases={"name":"name","fullname":"name","applicantname":"name","email":"account","emailaddress":"account",
+             "resumeurl":"resume","cvurl":"resume","resumelink":"resume","cvlink":"resume","phone":"phone",
+             "telephone":"phone","phonenumber":"phone","mobile":"phone","linkedin":"linkedin","linkedinurl":"linkedin",
+             "message":"message","covernote":"message","coverletter":"message","noticeperiod":"notice_period",
+             "availability":"availability","skills":"skills"}
+    aliases.update(firstname="first",givenname="first",lastname="last",familyname="last",surname="last",
+                   mobilenumber="phone",contactnumber="phone",contactemail="account")
+    facts=dict(profile)
+    parts=profile["name"].split()
+    if len(parts)==2:
+        facts.update(first=parts[0],last=parts[1])
+    selected={}
+    for field in fields:
+        key=aliases.get(field_name(field))
+        if not key or key in selected.values() or not facts.get(key):return
+        selected[field]=key
+    keys=set(selected.values())
+    if "name" in keys and keys & {"first","last"}:return
+    if complete and ("account" not in keys or not ("name" in keys or {"first","last"}<=keys)):return
+    return {k:facts[v] for k,v in selected.items()}
+
+
+def resume_field(files):
+    if len(files)!=1 or files[0]["multiple"]:return
+    key=files[0]["name"]
+    if re.fullmatch(r"(resume|cv|curriculumvitae)(file|pdf|upload)?",field_name(key)):
+        return key
+
+
+def wizard(form):
+    return any(re.fullmatch(r"next(?: step)?|continue|save (?:and|&) continue|review(?: application)?|proceed to review",
+                            button["label"],re.I) for button in form.get("buttons",[]))
+
+
+def portal(w,candidate,post,profile):
+    links=post["links"]
+    site=post["site"]
+    url=links["apply"]
+    if w.site.origin(url)!=site:return
+    public=False
+    page=None
+    resumed=False
+    if profile.get("cv_pdf") and "task" in candidate.keys():
+        with w.db() as c:
+            resumed=c.execute("""SELECT 1 FROM journal j JOIN work w ON j.task=w.id AND j.revision=w.revision
+                WHERE j.task=? AND j.event='portal_reconnected' AND j.marker=?""",
+                (candidate["task"],w.key(candidate["source"],site))).fetchone()
+    if profile.get("cv_pdf") and not resumed:
+        try:
+            page=w.site.browser_page(w,url)
+            public=True
+            for key,link in portal_links(w,SimpleNamespace(links=page.get("links",[])),url,site).items():
+                if key!="apply":links.setdefault(key,link)
+            if not page.get("forms") and links.get("login"):
+                page=None
+        except w.site.HumanStep as step:
+            if step.kind!="login":raise
+    if page is None:
+        public=False
+        if not all(k in links for k in ("signup","login","receipt")):
+            try:
+                extras=portal_links(w,public_page(w,url),url,site)
+                for k in ("signup","login","receipt"):
+                    if k in extras:
+                        if links.get(k,extras[k])!=extras[k]:return
+                        links[k]=extras[k]
+            except (OSError,ValueError):
+                pass
+        try:
+            page=w.site.inspect(w,url)["untrusted_page"]
+        except w.site.HumanStep as e:
+            if e.kind!="login" or not enroll(w,candidate,post,profile):raise
+            page=w.site.inspect(w,url)["untrusted_page"]
+    receipt=links.get("receipt") or page.get("application_status")
+    if receipt and (w.site.origin(receipt)!=site or receipt==url):return
+    candidates=[f for f in page["forms"] if not f.get("overflow") and f["method"].lower()=="post"
+                and f["action"].startswith(site+"/") and (f.get("files") or (wizard(f) and profile.get("cv_pdf") and f.get("enctype")=="multipart/form-data") or
+                    any(re.fullmatch("(resume|cv)(url|link)",field_name(k)) for k in f["fields"]))]
+    if len(candidates)!=1:return
+    form=candidates[0]
+    if w.site.origin(form["action"])!=site:return
+    if form["action"]!=url and not re.search(r"(?i)/(?:apply|applications?|submit-application)(?:/|$)",urlsplit(form["action"]).path):
+        return
+    dynamic=bool(wizard(form) and profile.get("cv_pdf") and form.get("enctype")=="multipart/form-data")
+    values=application_values(form["fields"],profile,complete=not dynamic)
+    if not values:return
+    files=form.get("files",[])
+    document=None
+    if files or dynamic:
+        key=resume_field(files)
+        if (not profile.get("cv_pdf") or (files and not key) or form.get("enctype")!="multipart/form-data"):
+            return
+        cv_bytes(w,profile["cv_pdf"])
+        document=dict(profile["cv_pdf"],field=key)
+    elif not any(field_name(k) in ("resumeurl","cvurl","resumelink","cvlink") for k in values):
+        return
+    spec=dict(url=url,post=form["action"],verify_url=receipt or url,
+              expected="Application received — "+post["title"],
+              fields=json.dumps(values))
+    w.site.validate(spec)
+    return dict(action="job_portal",employer=candidate["label"],account=profile["account"],
+                generation=w.site.generation(w.ROOT,site),title=post["title"],spec=spec,public=public,
+                document=document,inline=not receipt,dynamic=dynamic)
+
+
+def wait_for_connection(w,c,row,step,now):
+    """Only a proven pre-dispatch pause may release a reservation for a new inspection."""
+    task=row["task"]
+    case=c.execute("SELECT * FROM job_cases WHERE id=? AND task=? AND stage='sending'",
+                   (row["id"],task)).fetchone()
+    if not case or not case["source"].startswith(step.site+"/"):return False
+    current=live(c,task,now)
+    if not current or current["revision"]!=row["revision"]:return False
+    w.goals.settle(c,w,row,"held",None,now)
+    c.execute("DELETE FROM goal_attempts WHERE approval=? AND state='review'",(row["id"],))
+    c.execute("UPDATE job_cases SET stage='connection',question=? WHERE id=? AND stage='review'",
+              (str(step),row["id"]))
+    c.execute("""UPDATE goal_items SET stage='connection',detail=? WHERE task=? AND identity=? AND stage='review'""",
+              (str(step),task,case["employer"]))
+    binding=w.site.vault_request(w.ROOT,step.site).get("binding","") if step.kind=="login" else None
+    if w.batches.hold_site(c,(task,row["revision"],step.site),w.site.generation(w.ROOT,step.site),binding):
+        w.operations.notice(w,c,"q",str(step)+" I’ll keep going with the other applications.",now)
+    return True
+
+
+def submit(w,row,payload):
+    def authorized():
+        with w.db() as c:
+            return bool(live(c,row["task"],time.time()) and c.execute("""SELECT 1 FROM approvals
+                WHERE id=? AND state='sending' AND expires>? AND revision=?""",
+                (row["id"],time.time(),row["revision"])).fetchone())
+    if not authorized():raise ValueError("Inactive request")
+    spec=w.site.validate(payload["spec"])
+    spec.update(generation=payload["generation"],application=payload["title"],application_account=payload["account"],
+                public=payload.get("public",False),inline=payload.get("inline",False))
+    document=payload.get("document")
+    if document:
+        try:
+            content=cv_bytes(w,document)
+        except (OSError,ValueError):
+            return "held",None,"The approved CV changed or is unavailable. I held this application."
+        spec.update(pdf_field=document["field"],pdf_sha256=document["sha256"],pdf_bytes=base64.b64encode(content).decode())
+    resolver=None
+    if payload.get("dynamic"):
+        with w.db() as c:
+            profile=json.loads(live(c,row["task"],time.time())["settings"])
+        def resolver(active,meta):
+            if meta is None:
+                return bool(active.get("pdf_field") and application_values(active["values"],profile)==active["values"])
+            names=list(dict.fromkeys([*active["values"],*meta["fields"]]))
+            mapped=application_values(names,profile,complete=False)
+            if not mapped or any(mapped[k]!=v for k,v in active["values"].items()):return
+            try:
+                w.site.validate(dict(payload["spec"],fields=json.dumps(mapped)))
+            except ValueError:
+                return
+            update=dict(values=mapped)
+            if meta["files"]:
+                key=resume_field(meta["files"])
+                if not key or active.get("pdf_field") not in (None,key):return
+                if not active.get("pdf_field"):
+                    update.update(pdf_field=key,pdf_bytes=active["pdf_bytes"])
+            return update
+    try:
+        result=w.site.run(w.ROOT,spec,before_post=authorized,resolve_fields=resolver)
+    except w.site.HumanStep as step:
+        if step.kind in ("login","challenge"):raise
+        return "held",None,"A portal needs a separate check. I’ll continue with the other applications."
+    if result.get("verified") is not True:raise ValueError("No confirmation")
+    return "verified",w.key(spec["verify_url"],spec["expected"],payload["employer"]),""
+
+
+def acknowledgement(text):
+    """A question, failure or rejection cannot serve as a delivery receipt."""
+    if re.search(r"\b(?:failed|unsuccessful|declined|rejected|invalid|nothing was saved|"
+                 r"unable to (?:submit|process)|not (?:been |yet )?(?:received|accepted|submitted|saved)|"
+                 r"regret to inform|not moving forward|not (?:been )?selected|undeliverable|"
+                 r"delivery failed|try again|could not (?:submit|process))\b",text,re.I):
+        return False
+    return any(re.search(r"\b(?:thank(?:s| you) for applying|received your application|"
+                         r"application (?:was |has been )?received)\b",line,re.I)
+               and "?" not in line and not re.search(r"\b(?:if|whether|how to)\b",line,re.I)
+               for line in re.split(r"[\n.!]+",text))
+
+
+def response_kind(message):
+    """Classify an inbound lead for review. Never use these hints as application proof."""
+    text=" ".join(str(message.get(k) or "") for k in ("subject","preview")).casefold()
+    if re.search(r"not moving forward|regret to inform|not (?:been )?selected|other candidates|not proceeding",text):
+        return "rejection"
+    if re.search(r"undeliverable|delivery status notification|delivery failed",text):
+        return "bounce"
+    if re.search(r"invitation to interview|schedule (?:a|an|your) (?:call|interview)|interview invitation|interview availability",text):
+        return "interview"
+    if re.search(r"complete (?:the |your |this )?(?:screening|assessment|questionnaire)|video screen|assessment invitation|screening invite",text):
+        return "screening"
+    if acknowledgement(text):
+        return "acknowledgement"
+    return "unclassified"
+
+
+def responses(w):
+    """Collect deduplicated signals for Q's existing hourly screening without storing mail bodies."""
+    from email.utils import parseaddr
+    with w.db() as c:
+        p=scope(c)
+        if not p:return {}, "inactive"
+        account=json.loads(p["settings"])["account"]
+        rows=c.execute("""SELECT i.label,i.source,j.id,j.stamp FROM job_cases j
+                 JOIN job_runs r ON r.task=j.task JOIN job_profiles p ON p.id=r.profile
+                 JOIN goal_items i ON i.task=j.task AND i.identity=j.employer
+                 WHERE json_extract(p.settings,'$.account')=? AND j.stage IN ('submitted','confirmed','uncertain')
+                   AND j.stamp>?""",(account,int(time.time())-30*86400)).fetchall()
+        if not rows:return {}, "no submissions"
+        cursor=c.execute("SELECT stamp FROM job_scans WHERE account=?",(w.key(account),)).fetchone()
+    start=max(min(r["stamp"] for r in rows),cursor[0]-3600 if cursor else 0)
+    now=int(time.time())
+    mail,acct=w.connected.mailbox(account)
+    args=dict(user_id="me",query=f"after:{start-1} -in:sent -in:trash -in:spam -in:drafts",
+              max_results=50,include_payload=False,verbose=False)
+    matches=[]
+    coverage="partial"
+    for _ in range(5):
+        data=mail.run(acct,"FETCH_EMAILS",**args)
+        for m in data["messages"]:
+            if w.connected.sensitive_notice(m) or not m.get("messageId"):continue
+            sender=parseaddr(m.get("sender",""))[1].split("@")[-1].lower()
+            try:
+                stamp=w.timestamp(m["messageTimestamp"])
+            except (ValueError,KeyError,TypeError):
+                continue
+            hits=[]
+            for r in rows:
+                domain=urlsplit(r["source"]).hostname.lower().removeprefix("www.")
+                if r["stamp"]<=stamp<=now and (sender==domain or sender.endswith("."+domain)):
+                    hits.append(r)
+            if len(hits)==1:
+                matches.append((hits[0],response_kind(m),stamp,w.key(account,m["messageId"])))
+        token=data.get("nextPageToken") or data.get("next_page_token")
+        if not token:
+            coverage="ok"
+            break
+        args["page_token"]=token
+    events={}
+    with w.db() as c:
+        active=scope(c)
+        if not active or active["id"]!=p["id"]:return {}, "inactive"
+        for r,kind,stamp,ref in matches:
+            if c.execute("INSERT OR IGNORE INTO job_responses VALUES(?,?,?,?)",(ref,r["id"],kind,stamp)).rowcount:
+                if kind in ("interview","screening","bounce","rejection"):
+                    events[ref]=dict(kind="job_reply",summary=f"{r['label']} · possible {kind}. Check the original thread and verify any next step and deadline.")
+        if coverage=="ok":
+            c.execute("INSERT OR REPLACE INTO job_scans VALUES(?,?)",(w.key(account),now))
+    return events,coverage
+
+
+def displayed_roles(w,chat,mid,reply,text,index):
+    """Resolve 'apply' only against an actual, recent outgoing job list in this DM."""
+    intent=re.fullmatch(r"(?i)\s*(?:please )?apply(?: (?:to |for )?(all(?: of them)?|them all|these|these jobs|[1-9]\d?(?:(?:\s*,\s*| and | & )[1-9]\d?)*))?[.!]?\s*",text)
+    if not intent or not mid.isdigit():return
+    options=[(int(k.split(":")[-1]),entry) for k,entry in index.items()
+             if k.startswith(chat+":") and k.split(":")[-1].isdigit()
+             and int(k.split(":")[-1])<int(mid) and (not reply or k==chat+":"+reply)]
+    if not options:return
+    message,entry=max(options,key=lambda it:it[0])
+    if not 0<=time.time()-float(entry.get("ts",0))<=(86400 if reply else 3600):return
+    if not reply:
+        with w.db() as c:
+            if c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='anchors'").fetchone():
+                if c.execute("""SELECT 1 FROM anchors WHERE origin='q' AND CAST(mid AS INTEGER)>?
+                        AND CAST(mid AS INTEGER)<?""",(message,int(mid))).fetchone():return
+    body=entry.get("t","")
+    if not isinstance(body,str) or len(body)>=2000:return
+    if not re.search(r"(?i)\b(jobs?|roles?|openings?|careers?|hiring|vacancies|shortlist|apply)\b",body):return
+    items=[]
+    for line in body.splitlines():
+        line=re.sub(r"^\s*(?:[-•*]|\d+[.)])\s+","",line.strip()).replace("**","")
+        urls=re.findall(r"https://[^\s)\]>]+",line)
+        if not urls:continue
+        parts=re.split(r"\s+[—–-]\s+",line,maxsplit=1)
+        if len(parts)!=2 or len(urls)!=1:return
+        label=parts[0].strip()
+        if not re.fullmatch(r"[\w &.,'+’()-]{2,90}",label) or not w.goals.identity(label):return
+        link=urls[0].rstrip(".,;")
+        try:target=urlsplit(link)
+        except ValueError:return
+        if (not target.hostname or target.username or target.password or len(link)>360 or
+             not target.path.strip("/") or w.SECRET.search(line)):return
+        items.append(dict(label=label,source=link,detail=parts[1].split("[")[0].strip()[:280] or "Listed opening"))
+    if not 1<=len(items)<=100:return
+    selection=intent[1] or "all"
+    if selection[0].isdigit():
+        ids=sorted(set(map(int,re.findall(r"\d+",selection))))
+        if ids[-1]>len(items):return
+        items=[items[i-1] for i in ids]
+    if len({w.goals.identity(i["label"]) for i in items})!=len(items):return
+    if len({i["source"] for i in items})!=len(items):return
+    return message,items
+
+
+def from_display(w,chat,mid,reply,text,index):
+    resolved=displayed_roles(w,chat,mid,reply,text,index)
+    if not resolved:return
+    message,items=resolved
+    key=w.key(chat,message,items)
+    with w.db() as c:
+        p=scope(c)
+        settings=json.loads(p["settings"]) if p else {}
+        entries=[x for x in items if not w.continuity.seen(c,x["source"])]
+        if not entries:
+            return "All roles in the referenced list are already on the application record. Report that briefly. Never send a duplicate."
+    criteria={k:settings[k] for k in ("roles","locations","required","exclude","review_rules","min_lpa","max_lpa","skills","experience","travel","relocation","work_mode") if k in settings}
+    task=w.create("q",dict(title="Applications from your shortlist",source_id="listed:"+key,
+        metric="applications",family="job_search",target=len(entries),unit="employers",parallel=True,
+        instructions="Review only the selected openings from the last Telegram shortlist. Check the official application route. "
+        "Never substitute other roles, invent qualifications or contact anyone in the read-only step. "
+        "Distinguish preferred experience from a strict minimum. Report individual blockers. List "+key[:10]+" "+json.dumps(criteria)),
+        chat,mid,selection=(message,entries,p["id"] if p else None))
+    with w.db() as c:
+        authorized=c.execute("SELECT 1 FROM job_runs WHERE task=?",(task["id"],)).fetchone()
+    return ("The owner instructed Q to apply to the entire selected set. Task "+task["id"]+
+            " covers "+str(len(entries))+" unique unsent employers. Current status "+task["status"]+
+            ". The worker owns this exact list. Do not ask which one, create a second task, or claim a submission before evidence. "
+            +("Use the saved scope. Continue other roles while resolving individual gaps." if authorized else
+            "Review is queued. Read job_status and the latest uploaded CV now. Prepare the application details yourself. "
+            "If a saved scope is needed, use job_profile with task set to this exact ID, daily false and start_now false. "
+            "Only request any genuinely missing decision once. Do not claim applications have been sent."))
+
+
+def current_cv(w):
+    """Find owner-uploaded CVs in private Q documents. Never publish a file to create a URL."""
+    import sqlite3
+    home=w.home("q")
+    folder=home/"cache/documents"
+    if not folder.is_dir() or not (home/"state.db").is_file():return None
+    docs=[p for p in folder.glob("*.pdf") if not p.is_symlink()
+          and re.search(r"(?i)(?:resume|résumé|\bcv\b|_cv\b)",p.stem)]
+    try:
+        with sqlite3.connect((home/"state.db").as_uri()+"?mode=ro",uri=True,timeout=2) as c:
+            for p in sorted(docs,key=lambda x:x.stat().st_mtime,reverse=True)[:20]:
+                hit=c.execute("""SELECT 1 FROM messages m JOIN sessions s ON s.id=m.session_id
+                    WHERE s.source='telegram' AND m.role='user' AND instr(m.content,?)>0 LIMIT 1""",
+                    (p.name,)).fetchone()
+                if hit:
+                    return dict(file=str(p),origin="Recent owner upload in Q. Read privately and verify relevance. Never publish this file as a link.")
+    except (sqlite3.Error,OSError):
+        return None
+    return None

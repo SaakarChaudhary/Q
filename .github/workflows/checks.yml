@@ -1,0 +1,25 @@
+name: Offline checks
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  core:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Prepare Python
+        run: |
+          python3 -m venv .venv
+          .venv/bin/python -m pip install -r requirements.txt
+      - name: Exercise the goal lifecycle, approvals and portable installation
+        run: |
+          .venv/bin/python -B examples/demo.py
+          .venv/bin/python -B deploy/q_portable.py --check
+          .venv/bin/python -B test/jarvis_work_audit.py
+          .venv/bin/python -B test/install_check.py
+          .venv/bin/python -B deploy/q_portable.py --build q-goals.zip

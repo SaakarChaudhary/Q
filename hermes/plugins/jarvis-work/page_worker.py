@@ -1,0 +1,471 @@
+"""Run in a networkless browser. All transport is mediated by the host."""
+import base64
+import json
+import re
+import sys
+import time
+from playwright.sync_api import sync_playwright
+
+
+class Pause(Exception):
+    pass
+
+
+def visible_frames(page,site):
+    for frame in page.frames:
+        if frame==page.main_frame:
+            yield frame
+        elif frame.url.startswith(site+"/") and frame.frame_element().is_visible():
+            yield frame
+
+
+def check_page(page,site):
+    if not page.url.startswith(site+"/"):
+        raise Pause("login")
+    texts=[]
+    for frame in visible_frames(page,site):
+        if frame.locator('input[type=password]:visible,input[autocomplete=one-time-code]:visible').count():
+            raise Pause("login")
+        if frame.locator('iframe[src*="captcha" i]:visible,[data-sitekey]:visible,iframe[title*="challenge" i]:visible').count():
+            raise Pause("challenge")
+        # innerText on the body can omit text rendered inside a web component.
+        texts.append(frame.locator("body").inner_text(timeout=3000)+" "+frame.evaluate("""()=>{
+            const parts=[];
+            function collect(root) {
+                for(const node of root.querySelectorAll('*')) {
+                    if(!node.shadowRoot)continue;
+                    for(const child of node.shadowRoot.children) {
+                        if(child.getClientRects().length && getComputedStyle(child).visibility==='visible')
+                            parts.push(child.innerText || '');
+                    }
+                    collect(node.shadowRoot);
+                }
+            }
+            collect(document);
+            return parts.join(' ');
+        }"""))
+        body=(frame.title()+"\n"+texts[-1]).lower()
+        if any(x in body for x in ("verify you are human","verify you're human","complete the captcha",
+                                   "complete the security check","checking your browser","i'm not a robot",
+                                   "security check\n","access denied","just a moment...")):
+            raise Pause("challenge")
+    return " ".join(" ".join(texts).split())
+
+
+def open_page(page,site,url):
+    page.goto(url,wait_until="domcontentloaded",timeout=16000)
+    page.wait_for_timeout(300)
+    for _ in range(12):
+        summary=check_page(page,site)
+        if page.locator("form:visible").count() or (summary and not re.fullmatch(
+                r"(?:please wait|loading|loading application)[. …]*",summary,re.I)):
+            return summary
+        page.wait_for_timeout(150)
+    return check_page(page,site)
+
+
+# Presence of a phrase in page text is not proof of submission. Require a
+# standalone, visible result in the relevant frame, with no conflicting state.
+ACK=re.compile(r"(?:application (?:was |has been )?(?:received|submitted successfully)|"
+               r"(?:we['’]ve|we have) received your application|thank(?:s| you) for applying)[.!]?",re.I)
+DENIED=re.compile(r"\b(?:failed|unsuccessful|declined|rejected|invalid|error|cancelled|canceled|"
+                  r"nothing was saved|unable to (?:save|submit|process)|try again|could(?:n['’]t| not) "
+                  r"(?:save|submit|process)|not (?:been |yet )?(?:received|accepted|submitted|saved|processed)|"
+                  r"already (?:applied|submitted)|missing required|submission pending)\b",re.I)
+EMPTY=re.compile(r"(?:no (?:applications|records|results|submissions)(?: (?:yet|found|to display))?|"
+                 r"you (?:have no applications|haven['’]t applied(?: to any jobs)?(?: yet)?))[.!]?",re.I)
+BUSY=re.compile(r"\b(?:loading|please wait|retrieving|fetching|checking status|processing)\b",re.I)
+
+
+def result_count(frame,pattern):
+    nodes=frame.get_by_text(pattern).filter(visible=True)
+    return nodes.evaluate_all("""nodes=>nodes.filter(n=>!n.closest(
+        'form,nav,footer,aside,details,template,[hidden],[aria-hidden=true],[role=tooltip]'
+    ) && getComputedStyle(n).opacity!=='0').length""")
+
+
+def snapshot(page,frame,spec,inline_response=False):
+    summary=check_page(page,spec["origin"])
+    if not frame.url.startswith(spec["origin"]+"/"):
+        raise Pause("manual")
+    if not inline_response and page.url!=spec["verify_url"]:
+        raise Pause("login")
+    if (BUSY.search(summary) or frame.evaluate("document.readyState!=='complete'") or
+            frame.locator('[aria-busy=true]:visible,progress:visible,[role=progressbar]:visible').count()):
+        return "pending"
+    if DENIED.search(summary) or re.search(ACK.pattern+r"\s*\?",summary,re.I):
+        return "ambiguous"
+    expected=re.escape(" ".join(spec["expected"].split()))
+    pattern=expected+"|"+ACK.pattern if inline_response else expected
+    hits=result_count(frame,re.compile("^(?:"+pattern+")$",re.I))
+    empty=result_count(frame,re.compile("^"+EMPTY.pattern+"$",re.I))
+    if hits:
+        if hits!=1 or empty or frame.locator("form[method=post i]:visible").count():
+            return "ambiguous"
+        # A fresh visit to a general application URL cannot reuse the generic
+        # thank-you language accepted immediately after a matching form POST.
+        if spec.get("application") and not inline_response:
+            account=(spec.get("application_account") or "").casefold()
+            addresses={x.casefold() for x in re.findall(r"[\w.+-]+@[\w.-]+\.[a-z]+",
+                                                         frame.locator("body").inner_text(),re.I)}
+            if (spec.get("inline") or (account and addresses)) and addresses!={account}:
+                return "ambiguous"
+        return "confirmed"
+    if not inline_response and empty==1:
+        if spec["expected"].casefold() in summary.casefold() or re.search(
+                r"\b(?:applied|submitted|application received|interview scheduled)\b",summary,re.I):
+            return "ambiguous"
+        return "empty"
+    return "pending"
+
+
+def wait_for_status(page,spec,*,before=False,submitted_frame=None):
+    """Share the same readiness and ambiguity rules across all receipt reads."""
+    frame=submitted_frame or page.main_frame
+    deadline=time.monotonic()+5
+    last=None
+    while time.monotonic()<deadline:
+        state=snapshot(page,frame,spec,submitted_frame is not None)
+        if before and state=="confirmed":raise Pause("existing")
+        if state=="ambiguous":break
+        if state!=last:
+            last=state
+            since=time.monotonic()
+        if state==("empty" if before else "confirmed") and time.monotonic()-since>=0.8:
+            return True
+        page.wait_for_timeout(160)
+    if before:raise Pause("manual")
+    return False
+
+
+# Playwright's CSS engine traverses open shadow roots. Bind each snapshot to
+# its actual frame and form, never an index from a different document.
+FORM_INFO=r"""forms=>forms.map(f=>{
+    const fields=Array.from(f.elements).filter(x=>x.name &&
+        !['hidden','password','file','submit','button','reset','fieldset'].includes(x.type));
+    const buttons=Array.from(f.querySelectorAll('button,input[type=submit],input[type=button]'))
+        .filter(x=>x.getClientRects().length && getComputedStyle(x).visibility!=='hidden')
+        .map(x=>({type:x.type, label:(x.innerText||x.value||x.getAttribute('aria-label')||'').trim().slice(0,90),
+            disabled:x.disabled,override:x.hasAttribute('formaction')||x.hasAttribute('formmethod')||x.formNoValidate}));
+    return {action:f.action,method:f.method,enctype:f.enctype,buttons,
+        files:Array.from(f.querySelectorAll('input[type=file]')).map(x=>({name:x.name,accept:x.accept,multiple:x.multiple})),
+        fields:[...new Set(fields.map(x=>x.name))].slice(0,40),
+        overflow:fields.length>80||buttons.length>30,
+        controls:fields.slice(0,80).map(x=>({name:x.name,type:x.type,required:x.required||x.getAttribute('aria-required')==='true',
+            label:(x.labels?.[0]?.innerText||x.getAttribute('aria-label')||x.placeholder||'').trim().slice(0,90)}))
+    }
+})"""
+
+
+def forms(page,site):
+    result=[]
+    for frame in visible_frames(page,site):
+        nodes=frame.locator("form:visible")
+        if nodes.count()+len(result)>20:raise Pause("manual")
+        result.extend((frame,nodes.nth(i),meta) for i,meta in enumerate(nodes.evaluate_all(FORM_INFO)))
+    return result
+
+
+NEXT=re.compile(r"^(?:next(?: step)?|continue|save (?:and|&) continue|review(?: application)?|proceed to review)$",re.I)
+FINAL=re.compile(r"^(?:apply(?: now)?|submit(?: (?:my |the )?(?:application|form))?|send(?: application)?|confirm (?:and|&) submit|finish)$",re.I)
+SENSITIVE=re.compile(r"\b(?:i agree|terms|consent|certify|attest|payment|subscribe|declaration|i acknowledge|i authorize|i accept|signature)\b",re.I)
+FIELD=re.compile(r"[A-Za-z][A-Za-z0-9_.\[\]-]{0,79}")
+
+
+def fill_one(frame,field,value):
+    kind=field.first.evaluate("e=>e.type")
+    if kind=="radio":
+        matches=[x for x in field.all() if x.input_value()==value]
+        if len(matches)!=1:raise Pause("manual")
+        matches[0].check()
+        return
+    if field.count()!=1:raise Pause("manual")
+    if kind=="checkbox":
+        if field.input_value()!=value:raise Pause("manual")
+        field.check()
+        return
+    if kind=="select-one":
+        field.select_option(value=value,timeout=2400)
+    elif field.get_attribute("role")=="combobox":
+        if field.is_editable():field.fill(value)
+        else:field.click()
+        owner=field.get_attribute("aria-controls")
+        if owner and not re.fullmatch(r"[\w:.-]+",owner):raise Pause("manual")
+        scope=frame.locator(f'[id="{owner}"]') if owner else frame
+        choice=scope.get_by_role("option",name=value,exact=True)
+        choice.first.wait_for(state="visible",timeout=2400)
+        if choice.count()!=1:raise Pause("manual")
+        choice.click()
+    elif kind in ("text","email","url","tel","textarea","number","date","search","time","month","datetime-local"):
+        field.fill(value)
+        field.blur()
+    else:
+        raise Pause("manual")
+    if field.input_value()!=value:raise Pause("manual")
+
+
+def prepare(page,spec,site,receipt,private_fields):
+    """Re-discover controls after local changes. Only the last action can arm transport."""
+    values=dict(spec["values"])
+    done=set()
+    visited=set()
+    fills={}
+    known=set()
+    uploaded=False
+    deadline=time.monotonic()+24
+    initial=True
+    last=None
+    stable=0
+    while time.monotonic()<deadline:
+        summary=check_page(page,site)
+        if page.url!=spec["url"]:raise Pause("login")
+        if spec.get("inline") and (receipt.search(summary) or re.search(r"\balready (?:applied|submitted)\b",summary,re.I)):raise Pause("existing")
+        if spec["expected"].casefold() in summary.casefold():raise Pause("existing")
+        targets=[item for item in forms(page,site) if item[2]["method"]=="post" and item[2]["action"]==spec["post"]]
+        if len(targets)>1:raise Pause("manual")
+        if not targets:
+            if initial and time.monotonic()>deadline-17:raise Pause("manual")
+            page.wait_for_timeout(140)
+            continue
+        frame,form,meta=targets[0]
+        if meta["overflow"]:raise Pause("manual")
+        if form.locator("input[type=password],input[autocomplete=one-time-code]").count():raise Pause("login")
+        if spec.get("application"):
+            if initial and (spec["application"].casefold() not in summary.casefold() or
+                    (not spec.get("public") and (spec.get("application_account") or values.get("email","")).casefold() not in summary.casefold())):
+                raise Pause("manual")
+            if (SENSITIVE.search(summary) or any(SENSITIVE.search(x["label"]) or
+                    x["type"] not in {"text","email","url","textarea","tel","select-one"} for x in meta["controls"])
+                    or form.locator('input[type=checkbox],input[type=radio],[role=checkbox],[role=radio]').count()):
+                raise Pause("manual")
+        initial=False
+        private_fields[0]=True
+        files=meta["files"]
+        if spec.get("dynamic") and (set(meta["fields"])-known or (files and not spec.get("pdf_field"))):
+            print(json.dumps({"discover":meta}),flush=True)
+            update=json.loads(sys.stdin.readline())
+            if not update.get("values"):raise Pause("manual")
+            values.update(update["values"])
+            if update.get("pdf_field"):
+                spec.update(pdf_field=update["pdf_field"],pdf_bytes=update["pdf_bytes"])
+        known.update(meta["fields"])
+        if spec.get("application") and not known.issubset(values):raise Pause("manual")
+        progress=False
+        if files:
+            key=spec.get("pdf_field")
+            if (not key or not FIELD.fullmatch(key) or len(files)!=1 or files[0]["name"]!=key or
+                    files[0]["multiple"] or meta["enctype"]!="multipart/form-data"):
+                raise Pause("manual")
+            upload=form.locator("input[type=file]")
+            if not uploaded and upload.is_enabled():
+                upload.set_input_files({"name":"Resume.pdf","mimeType":"application/pdf",
+                                        "buffer":base64.b64decode(spec["pdf_bytes"],validate=True)})
+                uploaded=progress=True
+        for name,value in values.items():
+            if name not in meta["fields"]:continue
+            if not FIELD.fullmatch(name):raise Pause("manual")
+            field=form.locator(f'[name="{name}"]:visible:enabled')
+            if field.count():
+                if name in done:
+                    kind=field.first.evaluate("e=>e.type")
+                    if kind in ("radio","checkbox") or field.first.input_value()==value:continue
+                fills[name]=fills.get(name,0)+1
+                if fills[name]>2:raise Pause("manual")
+                fill_one(frame,field,value)
+                done.add(name)
+                progress=True
+        if progress:
+            last=None
+            page.wait_for_timeout(110)
+            continue
+        signature=form.evaluate("""f=>JSON.stringify([...f.querySelectorAll('input,select,textarea,button,h1,h2,h3,legend')]
+            .filter(x=>x.getClientRects().length).map(x=>[x.name,x.type,x.disabled,x.innerText?.slice(0,80)]))""")
+        if signature!=last:
+            last=signature
+            stable=time.monotonic()
+        if time.monotonic()-stable<0.24:
+            page.wait_for_timeout(130)
+            continue
+        nexts=[b for b in meta["buttons"] if NEXT.fullmatch(b["label"])]
+        final=[b for b in meta["buttons"] if FINAL.fullmatch(b["label"])]
+        if not spec.get("application") and not nexts and not final and len(meta["buttons"])==1:
+            if meta["buttons"][0]["type"]=="submit":final=meta["buttons"]
+        if len(nexts)>1 or len(final)>1 or (nexts and final):raise Pause("manual")
+        button=(nexts or final or [None])[0]
+        if button and button["override"]:raise Pause("manual")
+        if button and button["disabled"]:
+            page.wait_for_timeout(160)
+            continue
+        if nexts:
+            if signature in visited or len(visited)>=10:
+                if time.monotonic()-stable>3:raise Pause("manual")
+                page.wait_for_timeout(150)
+                continue
+            visited.add(signature)
+            form.get_by_role("button",name=button["label"],exact=True).click(timeout=2400)
+            page.wait_for_timeout(180)
+            continue
+        if set(values)!=done or (spec.get("pdf_field") and not uploaded) or not form.evaluate("f=>f.checkValidity()"):
+            if time.monotonic()-stable>3:raise Pause("manual")
+            page.wait_for_timeout(140)
+            continue
+        if not final and (spec.get("application") or meta["buttons"]):
+            if time.monotonic()-stable>2:raise Pause("manual")
+            page.wait_for_timeout(140)
+            continue
+        if not form.evaluate("(f,url)=>f.action===url && f.method==='post'",spec["post"]):raise Pause("manual")
+        check_page(page,site)
+        return frame,form,button
+    raise Pause("manual")
+
+
+def workflow_info(page,site):
+    """Expose visible SPA controls, including widgets with no HTML form or name.
+    Their captions are hints for review, never a submission contract.
+    """
+    workday=site.endswith(".myworkdayjobs.com")
+    fields=[]
+    actions=[]
+    for frame in visible_frames(page,site):
+        workday=workday or bool(frame.locator('[data-automation-id="jobPostingPage"]').count())
+        controls=frame.locator('input:not([type=hidden]):not([type=password]):visible,select:visible,textarea:visible,'
+                               '[role=combobox]:visible,[role=radio]:visible,[role=checkbox]:visible')
+        fields.extend(controls.evaluate_all("""nodes=>nodes.slice(0,40).map(x=>({
+            name:(x.getAttribute('data-automation-id')||x.name||x.id||'').slice(0,80),
+            type:x.getAttribute('role')||x.type,
+            label:(x.labels?.[0]?.innerText||x.getAttribute('aria-label')||x.placeholder||'').slice(0,100),
+            required:x.required===true||x.getAttribute('aria-required')==='true'}))"""))
+        actions.extend(frame.locator('button:visible,a:visible,[role=button]:visible').evaluate_all("""nodes=>
+            nodes.map(x=>(x.innerText||x.getAttribute('aria-label')||'').trim())
+            .filter(t=>/^(apply|apply manually|sign in|create account|next|save and continue|review|submit|submit application)$/i.test(t))
+            .slice(0,10)"""))
+    if workday or (fields and actions):
+        return dict(platform="workday" if workday else "web",fields=fields[:40],actions=actions[:10])
+
+
+def main(spec):
+    with sync_playwright() as pw:
+        browser=pw.chromium.launch(headless=True,args=["--disable-background-networking"])
+        ctx=browser.new_context(storage_state=spec["state"],service_workers="block",accept_downloads=False)
+        page=ctx.new_page()
+        page.set_default_timeout(6500)
+        private_fields=[False]
+        submitted_frame=None
+        def route(r):
+            req=r.request
+            if (private_fields[0] and req.method=="GET") or (req.method=="POST" and req.frame!=submitted_frame):
+                r.abort()
+                return
+            if req.resource_type in ("media","image","font") or req.method not in ("GET","POST"):
+                r.abort()
+                return
+            print(json.dumps({"request":dict(url=req.url,method=req.method,headers=req.all_headers(),
+                  body=base64.b64encode(req.post_data_buffer or b"").decode())}),flush=True)
+            response=json.loads(sys.stdin.readline())
+            if response.get("deny"):
+                r.abort()
+                return
+            r.fulfill(status=response["status"],headers=response["headers"],body=base64.b64decode(response["body"]))
+        ctx.route("**/*",route)
+        site=spec["origin"]
+        inline=bool(spec.get("application") and spec.get("inline"))
+        history=None
+        if spec.get("receipt_only"):
+            open_page(page,site,spec["verify_url"])
+            seen=wait_for_status(page,spec)
+            print(json.dumps({"result":{"verified":seen},"state":ctx.storage_state()}),flush=True)
+            return
+        if spec.get("post") and not inline:
+            history=ctx.new_page()
+            open_page(history,site,spec["verify_url"])
+            wait_for_status(history,spec,before=True)
+        summary=open_page(page,site,spec["url"])
+        if spec.get("post"):
+            try:
+                submitted_frame,form,button=prepare(page,spec,site,ACK,private_fields)
+                if history and snapshot(history,history.main_frame,spec)!="empty":
+                    raise Pause("manual")
+            except Pause:
+                raise
+            except Exception:
+                raise Pause("manual")
+            # A page cannot send an approved POST on load or during field entry.
+            print(json.dumps({"ready":True}),flush=True)
+            if not json.loads(sys.stdin.readline()).get("ready"):
+                raise Pause("manual")
+            with page.expect_response(lambda r:r.request.method=="POST" and r.url==spec["post"],timeout=10000) as submission:
+                if button:
+                    form.get_by_role("button",name=button["label"],exact=True).click(timeout=3500)
+                else:
+                    form.evaluate("f => f.requestSubmit()")
+            private_fields[0]=False
+            response=submission.value
+            if not 200<=response.status<400:
+                raise ValueError()
+            if response.status<300:
+                response.finished()
+            if inline:
+                # A JS handler may display its own success copy even when the
+                # server declined the request. Require a positive response too.
+                if not response.request.is_navigation_request():
+                    body=response.text()
+                    if DENIED.search(body) or not (ACK.search(body) or spec["expected"] in body):
+                        raise ValueError()
+                if (response.status not in (200,201) or response.request.frame!=submitted_frame or
+                        not wait_for_status(page,spec,submitted_frame=submitted_frame)):
+                    raise ValueError()
+                print(json.dumps({"result":{"verified":True,"confirmation":"inline"},"state":ctx.storage_state()}),flush=True)
+                return
+            # Read in a fresh tab without interrupting the form's navigation.
+            page=ctx.new_page()
+            open_page(page,site,spec["verify_url"])
+            if not wait_for_status(page,spec):
+                raise ValueError()
+            result={"verified":True}
+        else:
+            found=[meta for _,_,meta in forms(page,site)]
+            if not found and page.locator("iframe,script:not([type='application/ld+json'])").count():
+                for _ in range(18):
+                    page.wait_for_timeout(150)
+                    summary=check_page(page,site)
+                    found=[meta for _,_,meta in forms(page,site)]
+                    if found:break
+            result={"title":page.title()[:180],"text":summary[:4200],"forms":found}
+            workflow=workflow_info(page,site)
+            if (workflow and workflow["platform"]=="workday" and not summary and
+                    not found and not workflow["actions"] and not workflow["fields"]):
+                raise Pause("manual")
+            if workflow:result["workflow"]=workflow
+            if spec.get("public") or spec.get("job_listing"):
+                result["links"]=page.locator("a[href]").evaluate_all("""links=>links.filter(a=>(a.origin===location.origin || a.protocol==="mailto:")
+                    && !a.search && !a.hash && !a.username && !a.password && a.innerText.trim()).slice(0,80).map(a=>[a.href,a.innerText.trim().slice(0,90)])""")
+                # Separate outbound application references from the same-origin
+                # controls used by the submitter. Discovery never navigates or posts.
+                result["external_application_links"]=page.locator("a[href]").evaluate_all(r"""links=>
+                    [...new Set(links.filter(a=>a.origin!==location.origin && a.protocol==="https:"
+                    && !a.search && !a.hash && !a.username && !a.password && !a.port
+                    && a.href.length<=450 && a.pathname.length>1 &&
+                    /^apply(?:\s+(?:now|online|for (?:this )?(?:job|role|position)))?$/i.test(
+                        (a.innerText || a.getAttribute("aria-label") || "").trim()))
+                    .map(a=>a.href))].slice(0,4)""")
+                result["postings"]=page.evaluate("""()=>Array.from(document.querySelectorAll('script[type="application/ld+json"]')).slice(0,12).flatMap(s=>{
+                    try {const d=JSON.parse(s.textContent);return (Array.isArray(d)?d:d['@graph']||[d]).filter(r=>r['@type']==='JobPosting')}
+                    catch(e){return []}
+                }).slice(0,2)""")
+            status_links=page.locator("a[href]").evaluate_all("""links => [...new Set(links.filter(a =>
+                /^(my applications|view applications|application status|my job applications|candidate home)$/i.test(a.innerText.trim())
+                && a.origin === location.origin && !a.search && !a.hash && !a.username && !a.password
+            ).map(a=>a.href))]""")
+            if len(status_links)==1 and status_links[0].startswith(site+"/"):
+                result["application_status"]=status_links[0]
+        print(json.dumps({"result":result,"state":ctx.storage_state()}),flush=True)
+        browser.close()
+
+
+if __name__=="__main__":
+    try:
+        main(json.loads(sys.stdin.readline()))
+    except Pause as ex:
+        print(json.dumps({"pause":str(ex)}),flush=True)
+    except Exception:
+        print(json.dumps({"error":"Page could not be verified"}),flush=True)

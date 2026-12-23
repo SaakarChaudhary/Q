@@ -1,0 +1,11 @@
+[Unit]
+Description=Resume due private Jarvis work
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 %h/.hermes/jarvis-work/runner.py
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+UMask=0077
+TimeoutStartSec=10min
+NoNewPrivileges=yes

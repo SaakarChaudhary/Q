@@ -1,0 +1,529 @@
+"""Shared work state. Local SQLite transactions never span provider calls."""
+from contextlib import contextmanager
+from datetime import datetime, timezone
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import sqlite3
+import threading
+import time
+import uuid
+import importlib.util
+
+def component(name):
+    spec=importlib.util.spec_from_file_location(name,Path(__file__).with_name(name+".py"))
+    mod=importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+adaptive=component("adaptive")
+cron_guard=component("cron_guard")
+voice=component("voice")
+execution=component("execution")
+conversation=component("conversation")
+continuity=component("continuity")
+goals=component("goals")
+batches=component("batches")
+shortlist=component("shortlist")
+campaign=component("campaign")
+site=component("site")
+resume=component("resume")
+outcomes=component("outcomes")
+planner=component("planner")
+coord=component("coord")
+connected=component("connected")
+operations=component("operations")
+
+
+ROOT = Path.home()/".hermes"
+STATE = ROOT/"shared-context"/"work.sqlite3"
+VISIBLE = ("q",)
+ALIASES = {"default":"jarvis","main":"jarvis"}
+SECRET = re.compile(r"(?i)(?:\b(?:password|token|secret|api[_ -]?key)\s*[:=]\s*\S+|bearer\s+\S+|-----BEGIN .*PRIVATE KEY|[0-9]{8,12}:[\w-]{25,}|\b(?:sk-|ghp_|xoxb-|ya29\.)[\w-]{15,})")
+
+
+def profile(name):
+    name = str(name or "").strip().lower()
+    return ALIASES.get(name, name)
+
+
+def home(name):
+    if name not in VISIBLE:
+        raise ValueError("Unknown worker")
+    return ROOT/"profiles"/name
+
+
+def owner():
+    match = re.search(r"""(?m)^TELEGRAM_HOME_CHANNEL=["']?([1-9]\d+)["']?\s*$""", (ROOT/".env").read_text())
+    if not match:
+        raise ValueError("Private Telegram owner unavailable")
+    return match[1]
+
+
+def clean(value, limit):
+    if not isinstance(value, str) or not value.strip() or len(value)>limit or SECRET.search(value):
+        raise ValueError("Missing, oversize or sensitive work field")
+    return value.strip()
+
+
+def key(*parts):
+    return hashlib.sha256(json.dumps(parts,ensure_ascii=False).encode()).hexdigest()
+
+
+# Each worker thread owns its connection and prepared statements. Never cache
+# query results, approvals or owner identities. Reopen on a database replacement.
+_local=threading.local()
+
+
+def _connection(readonly):
+    slot="reader" if readonly else "writer"
+    try:
+        stat=STATE.stat()
+    except FileNotFoundError:
+        if readonly:
+            with db():pass
+            return _connection(True)
+        STATE.parent.mkdir(mode=0o700,parents=True,exist_ok=True)
+        os.close(os.open(STATE,os.O_CREAT | os.O_RDWR,0o600))
+        stat=STATE.stat()
+    if not readonly and (stat.st_mode & 0o777)!=0o600:
+        os.chmod(STATE,0o600)
+    key=(os.getpid(),STATE,stat.st_dev,stat.st_ino)
+    cached=getattr(_local,slot,None)
+    if cached and cached[0]==key:
+        return cached[1]
+    if cached:
+        cached[1].close()
+        delattr(_local,slot)
+    con=(sqlite3.connect(STATE.as_uri()+"?mode=ro",uri=True,timeout=0.2) if readonly
+         else sqlite3.connect(STATE,timeout=10))
+    con.row_factory=sqlite3.Row
+    if readonly and not con.execute("SELECT 1 FROM sqlite_master WHERE name='turns_expiry'").fetchone():
+        con.close()
+        with db():pass
+        return _connection(True)
+    if not readonly:
+        # Local per-owner SQLite file. Keep durable commits while readers and
+        # background workers share the ledger.
+        if con.execute("PRAGMA journal_mode").fetchone()[0]!="wal":
+            try:
+                con.execute("PRAGMA journal_mode=WAL").fetchone()
+            except sqlite3.OperationalError as err:
+                if err.sqlite_errorcode!=sqlite3.SQLITE_BUSY:
+                    con.close()
+                    raise
+        con.execute("PRAGMA synchronous=FULL")
+    setattr(_local,slot,(key,con))
+    if not readonly:_local.schema=None
+    return con
+
+
+def close_db():
+    for slot in ("reader","writer"):
+        cached=getattr(_local,slot,None)
+        if cached:
+            cached[1].close()
+            delattr(_local,slot)
+
+
+@contextmanager
+def db(*,readonly=False):
+    con=_connection(readonly)
+    if con.in_transaction:
+        raise RuntimeError("Nested work transaction")
+    try:
+        if readonly:
+            con.execute("BEGIN")
+        else:
+            con.execute("BEGIN IMMEDIATE")
+            if _local.schema!=con.execute("PRAGMA schema_version").fetchone()[0]:
+                # executescript commits pending transactions. Finish all idempotent
+                # DDL before taking the lock for versioned data migrations.
+                _init_schema(con)
+                con.execute("BEGIN IMMEDIATE")
+                continuity.schema(con)
+                version=con.execute("PRAGMA schema_version").fetchone()[0]
+                con.commit()
+                _local.schema=version
+                con.execute("BEGIN IMMEDIATE")
+        yield con
+        con.commit()
+    except BaseException:
+        con.rollback()
+        raise
+
+
+def _init_schema(con):
+    con.executescript("""
+    CREATE TABLE IF NOT EXISTS work(
+      id TEXT PRIMARY KEY, origin TEXT NOT NULL, source TEXT NOT NULL, worker TEXT NOT NULL,
+      kind TEXT NOT NULL, goal TEXT NOT NULL, title TEXT NOT NULL, revision INTEGER DEFAULT 1,
+      status TEXT DEFAULT 'waiting', due INTEGER, cadence INTEGER, mode TEXT, stop TEXT,
+      expires INTEGER, chat TEXT, anchor TEXT, prior TEXT, summary TEXT, evidence TEXT,
+      claim TEXT, lease INTEGER, failures INTEGER DEFAULT 0, changed INTEGER,
+      audience TEXT, scope TEXT, approved INTEGER DEFAULT 0, consumed INTEGER DEFAULT 0,
+      UNIQUE(origin,source,worker,kind));
+    CREATE INDEX IF NOT EXISTS due_work ON work(status,due);
+    CREATE TABLE IF NOT EXISTS results(
+      task TEXT, slot INTEGER, revision INTEGER, body TEXT, evidence TEXT,
+      created INTEGER, PRIMARY KEY(task,slot,revision));
+    CREATE TABLE IF NOT EXISTS deliveries(
+      task TEXT,slot INTEGER,channel TEXT,target TEXT,revision INTEGER,body TEXT,
+      status TEXT DEFAULT 'queued',receipt TEXT,updated INTEGER,
+      PRIMARY KEY(task,slot,channel,target));
+    CREATE INDEX IF NOT EXISTS pending_delivery ON deliveries(status,task,slot);
+    CREATE INDEX IF NOT EXISTS open_work ON work(chat,origin,status,changed DESC);
+    CREATE TABLE IF NOT EXISTS anchors(origin TEXT,mid TEXT,reply TEXT,stamp INTEGER,PRIMARY KEY(origin,mid));
+    CREATE INDEX IF NOT EXISTS anchors_stamp ON anchors(stamp);
+    CREATE TABLE IF NOT EXISTS previews(
+      origin TEXT,anchor TEXT,task TEXT,revision INTEGER,expires INTEGER,
+      PRIMARY KEY(origin,anchor));
+    """)
+    coord.schema(con)
+    conversation.schema(con)
+    goals.schema(con)
+    batches.schema(con)
+    shortlist.schema(con)
+    campaign.schema(con)
+    planner.schema(con)
+    outcomes.schema(con)
+    resume.schema(con)
+
+
+def timestamp(value):
+    d=datetime.fromisoformat(str(value).replace("Z","+00:00"))
+    if d.tzinfo is None:
+        raise ValueError("Specify a date and timezone offset")
+    return int(d.timestamp())
+
+
+def view(row):
+    record={k:row[k] for k in ("id","origin","source","worker","title","status","revision",
+        "summary","evidence","cadence","mode","stop","scope","approved","due","expires")}
+    for k in ("due","expires"):
+        if record[k]:
+            record[k]=datetime.fromtimestamp(record[k],timezone.utc).isoformat()
+    return record
+
+
+def create(origin, args, chat=None, anchor=None, *, selection=None):
+    if origin!="q" or not chat or args.get("consult") or args.get("recipient","q")!="q":
+        raise ValueError("Only Q can own and execute work. No specialist assignments.")
+    worker=origin
+    kind="watch"
+    if not (home(worker)/"config.yaml").is_file():
+        raise ValueError("Q unavailable")
+    source=clean(args.get("source_id"),200)
+    title=clean(args.get("title"),200)
+    goal=clean(args.get("instructions"),4000)
+    now=int(time.time())
+    cadence=int(args.get("minutes") or 0)
+    due=timestamp(args["at"]) if args.get("at") else now
+    if not cadence and re.search(r"(?i)\b(hourly|every hour)\b",goal) and (args.get("target") or goals.DETECT.search(goal)):
+        args=dict(args,minutes=60)
+        cadence=60
+    for item in args.get("links",[]):
+        if isinstance(item,dict) and item.get("kind")=="site":
+            identifier=clean(item["id"],220)
+            if not site.careers_view(identifier):
+                site.origin(identifier)
+    quantity=goals.parse(args,now,due)
+    if quantity:
+        args=dict(args,stop=args.get("stop") or f"{quantity[0]} {quantity[2]} verified")
+        cadence=cadence or 15
+    stop=clean(args.get("stop"),500) if cadence else None
+    expires=timestamp(args["expires"]) if args.get("expires") else None
+    if not expires and (quantity or not cadence):
+        expires=goals.deadline(goal,now,due)
+    mode=args.get("mode","change")
+    if (expires and expires<=max(due,now)) or cadence<0 or (cadence and (not expires or expires<=max(now,due))) or mode not in ("change","each"):
+        raise ValueError("Use a positive interval, stop condition and expiry beyond the first check")
+    with db() as c:
+        previous=c.execute("SELECT * FROM work WHERE origin=? AND source=? AND worker=? AND kind=?",
+                           (origin,source,worker,kind)).fetchone()
+        if not previous and not source.startswith("mobile:"):
+            for candidate in c.execute("""SELECT * FROM work WHERE chat=? AND kind='watch'
+                    AND status IN ('waiting','running','blocked')""",(chat,)):
+                existing=goals.get(c,candidate["id"]) if quantity else None
+                if quantity and existing and tuple(existing[k] for k in ("target","metric","unit"))==quantity[:3] and candidate["goal"]==goal and candidate["title"]==title and not args.get("expires") and candidate["cadence"]==cadence:
+                    previous=candidate
+                    break
+                if coord.same_request(c,candidate,args,goal,title,cadence,expires,mode,stop):
+                    previous=candidate
+                    break
+        if previous:
+            return dict(view(previous),duplicate=True,dispatch=previous["status"],found=True)
+        task=uuid.uuid4().hex
+        c.execute("""INSERT INTO work(id,origin,source,worker,kind,goal,title,due,cadence,mode,stop,expires,chat,anchor,changed)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (task,origin,source,worker,kind,goal,title,due,cadence,mode,stop,expires,chat,anchor,now))
+        coord.attach(c,task,args,now,chat)
+        planner.start(c,task,args,now)
+        if quantity:
+            c.execute("INSERT INTO goals(task,target,metric,unit,started,automatic) VALUES(?,?,?,?,?,?)",(task,*quantity))
+        if args.get("parallel") is True:
+            if not quantity or args.get("minutes"):
+                raise ValueError("Use parallel for a counted goal without a fixed interval.")
+            c.execute("INSERT INTO parallel_goals VALUES(?)",(task,))
+        outcomes.attach(c,globals_adapter(),task,args)
+        if selection:
+            message,items,profile_id=selection
+            if not quantity or quantity[1]!="applications" or len(items)!=quantity[0] or chat!=owner():
+                raise ValueError("Invalid selection")
+            c.execute("INSERT INTO displayed_lists VALUES(?,?,?)",(task,str(message),json.dumps(items)))
+            if profile_id and c.execute("SELECT 1 FROM job_profiles WHERE id=? AND active=1",(profile_id,)).fetchone():
+                c.execute("INSERT INTO job_runs VALUES(?,?,1,?)",(task,profile_id,"listed:"+task))
+            shortlist.enqueue(c,globals_adapter(),{"id":task},goals.candidates(globals_adapter(),{"items":items}))
+        return dict(view(c.execute("SELECT * FROM work WHERE id=?",(task,)).fetchone()),found=True,dispatch="queued",duplicate=False)
+
+
+def manage(origin,chat,anchor,a):
+    action=a["action"]
+    if action=="create":
+        return create(origin,a,chat,anchor)
+    now=int(time.time())
+    with db(readonly=action in ("overview","timeline","list","goal_status","get")) as c:
+        if action=="overview":
+            return continuity.overview(c,chat)
+        if action=="timeline":
+            return continuity.timeline(c,chat,a["id"])
+        if action=="list":
+            return [view(x) for x in c.execute("""SELECT * FROM work WHERE chat=? AND kind IN ('watch','reminder','action')
+                ORDER BY status IN ('waiting','running','blocked') DESC, changed DESC,id LIMIT 30 OFFSET ?""",(chat,max(0,int(a.get("offset",0)))))]
+        task=a.get("id")
+        row=c.execute("SELECT * FROM work WHERE id=? AND chat=? AND kind IN ('watch','reminder','action')",(task,chat)).fetchone()
+        if not row:
+            raise ValueError("Select an existing task from the private list")
+        if action=="goal_status":
+            return continuity.goal(c,row)
+        if action=="get":
+            receipts=[dict(r) for r in c.execute("SELECT slot,channel,status,receipt FROM deliveries WHERE task=? ORDER BY slot DESC LIMIT 8",(task,))]
+            return dict(view(row),goal_state=continuity.goal(c,row),timeline=continuity.timeline(c,chat,task),replies=continuity.followup_history(c,task),goal=row["goal"],deliveries=receipts,context=coord.detail(c,task),outcome=outcomes.context(c,row),planning=planner.details(c,row),quantity=goals.context(c,task))
+        if a.get("revision")!=row["revision"]:
+            raise ValueError("Task changed. Read it again before editing.")
+        if row["kind"]!="watch":
+            if action!="stop" or row["status"]!="waiting" or c.execute(
+                "SELECT 1 FROM approvals WHERE task=? AND state NOT IN ('pending','ready')",(task,)).fetchone():
+                raise ValueError("Check the current action. An in-flight or finished operation cannot be revoked.")
+            c.execute("UPDATE approvals SET state='cancelled',changed=? WHERE task=? AND state IN ('pending','ready')",(now,task))
+            c.execute("UPDATE work SET status='cancelled',due=NULL,changed=? WHERE id=?",(now,task))
+            return view(c.execute("SELECT * FROM work WHERE id=?",(task,)).fetchone())
+        if action=="edit" and c.execute("SELECT 1 FROM job_runs WHERE task=? UNION SELECT 1 FROM displayed_lists WHERE task=?",(task,task)).fetchone():
+            raise ValueError("Change saved job settings through job_profile so the new scope is reviewed.")
+        if action=="stop":
+            c.execute("UPDATE work SET status='cancelled',due=NULL,claim=NULL,approved=0,revision=revision+1,changed=? WHERE id=?",(now,task))
+        elif action=="edit":
+            if row["status"] in ("cancelled","completed"):
+                raise ValueError("Closed task. Create a new request.")
+            if "steps" in a or ("routes" not in a and ("allow_proposals" in a or "criteria" in a)):
+                raise ValueError("That edit would not change the workflow. Keep the current preview and inspect its state.")
+            if c.execute("""SELECT 1 FROM approvals WHERE task=? AND revision=? AND
+                    state IN ('pending','ready','sending','uncertain','waiting')""",(task,row["revision"])).fetchone():
+                raise ValueError("An action is still open. Keep this task intact and check the existing action before editing.")
+            if not set(a).intersection({"minutes","expires","at","mode","instructions","stop","target","routes"}):
+                return dict(view(row),unchanged=True)
+            cadence=int(a.get("minutes",row["cadence"]))
+            expires=timestamp(a["expires"]) if a.get("expires") else row["expires"]
+            due=timestamp(a["at"]) if a.get("at") else (now+cadence*60 if "minutes" in a else row["due"] or now)
+            mode=a.get("mode",row["mode"])
+            goal=clean(a.get("instructions",row["goal"]),4000)
+            stop=clean(a.get("stop",row["stop"]),500) if cadence else None
+            if cadence<0 or mode not in ("each","change") or (cadence and (not expires or expires<=max(due,now))):
+                raise ValueError("Check interval, mode, stop and expiry")
+            g=goals.get(c,task)
+            if g:
+                if cadence<1:
+                    raise ValueError("Use stop to cancel a counted goal")
+                target=a.get("target",g["target"])
+                if type(target) is not int or not 1<=target<=1000:
+                    raise ValueError("Invalid target")
+                committed=goals.committed(c,task)
+                if target<committed:
+                    raise ValueError("The verified and pending count already exceeds that target")
+                c.execute("UPDATE goals SET target=?,automatic=? WHERE task=?",
+                          (target,0 if "minutes" in a else g["automatic"],task))
+                if target!=g["target"]:
+                    due=now
+            if "routes" in a and any(SECRET.search(str(x)) for x in a.get("criteria",[])):
+                raise ValueError("Keep secrets out of task checks.")
+            execution.revise(c,task,a)
+            keep=cadence>=row["cadence"] and "at" not in a and goal==row["goal"] and expires==row["expires"] and stop==row["stop"] and mode==row["mode"]
+            c.execute("""UPDATE work SET goal=?,cadence=?,stop=?,mode=?,expires=?,due=?,revision=revision+1,
+                status='waiting',changed=?,approved=approved*?,claim=NULL,failures=0 WHERE id=?""",
+                (goal,cadence,stop,mode,expires,due,now,int(keep),task))
+        else:
+            raise ValueError("Unknown action")
+        c.execute("DELETE FROM previews WHERE task=?",(task,))
+        coord.revise(c,task,"correct" if action=="edit" and goal!=row["goal"] else action)
+        c.execute("UPDATE deliveries SET status='cancelled' WHERE task=? AND status='queued'",(task,))
+        return view(c.execute("SELECT * FROM work WHERE id=?",(task,)).fetchone())
+
+def claim(task):
+    now=int(time.time())
+    with db() as c:
+        row=c.execute("SELECT * FROM work WHERE id=? AND status='waiting' AND origin='q' AND worker='q' AND kind='watch' AND due<=?",(task,now)).fetchone()
+        if not row:
+            return
+        if c.execute("""SELECT 1 FROM work w JOIN plans p ON p.task=w.id WHERE p.parent=?
+                         AND w.status IN ('running','waiting')""",(task,)).fetchone():
+            return
+        token=uuid.uuid4().hex
+        c.execute("UPDATE work SET status='running',claim=?,lease=? WHERE id=?",(token,now+840,task))
+        details=coord.detail(c,task)
+        details["goal_state"]=continuity.goal(c,row)
+        details["planning"]=planner.details(c,row)
+        details["outcome"]=outcomes.context(c,row)
+        details["outcome"]["reply_evidence"]=continuity.followup_history(c,task)
+        planning=details["planning"]
+        planning.update(routes=execution.next_routes(details["outcome"],planning["allowed_previews"]),
+                        related=execution.resources(c,row["title"],task))
+        execution.apply_recovery(planning)
+        if "email" in planning["routes"]:
+            planning["uploaded_cv_available"]=bool(campaign.current_cv(globals_adapter()))
+        quantity=goals.context(c,task)
+        if quantity:
+            details["quantity"]=quantity
+            details["batch"]=batches.plan(c,row,quantity,now)
+            shortlist.claim(c,row,details,token,now)
+        return dict(row,claim=token,details=details)
+
+
+def globals_adapter():
+    from types import SimpleNamespace
+    return SimpleNamespace(home=home,continuity=continuity,execution=execution,shortlist=shortlist,goals=goals,batches=batches,SECRET=SECRET,key=key,planner=planner,timestamp=timestamp,clean=clean)
+
+
+def finish(job, result, *, proofs=()):
+    now=int(time.time())
+    with db() as c:
+        row=c.execute("SELECT * FROM work WHERE id=? AND status='running' AND claim=? AND revision=?",
+                      (job["id"],job["claim"],job["revision"])).fetchone()
+        if not row:
+            return
+        decision=planner.decide(globals_adapter(),c,row,result,now)
+        if goals.get(c,row["id"]):
+            return goals.progress(c,globals_adapter(),row,result,proofs,now,decision)
+        result=coord.validate(result,row)
+        if result["state"]=="blocked" and decision.get("step") in ("wait","continue"):
+            result["temporary"]=True
+        state=result["state"]
+        blocked=state=="blocked"
+        retry=blocked and result.get("temporary") is True and decision.get("step")!="ask"
+        summary=clean(result["summary"],2600)
+        evidence=clean(result["evidence"],900)
+        signal=clean(result["signal"],300)
+        done=state=="done"
+        if retry:
+            status="waiting"
+            due=planner.wake(row,decision,now,row["failures"]+1,bool(row["cadence"]))
+        elif blocked:
+            status="blocked"
+            due=None
+        elif done:
+            status="completed"
+            due=None
+        else:
+            status="waiting"
+            due=planner.wake(row,decision,now,row["failures"],bool(row["cadence"]))
+        slot=row["due"]
+        if row["expires"] and (now>=row["expires"] or (due and due>=row["expires"])):
+            if now>=row["expires"]:
+                status="blocked"
+                summary="The watch expired without a verified final result."
+                due=None
+                blocked=True
+                retry=False
+            elif due:
+                due=row["expires"]
+        c.execute("""UPDATE work SET status=?,claim=NULL,lease=NULL,due=?,summary=?,evidence=?,
+            prior=?,failures=?,changed=? WHERE id=?""",
+            (status,due,summary,evidence,row["prior"] if retry else signal,
+             row["failures"]+1 if blocked else 0,now,row["id"]))
+        notify=(not retry and (blocked or done or row["mode"]=="each" or
+                (decision.get("notify",True) and signal!=row["prior"] and coord.normal(summary)!=coord.normal(row["summary"]))))
+        if decision.get("step")=="approval":
+            notify=False
+        planner.record(c,row,decision,now,due,notify,signal!=row["prior"] and not blocked)
+        coord.checkpoint(c,row,result,status,now)
+        outcomes.record(c,row,result,status,now)
+        if done and status=="completed" and result.get("_checks"):
+            outcomes.learn(globals_adapter(),c,row,result,now)
+        if retry or row["kind"]=="review":
+            return
+        c.execute("INSERT INTO results VALUES(?,?,?,?,?,?)",
+                  (row["id"],slot,row["revision"],summary,evidence,now))
+        if not notify:
+            return
+        def queue(channel,target,body):
+            c.execute("""INSERT OR IGNORE INTO deliveries(task,slot,channel,target,revision,body,updated)
+                VALUES(?,?,?,?,?,?,?)""",(row["id"],slot,channel,target,row["revision"],body,now))
+        if row["approved"] and not blocked:
+            public=coord.render_public(result.get("public_facts"),row)
+            if public and (row["mode"]=="each" or not c.execute("""SELECT 1 FROM
+                (SELECT body FROM deliveries WHERE task=? AND channel='whatsapp' ORDER BY slot DESC LIMIT 1)
+                WHERE body=?""",(row["id"],public)).fetchone()):
+                queue("whatsapp",row["audience"],public.strip())
+            elif not public:
+                summary+="\n\nI held the group update because I couldn't verify a shareable version."
+        queue("telegram",row["chat"],summary)
+
+
+
+def due_work():
+    now=int(time.time())
+    with db() as c:
+        c.execute("""UPDATE work SET status='waiting',claim=NULL,lease=NULL
+            WHERE status='running' AND lease<?""",(now,))
+        c.execute("""UPDATE deliveries AS owner SET body=body||? WHERE channel='telegram' AND status='queued'
+          AND EXISTS (SELECT 1 FROM deliveries d WHERE d.task=owner.task AND d.slot=owner.slot
+          AND d.status='sending' AND d.channel='whatsapp' AND d.updated<?)""",
+          ("\n\nWhatsApp delivery is unconfirmed. Group posts are paused.",now-180))
+        c.execute("""UPDATE work SET approved=0 WHERE id IN
+            (SELECT task FROM deliveries WHERE channel='whatsapp' AND status='sending' AND updated<?)""",
+                  (now-180,))
+        c.execute("UPDATE deliveries SET status='uncertain' WHERE status='sending' AND updated<?",(now-180,))
+        c.execute("""UPDATE deliveries SET status='cancelled' WHERE status='queued' AND EXISTS
+            (SELECT 1 FROM work WHERE work.id=deliveries.task AND
+            (work.revision!=deliveries.revision OR work.status='cancelled'))""")
+        c.execute("DELETE FROM previews WHERE expires<?",(now,))
+        c.execute("DELETE FROM artifacts WHERE created<? AND NOT EXISTS (SELECT 1 FROM plans WHERE plans.artifact=artifacts.digest AND plans.task=artifacts.task)",(now-30*86400,))
+        c.execute("DELETE FROM results WHERE created<?",(now-30*86400,))
+        c.execute("UPDATE deliveries SET body='' WHERE status NOT IN ('queued','sending') AND updated<?",(now-86400,))
+        return [r[0] for r in c.execute("SELECT id FROM work WHERE status='waiting' AND origin='q' AND worker='q' AND kind='watch' AND due<=? AND NOT EXISTS (SELECT 1 FROM work child JOIN plans p ON p.task=child.id WHERE p.parent=work.id AND child.status IN ('running','waiting')) ORDER BY due LIMIT 12",(now,))]
+
+
+def delivery():
+    with db() as c:
+        row=c.execute("""SELECT d.*,d.rowid AS seq,w.origin,w.chat,w.approved,w.audience,w.status AS task_status
+            FROM deliveries d JOIN work w ON w.id=d.task WHERE d.status='queued' AND d.revision=w.revision
+            AND w.status!='cancelled' AND NOT EXISTS (
+               SELECT 1 FROM deliveries pending WHERE pending.task=d.task AND pending.slot=d.slot
+               AND pending.status='sending')
+            ORDER BY d.rowid LIMIT 1""").fetchone()
+        if not row:
+            return
+        c.execute("UPDATE deliveries SET status='sending',updated=? WHERE rowid=?",(int(time.time()),row["seq"]))
+        return dict(row)
+
+
+def current(d):
+    with db() as c:
+        row=c.execute("""SELECT revision,status,approved,audience,expires FROM work WHERE id=?""",
+                      (d["task"],)).fetchone()
+        if not row or row["revision"]!=d["revision"] or row["status"]=="cancelled":
+            return False
+        return d["channel"]=="telegram" or (row["approved"] and row["audience"]==d["target"]
+                                            and row["expires"] and row["expires"]>time.time())
+
+
+def record_delivery(d,status,receipt=None):
+    with db() as c:
+        c.execute("UPDATE deliveries SET status=?,receipt=?,updated=? WHERE rowid=?",
+                  (status,receipt,int(time.time()),d["seq"]))
+        if d["channel"]=="whatsapp" and status!="accepted":
+            c.execute("""UPDATE deliveries SET body=body||? WHERE task=? AND slot=?
+                       AND channel='telegram' AND status='queued'""",
+                      ("\n\nWhatsApp delivery is unconfirmed. I’ve paused group posts to avoid duplicates.",d["task"],d["slot"]))
+            c.execute("UPDATE work SET approved=0 WHERE id=? AND revision=?",(d["task"],d["revision"]))

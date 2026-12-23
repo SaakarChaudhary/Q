@@ -1,0 +1,84 @@
+"""Public job-page renderer policy, integration and no-write checks. No network."""
+from types import SimpleNamespace
+from unittest.mock import patch
+from jarvis_work_audit import PLUGIN,load
+import json,shutil,tempfile
+from pathlib import Path
+
+reader=load("careers_reader",PLUGIN/"careers_reader.py")
+role=reader.ORIGIN+"/in/en/job/P-000123/Data-Engineer"
+apply=reader.ORIGIN+"/in/en/apply?jobSeqNo=GGXGGZINP000123ENIN"
+assert reader.kind(role)=="listing" and reader.kind(apply)=="application"
+for url in (role+"?auth=a",apply+"&user=foo",reader.ORIGIN+"/in/en/login",role.replace(".com/",".com.invalid/"),
+            role.replace("https:","http:"),apply+"#part",apply+"%0a",role.replace("https://","https://a@")):
+    assert not reader.kind(url)
+assert reader.same_page(apply,apply+"&step=1&stepname=profile")
+for dest in (apply+"&email=x",apply+"&jobSeqNo=other",apply+"&step=1&step=2",apply+"x",role):
+    assert not reader.same_page(apply,dest)
+print("PASS Exact job binding survives a form step and rejects changed IDs and private links")
+assert reader.allowed(reader.ORIGIN+"/widgets","POST","xhr",dict(ddoKey="canvasGetWidgetContent",pageName="job"))
+assert reader.allowed("https://cdn.phenompeople.com/a.js","GET","script")
+assert not reader.allowed("https://evil.example/a.js","GET","script")
+for path,body in (("/widgets",dict(ddoKey="submitApplication")),("/widgets",dict(ddoKey="canvasGetWidgetContent",email="x")),
+                  ("/applySubmit",{}),("/login",{}),("/upload",{}),("/widgets",None)):
+    assert not reader.allowed(reader.ORIGIN+path,"POST","xhr",body)
+print("PASS Public rendering allows page configuration and disallows submissions, logins and uploads")
+with tempfile.TemporaryDirectory() as tmp,patch.object(Path,"home",return_value=Path(tmp)):
+    h=Path(tmp)/".hermes"
+    shutil.copytree(PLUGIN,h/"jarvis-work")
+    (h/"profiles/q").mkdir(parents=True)
+    (h/"profiles/q/config.yaml").touch()
+    (h/".env").write_text("TELEGRAM_HOME_CHANNEL=777\n")
+    plugin=load("fixture",PLUGIN/"__init__.py")
+    plugin.identity=lambda:("q","777","1")
+    w=plugin.work
+    def render(cmd,**kwargs):
+        assert "--read-only" in cmd and "-v" not in cmd and "--mount" not in cmd
+        data=json.loads(kwargs["input"])
+        assert set(data)=={"url"} and data["url"] in (role,apply)
+        return SimpleNamespace(returncode=0,stdout=json.dumps(dict(available=True,view=reader.kind(data["url"]),
+            read_only=True,text="Data Engineer",status=200,links=[[apply,"Apply Now"]],fields=[{"label":"Name","required":True}])))
+    with patch.object(w.site.subprocess,"run",side_effect=render),patch.object(w.site,"connect",side_effect=AssertionError):
+        for action,url in [("site_read",role),("public_page",apply)]:
+            assert json.loads(plugin.handle(dict(action=action,url=url)))["untrusted_page"]["read_only"]
+        task=w.create("q",dict(title="Check employer",source_id="check",instructions="Inspect",
+                     links=[dict(kind="site",id=apply)]),"777","1")
+        assert w.coord.linked_context(w,w.claim(task["id"]))[0]["untrusted_page"]["view"]=="application"
+        with w.db() as c:
+            assert not c.execute("select * from approvals").fetchone()
+    partial=SimpleNamespace(returncode=0,stdout=json.dumps(dict(available=False,incomplete=True,status=200)))
+    denied=SimpleNamespace(returncode=0,stdout=json.dumps(dict(available=False,status=403)))
+    with patch.object(w.site.subprocess,"run",side_effect=[partial,denied]) as browser:
+        result=json.loads(plugin.handle(dict(action="public_page",url=role)))
+        assert browser.call_count==2 and "HTTP 403" in result["error"]
+    with patch.object(w.site.subprocess,"run",return_value=denied) as browser:
+        result=json.loads(plugin.handle(dict(action="site_read",url=apply)))
+        assert browser.call_count==1 and "HTTP 403" in result["error"]
+    print("PASS One retry for an incomplete render, no retries after an access denial")
+    assert not w.site.careers_view("https://example.org/jobs")
+    print("PASS Chat and background both read the form without a session, Vault access or write approval")
+    import time
+    now=int(time.time())
+    with w.db() as c:
+        c.execute("UPDATE work SET title=?,status='completed',due=NULL,evidence=? WHERE id=?",
+                  ("Apply to Demo Division Data Engineer role","external:gmail:"+"a"*64,task["id"]))
+        c.execute("INSERT INTO job_writes VALUES(?,?,?,?,?,?)",
+                  ("external:gmail:"+"a"*64,task["id"],"demodivision",role,now,"external_confirmed"))
+    def status():
+        return json.loads(plugin.handle({"action":"job_status"}))
+    assert status()["profile"] is None and status()["cases"]==[]
+    got=status()["external_confirmations"][0]
+    assert got["source"]==role and got["submitted_by_q"] is False and got["screening_received_at"] is None
+    with w.db() as c:
+        c.execute("INSERT INTO journal VALUES(?,?,?,?,?)",(task["id"],1,"screening_confirmed","external:gmail:"+"b"*64,now+60))
+    assert status()["external_confirmations"][0]["screening_received_at"]==now+60
+    def context(message,platform="telegram"):
+        return (plugin.before_turn(platform=platform,user_message=message,session_id="one",turn_id="one") or {}).get("context","")
+    for message in ("What happened to Demo?", "Did you submit the Division application?", "apply to P-000123"):
+        note=context(message)
+        assert "external_confirmed" in note and "P-000123" in note and "screening_received_at" in note
+        assert "external:gmail" not in note
+    assert "P-000123" not in context("Wassup") and "P-000123" not in context("Demo","cron")
+    with patch.object(plugin,"identity",side_effect=ValueError):
+        assert "P-000123" not in context("Demo")
+    print("PASS Verified external application and screening surface without an active search, only for the private owner")

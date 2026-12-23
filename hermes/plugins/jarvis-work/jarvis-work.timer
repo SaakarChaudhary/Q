@@ -1,0 +1,11 @@
+[Unit]
+Description=Check for due Jarvis watches and outstanding private reviews
+
+[Timer]
+OnActiveSec=15s
+OnUnitInactiveSec=30s
+AccuracySec=3s
+Unit=jarvis-work.service
+
+[Install]
+WantedBy=timers.target

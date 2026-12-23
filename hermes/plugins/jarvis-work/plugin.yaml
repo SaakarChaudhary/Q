@@ -1,0 +1,9 @@
+name: jarvis-work
+version: 1.0.0
+description: Private task continuity, watches, result lookup and research files
+provides_hooks:
+  - pre_llm_call
+  - transform_llm_output
+  - transform_tool_result
+  - pre_gateway_dispatch
+  - pre_tool_call

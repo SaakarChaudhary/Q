@@ -1,0 +1,11 @@
+[Unit]
+Description=Check changes, approved operations and the owner work index
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 %h/.hermes/jarvis-work/runner.py --events
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+UMask=0077
+TimeoutStartSec=5min
+NoNewPrivileges=yes
