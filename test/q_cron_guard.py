@@ -61,3 +61,22 @@ with tempfile.TemporaryDirectory() as tmp, patch.object(Path,"home",return_value
         guard.notices(w)
         with w.db() as c:assert not c.execute("select 1 from q_report_issues").fetchone()
     print("PASS Four failure signatures produce one private alert, and recovery clears it")
+    from datetime import datetime,timezone
+    now=1800000200
+    one=dict(id='ab23cc44de12',state='completed',enabled=False,last_status='ok',schedule=dict(kind='once'),
+        last_run_at=datetime.fromtimestamp(now,timezone.utc).isoformat(),deliver='origin',
+        origin=dict(platform='telegram',chat_id='777',user_id='777'),name='Review your list',prompt='Remind me to review my list.')
+    folder=cron/'output'/one['id']
+    folder.mkdir(parents=True)
+    (folder/'once.md').write_text('Run\n## Response\n\n[SILENT]\n')
+    jobs.append(one)
+    save()
+    with patch.object(guard.time,'time',return_value=now):
+        guard.notices(w)
+        guard.notices(w)
+        record=w.delivery()
+        assert record and record['target']=='777' and 'Review your list' in record['body'] and not w.delivery()
+    assert guard.silent_reminder(w,cron,dict(one,prompt='Remind me to check only if something changed.'),now) is None
+    assert guard.silent_reminder(w,cron,dict(one,origin=dict(platform='telegram',chat_id='778')),now) is None
+    assert guard.silent_reminder(w,cron,one,now+130) is None
+    print('PASS Silent one-off reminder is recovered once, restricted to the owner and a recent unconditional request')

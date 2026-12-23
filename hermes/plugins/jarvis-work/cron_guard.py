@@ -1,6 +1,7 @@
 """Hold deployments outside scheduler dispatch, and group Q's private service notices."""
 from contextlib import ExitStack, contextmanager
 from datetime import datetime
+import re
 import fcntl
 import json
 from pathlib import Path
@@ -73,13 +74,47 @@ def drain(root,timeout=210):
     return True
 
 
+def silent_reminder(w,folder,job,now):
+    """Only rescue an explicit one-off reminder with a recorded empty delivery."""
+    key=job.get("id")
+    source=job.get("origin") or {}
+    if (not isinstance(key,str) or not re.fullmatch(r"[0-9a-f]{12}",key)
+            or not isinstance(source,dict) or source.get("platform")!="telegram"
+            or str(source.get("chat_id"))!=w.owner() or job.get("deliver")!="origin"
+            or str(source.get("user_id") or w.owner())!=w.owner()
+            or job.get("enabled") or job.get("state")!="completed" or job.get("last_status")!="ok"
+            or job.get("last_delivery_error") or job.get("last_delivery_unverified")
+            or not isinstance(job.get("schedule"),dict) or job["schedule"].get("kind")!="once"):return
+    prompt=job.get("prompt") or ""
+    title=job.get("name") or ""
+    if (not isinstance(prompt,str) or not isinstance(title,str)
+            or not re.fullmatch(r"(?i)remind [^\s]+ to [^\n]{1,240}",prompt)
+            or not 1<=len(title)<=110 or w.SECRET.search(title)
+            or re.search(r"(?i)https?://|@|\d{6}|[\n\r]|\b(?:unless|if|only|silent|password|otp|passcode|secret)\b",title+" "+prompt)):return
+    try:
+        stamp=int(datetime.fromisoformat(job['last_run_at'].replace("Z","+00:00")).timestamp())
+        if not 0<=now-stamp<=120:return
+        logs=list((folder/'output'/key).glob('*.md'))
+        if len(logs)!=1 or logs[0].is_symlink() or logs[0].stat().st_size>16000:return
+        body=logs[0].read_text().rpartition("\n## Response\n")[-1].strip()
+    except (OSError,ValueError,AttributeError,KeyError):return
+    if body=="[SILENT]":return (key,stamp,title)
+
+
 def notices(w):
     """The event timer is separate from the gateway. Emit one alert per failure episode."""
     folder=w.home("q")/"cron"
     if not (folder/"jobs.json").exists():return
     jobs=json.loads((folder/"jobs.json").read_text())["jobs"]
     now=int(time.time())
+    rescues=[item for job in jobs if (item:=silent_reminder(w,folder,job,now))]
     with w.db() as c:
+        if rescues:
+            c.execute("CREATE TABLE IF NOT EXISTS reminder_rescues(job TEXT,stamp INTEGER,PRIMARY KEY(job,stamp))")
+            c.execute("DELETE FROM reminder_rescues WHERE stamp<?",(now-86400,))
+            for key,stamp,title in rescues:
+                if c.execute("INSERT OR IGNORE INTO reminder_rescues VALUES(?,?)",(key,stamp)).rowcount:
+                    w.operations.notice(w,c,"q","Reminder — "+title,now)
         c.execute("""CREATE TABLE IF NOT EXISTS q_report_issues(
                      job TEXT PRIMARY KEY, first_seen INTEGER, notified INTEGER)""")
         due=[]
