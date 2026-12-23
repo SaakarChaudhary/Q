@@ -197,3 +197,26 @@ with tempfile.TemporaryDirectory() as tmp,patch.object(Path,'home',return_value=
   assert "Incomplete" in receive(418,None,ask)["text"]
   assert "Send notes" not in receive(419,None,ask)["text"]
   print("PASS Agenda checks handle plain and curly apostrophes, freshness, coverage, source isolation and superseded tasks")
+
+ async def latency():
+  # Timing uses the original turn even if another question arrives first.
+  reply_mock=AsyncMock(return_value=Obj(success=True,message_id="811"))
+  adapter=Obj(send=reply_mock)
+  gateway=Obj(_delivery_adapter_for=lambda source:adapter,
+              _is_user_authorized_for_source=lambda *a,**kw:True)
+  def event(mid,body):
+   return Obj(source=src,internal=False,message_id=str(mid),reply_to_message_id=None,
+              reply_to_text="",reply_to_is_own_message=False,text=body)
+  with patch.object(plugin.memory.LOG,'info') as log:
+   for mid in [810,812]:
+    await plugin.dispatch_turn(event(mid,'Compare the two venues and give me your take'),gateway)
+   await adapter.send('777','Working',reply_to='810',metadata={'_interim_send':True})
+   await adapter.send('999','other chat',reply_to='810')
+   await adapter.send('777','second',reply_to='812')
+   await adapter.send('777','first',reply_to='810')
+   await adapter.send('777','extra',reply_to='810')
+   results=[x for x in log.call_args_list if x.args[0].startswith('Q reply timing')]
+   assert len(results)==2 and all(x.args[1]=='agent' for x in results), results
+   assert not any(x in str(results) for x in ('venues','Working','first','second'))
+  print('PASS Reply timing ignores interim, unrelated and duplicate sends across overlapping turns')
+ asyncio.run(latency())

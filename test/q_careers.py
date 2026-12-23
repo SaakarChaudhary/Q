@@ -101,3 +101,15 @@ for name in ('shared-vendors.min.js','2.390.0/shared-vendors.min.js'):
 assert not site.workday_asset(tenant,{'public':True},dict(asset,url=vendor+'2.390.0/other.js'))
 assert not site.workday_asset(tenant,{'public':True},dict(asset,url=vendor+'shared-vendors.min.js?state=private'))
 print('PASS Workday vendor scripts retain exact path, version and query constraints')
+
+labels='https://www.myworkdaycdn.com/wday/asset/candidate-experience-jobs/'
+for ver in ('','2026.50.40/'):
+    url=labels+ver+'compiled-lang/cxs_account_creation/en-US.json'
+    query=dict(asset,url=url,resource='fetch')
+    assert site.workday_asset(tenant,{'public':True},query)=='https://www.myworkdaycdn.com'
+    for bad in [dict(query,body="private"),dict(query,method="POST"),dict(query,url=url+'?callback=foo'),
+                dict(query,url=url.replace('compiled-lang','employee')),dict(query,url=url.replace('.json','.js'))]:
+        assert not site.workday_asset(tenant,{'public':True},bad)
+    assert not site.workday_asset(tenant,{'public':False},query)
+    assert not site.workday_asset(tenant,{'public':True,'post':tenant+'/send'},query)
+print('PASS Anonymous Workday translation resources are limited to supported public locale paths')

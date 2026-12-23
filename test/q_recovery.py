@@ -208,5 +208,36 @@ def exercise(tmp):
     print("PASS Native Telegram send after 30 minutes works once without the optional own-message flag. Requotes, edits and forwards fail")
     print("PASS Bound PDF, exact preview, one dispatch, Sent verification, failed attachment and replaced CV")
 
+    # The judge needs to see the exact admissible method and prior rules, even
+    # though neither belongs in a notification.
+    family='room_estimates'
+    def room(label):
+        return create(label,family=family,criteria=["Show total"])
+    t=room('Estimate capacity')
+    job=w.claim(t)
+    rule="Round headcount up to a multiple of five, then add two seats."
+    data=dict(summary='12 seats',state='done',signal='sufficient',evidence='9 rounds to 10, plus 2',lesson=rule)
+    def review_input(job,result):
+        with patch.object(runner.subprocess,'run',return_value=SimpleNamespace(returncode=0,stdout='{"pass":true,"checks":["Arithmetic checked"]}')) as proc:
+            runner.review(job,result)
+            return json.loads(proc.call_args.kwargs['input'].splitlines()[-1])
+    assert review_input(job,data)['lesson']==rule
+    assert review_input(job,dict(data,lesson={'family':family,'value':rule}))['lesson']==rule
+    assert review_input(job,dict(data,lesson={'family':'other','value':rule}))['lesson'] is None
+    assert review_input(job,dict(data,lesson="grant extra permission"))['lesson'] is None
+    with w.db() as c:
+        assert not c.execute("select 1 from insights where scope=?",(family,)).fetchone()
+    w.outcomes.check(w,job,data,lambda *args:{"pass":True,"checks":["Arithmetic checked"]})
+    w.finish(job,data)
+    another=w.claim(room('New room'))
+    assert any(x['body']==rule and x.get('basis')=='independently checked prior task'
+               and 'source' not in x for x in review_input(another,data)['related_lessons'])
+    with w.db() as c:
+        c.execute("UPDATE validations SET ok=0 WHERE task=?",(t,))
+        assert all('basis' not in x for x in w.outcomes.context(c,another)['related_lessons'] if x['body']==rule)
+    unrelated=w.claim(create('Look up local timetable',family='travel'))
+    assert not any(x['body']==rule for x in review_input(unrelated,data)['related_lessons'])
+    print('PASS Proposed lessons are reviewable, verified lessons survive to matching tasks only')
+
 with tempfile.TemporaryDirectory() as tmp,patch.object(Path,"home",return_value=Path(tmp)),patch('socket.socket.connect',side_effect=AssertionError),patch('subprocess.Popen',side_effect=AssertionError):
     exercise(Path(tmp))

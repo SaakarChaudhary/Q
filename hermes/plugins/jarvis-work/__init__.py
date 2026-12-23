@@ -190,7 +190,10 @@ def install_dialogue(gateway,src):
     adapter_for=getattr(gateway,"_delivery_adapter_for",None)
     if not callable(adapter_for):return
     adapter=adapter_for(src)
-    if not adapter or getattr(adapter,"_q_linked_answers",False):return
+    if not adapter:return
+    if getattr(adapter,"_q_reply_clocks",None) is not None:
+        adapter._q_observer=observe_delivery
+        return
     original=getattr(adapter,"send",None)
     if not callable(original):return
     chat=str(src.chat_id)
@@ -199,20 +202,48 @@ def install_dialogue(gateway,src):
         modes=getattr(gateway,attr,None)
         if isinstance(modes,dict):modes["q"]="queue"
 
+    adapter._q_reply_clocks={}
+    adapter._q_observer=observe_delivery
+
     async def linked_send(chat_id,content,reply_to=None,metadata=None,**options):
         result=await original(chat_id,content,reply_to=reply_to,metadata=metadata,**options)
         if (str(chat_id)==chat and reply_to and getattr(result,"success",False)
-                and getattr(result,"message_id",None)):
+                and getattr(result,"message_id",None)
+                and not (isinstance(metadata,dict) and metadata.get("_interim_send"))):
             try:
-                with work.db() as c:
-                    work.conversation.link_output(c,chat,result.message_id,reply_to)
-                memory.associate(work,chat,reply_to,"past answer",content)
+                adapter._q_observer(adapter,chat,reply_to,result.message_id,content)
             except Exception:
                 # A successful send must never be retried for an indexing failure.
                 pass
         return result
     adapter.send=linked_send
     adapter._q_linked_answers=True
+
+
+def observe_delivery(adapter,chat,reply_to,receipt,content):
+    timing=adapter._q_reply_clocks.pop(str(reply_to),None)
+    if timing:
+        start,stamp,route=timing
+        memory.LOG.info("Q reply timing route=%s gateway_ms=%d telegram_age_ms=%d",route,
+            round((time.monotonic()-start)*1000),round((time.time()-stamp)*1000) if stamp else -1)
+    with work.db() as c:
+        work.conversation.link_output(c,chat,receipt,reply_to)
+    memory.associate(work,chat,reply_to,"past answer",content)
+
+
+def start_clock(gateway,event,start):
+    """Only timestamp authorized text requests. No session or message identifiers in logs."""
+    get_adapter=getattr(gateway,"_delivery_adapter_for",None)
+    if not callable(get_adapter):return
+    clocks=getattr(get_adapter(event.source),"_q_reply_clocks",None)
+    if not isinstance(clocks,dict):return
+    for key in list(clocks):
+        if start-clocks[key][0]>900:clocks.pop(key,None)
+    if len(clocks)>=96:clocks.pop(next(iter(clocks)),None)
+    stamp=getattr(event,"timestamp",None)
+    entry=[start,stamp.timestamp() if getattr(stamp,"tzinfo",None) else None,"agent"]
+    clocks[str(event.message_id)]=entry
+    return entry
 
 
 def wake_work():
@@ -253,7 +284,8 @@ async def dispatch_turn(event,gateway,**kwargs):
     """Handle short, already-resolved interactions without another model turn."""
     import asyncio
     start=time.monotonic()
-    decision=incoming(event,gateway,**kwargs)
+    timing=[]
+    decision=incoming(event,gateway,_timing=(start,timing),**kwargs)
     if decision is None and getattr(event,"_q_parts",None):
         try:
             decision=await asyncio.wait_for(resolve_parts(event,event._q_parts),1.1)
@@ -290,8 +322,11 @@ async def dispatch_turn(event,gateway,**kwargs):
             memory.LOG.info("Q recall deferred (%s)",type(exc).__name__)
     if not decision or not decision.get("_quick"):return decision
     kind=decision["_quick"]
+    if timing and kind=="status":
+        timing[0][2]="combined" if getattr(event,"_q_parts",None) else "memory" if getattr(event,"_q_recall",False) else "direct"
     result=None
     def failed_delivery():
+        if timing:timing[0][2]="fallback"
         if not decision.get("plans"):return
         with work.db() as c:
             work.operations.notice(work,c,"q",decision["text"],int(time.time()))
@@ -355,6 +390,10 @@ def incoming(event,gateway,**kwargs):
     plain=not getattr(event,"media_urls",None) and not getattr(event,"media_types",None)
     if plain and work.conversation.THANKS.fullmatch(event.text or ""):
         return {"_quick":"thanks","action":"skip","reason":"Acknowledged"}
+    if plain and kwargs.get("_timing"):
+        start,timing=kwargs["_timing"]
+        entry=start_clock(gateway,event,start)
+        if entry:timing.append(entry)
     if plain and not event.reply_to_message_id:
         if re.fullmatch(r"(?i)\s*(?:yo+|hey+|hi+|hello+)(?:[, ]+q)?[!. ]*",event.text or ""):
             return {"_quick":"status","text":"Yo! What’s up?" if event.text.strip().lower().startswith("yo") else "Hey! How’s it going?"}

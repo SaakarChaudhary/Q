@@ -25,3 +25,9 @@ Only the private q profile is supported. The standalone worker has no private Po
 For an authorized Telegram DM the plugin ranks eligible private exchanges, prior deliveries, local work and recent agenda metadata. It examines up to 800 session rows, 240 exchanges and 300 previous deliveries. The gateway precomputes subject weights and evidence for up to eight recurring questions. It checks the source version before using a cached index. RAM holds short-lived associations for up to 15 minutes plus the cleanup interval. The original message stores have their own retention policies. Answer generation can send selected evidence to the configured model provider. Predicted topics never authorize actions. Use a dedicated private runtime.
 
 A goal records whether its deadline was automatic. Moving it recalculates a default window. An explicit deadline remains binding. Request identity separates scheduled time from the next retry. The release check includes regression cases for changed instructions, duplicate requests, chat delivery errors, unrelated subjects and resumption.
+
+## Verified method reuse and reply timing
+
+The reviewer checks a proposed learning rule against the task before it can enter the private method store. A later request in the same task family can reuse it. The worker checks the original successful validation against the exact task revision, occurrence, owner and family. The next reviewer receives the rule and its validation status without copying the original task or its correspondence. Rules never authorize actions.
+
+For supported native Telegram replies, the gateway logs timing measurements through the first successful reply attached to the incoming message. Interim sends, unrelated messages and subsequent chunks do not count. The timing entry contains a route and durations only. Telegram timestamps are rounded to the second, and the send acknowledgement does not establish the time of screen display.

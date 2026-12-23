@@ -127,3 +127,27 @@ with tempfile.TemporaryDirectory() as td:
     except site.HumanStep:pass
     else:raise AssertionError('posting from a different requisition')
     print('PASS Workday assets, matching metadata and wrong requisition refusal')
+
+    # The public JS shell loads both listing and application labels through
+    # redirected JSON. Refuse data when the CDN does not allow this origin.
+    for allow in (True,False):
+        calls=[]
+        def labels(host,req,body):
+            assert req['method']=='GET' and not body
+            if host==origin:
+                html='''<body>Loading<script>
+                    fetch('https://www.myworkdaycdn.com/wday/asset/candidate-experience-apply-flow/compiled-lang/cxs_apply_flow/en-US.json')
+                        .then(r=>r.json()).then(x=>document.body.innerHTML='<button>'+x.label+'</button>')
+                        .catch(()=>document.body.innerText='Translation unavailable')
+                </script></body>'''
+                return dict(status=200,headers={'content-type':'text/html'},body=base64.b64encode(html.encode()).decode())
+            assert host=='https://www.myworkdaycdn.com' and req['headers']=={'origin':origin}
+            calls.append(req['url'])
+            if len(calls)==1:
+                return dict(status=307,headers={'location':req['url'].replace('/compiled-lang/','/2026.50.40/compiled-lang/')},body='')
+            headers={'content-type':'application/json'}
+            if allow:headers['access-control-allow-origin']=origin
+            return dict(status=200,headers=headers,body=base64.b64encode(b'{"label":"Apply Manually"}').decode())
+        view=site.run(Path(td),dict(public=True,url=origin+'/job/Engineer_R12345/apply'),labels)
+        assert len(calls)==2 and ('Apply Manually' in view['workflow']['actions'])==allow
+    print('PASS Workday application translation GETs respect the origin returned by the CDN')

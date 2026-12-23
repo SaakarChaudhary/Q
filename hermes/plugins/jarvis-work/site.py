@@ -229,7 +229,7 @@ def request(site,req,body):
         if len(data)>limit:
             raise ValueError("Response exceeds limit")
         return dict(status=res.status,headers={k.lower():v for k,v in res.getheaders()
-                  if k.lower() in ("location","content-type","set-cookie","content-security-policy","content-encoding")},
+                  if k.lower() in ("location","content-type","set-cookie","content-security-policy","content-encoding") or (req.get("static_workday") and k.lower()=="access-control-allow-origin")},
                   body=base64.b64encode(data).decode())
     finally:
         client.close()
@@ -251,7 +251,12 @@ def workday_asset(site,spec,req):
     """Only anonymous GETs for Workday's public renderer. No form or private state."""
     if (not site.endswith('.myworkdayjobs.com') or spec.get('public') is not True
             or spec.get('post') or spec.get('receipt_only') or req.get("method")!="GET"
-            or req.get("body") or req.get('resource') not in ('script','stylesheet')):return
+            or req.get("body")):return
+    if req.get("resource") in ("fetch","xhr"):
+        label=re.fullmatch(r"(https://(?:www|wd[0-9]+)\.myworkdaycdn\.com)/wday/asset/candidate-experience-(?:jobs|apply-flow)/"
+                           r"(?:[0-9]+(?:\.[0-9]+){1,4}/)?compiled-lang/[a-z0-9_-]{1,72}/[a-z]{2,3}(?:-[A-Za-z]{2,4})?\.json",req["url"])
+        return label[1] if label else None
+    if req.get('resource') not in ('script','stylesheet'):return
     if re.fullmatch(r"https://www\.myworkday\.com/wday/asset/uic-shared-vendors/(?:[0-9]+(?:\.[0-9]+){1,4}/)?shared-vendors\.min\.js",req["url"]):
         return "https://www.myworkday.com"
     match=re.fullmatch(r"(https://(?:www|wd[0-9]+)\.myworkdaycdn\.com)/wday/asset/(?:[a-zA-Z0-9_-]+(?:[.][a-zA-Z0-9_-]+)*/)+[a-zA-Z0-9_.-]+\.(?:js|css)",req["url"])
@@ -338,17 +343,22 @@ def run(root,spec,transport=request,*,before_post=None,resolve_fields=None):
                         cdn=workday_asset(site,spec,req)
                         if cdn:
                             try:
-                                asset=transport(cdn,dict(url=url,method="GET",headers={},static_workday=True),b"")
+                                locale=req.get("resource") in ("fetch","xhr")
+                                headers={"origin":site} if locale else {}
+                                asset=transport(cdn,dict(url=url,method="GET",headers=headers,static_workday=True),b"")
                                 if asset["status"] in (301,302,303,307,308):
                                     from urllib.parse import urljoin
                                     target=urljoin(url,asset["headers"].get("location",""))
                                     if (target==url or workday_asset(site,spec,dict(req,url=target))!=cdn
-                                            or urlsplit(target).path.rsplit("/",1)[-1]!=urlsplit(url).path.rsplit("/",1)[-1]):
+                                            or re.sub(r"/[0-9]+(?:\.[0-9]+){1,4}/","/",urlsplit(target).path)!=urlsplit(url).path):
                                         response=exchange(dict(deny=True))
                                         continue
-                                    asset=transport(cdn,dict(url=target,method="GET",headers={},static_workday=True),b"")
+                                    asset=transport(cdn,dict(url=target,method="GET",headers=headers,static_workday=True),b"")
                                 mime=asset["headers"].get("content-type","").split(";")[0].lower()
-                                if asset["status"]==200 and mime in ("text/css","text/javascript","application/javascript"):
+                                cors=asset["headers"].get("access-control-allow-origin")
+                                if locale and asset["status"]==200 and mime=="application/json" and cors in (site,"*"):
+                                    response=exchange(dict(asset,headers={"content-type":mime,"access-control-allow-origin":cors}))
+                                elif not locale and asset["status"]==200 and mime in ("text/css","text/javascript","application/javascript"):
                                     response=exchange(dict(asset,headers={"content-type":mime}))
                                 else:response=exchange(dict(deny=True))
                             except (OSError,ValueError,http.client.HTTPException):
