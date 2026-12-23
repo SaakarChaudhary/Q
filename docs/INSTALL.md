@@ -1,5 +1,7 @@
 # Installing Q
 
+Installing with an AI agent? Give it the [AI installation guide](INSTALL-AI.md).
+
 ## Requirements
 
 Use a dedicated Linux user with a local filesystem, systemd user services, Python 3.11 or newer and SQLite 3.35 or newer. Automatic employer domain verification also requires libpsl.so.5 on Linux. If it is absent, discovery of new employer domains fails closed. The demo and standard tests also run on macOS. The runtime relies on POSIX file locking and the system time zone database.

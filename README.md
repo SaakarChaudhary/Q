@@ -42,7 +42,7 @@ You decide which accounts to connect. Email and calendar features need [Google s
 
 Q runs on [Hermes Agent](https://github.com/NousResearch/hermes-agent). You host it, choose the model and connect your own Telegram bot. Live use requires a Linux host with systemd user services.
 
-[Set up Q](docs/INSTALL.md) · [Connect your tools](docs/INSTALL.md#optional-services) · [Review permissions](SECURITY.md)
+[Set up Q](docs/INSTALL.md) · [Have an AI agent install Q](docs/INSTALL-AI.md) · [Connect your tools](docs/INSTALL.md#optional-services) · [Review permissions](SECURITY.md)
 
 Q keeps task history in a local SQLite database. Your model provider may receive relevant parts of a conversation when Q answers. Read [how Q handles your data](docs/ARCHITECTURE.md) before connecting accounts.
 
