@@ -61,3 +61,13 @@ A worker assigned a counted application task can now suggest a web form with a s
 The optional office environment can read up to four PDF pages for matching. Install pypdf in the worker interpreter or its office environment to enable this step. The worker extracts a limited set of professional lines and treats them as untrusted data. A chat attachment has no verified relationship to a file inside an encrypted vault. A correction to eligibility checks can update an existing uncommitted task without changing its unit, permissions or deadline.
 
 The optional local attachment service supports an explicit `resume=vault` source. A job can reference a selected PDF by its name, digest, expiration and grant identifier. Approval, replacement and revocation checks bind to that selection. A request for a missing Vault document stops without substituting an upload. The standalone release excludes the private service. Existing installations can continue using the approved Telegram upload path.
+
+## Public vacancy discovery
+
+Q retains provider and board names from public search result URLs for 30 days. The read-only `job_discover` action accepts search terms and an optional public board URL. It reads published openings from Greenhouse, Lever and Ashby using fixed HTTPS hosts. This is board-by-board coverage. Q cannot search a provider's entire inventory from a single employer link.
+
+A pass refreshes at most nine due boards with three workers. Q keeps minimal listing fields for one hour, reports partial reads and holds unavailable sources for later. It checks local action records before returning up to twelve ranked leads. A lead is only a candidate for review. The original listing, eligibility, salary and destination still require verification. No private query, résumé or applicant field is sent to the feed endpoints.
+
+For installations with local SearXNG and an explicitly configured free Keenable extraction service, eligible empty searches can use Yahoo and Keenable concurrently. The search result is deduplicated and capped. A failed search does not establish the absence of matches.
+
+Provider references cover the [Greenhouse job board](https://docs.greenhouse.io/job-board.html), [Lever public postings](https://github.com/lever/postings-api) and [Ashby public postings](https://developers.ashbyhq.com/docs/public-job-posting-api).

@@ -311,22 +311,55 @@ def feedback(tool_name,args,result,status):
     return json.dumps(dict(data,q_recovery=hint),ensure_ascii=False)
 
 
-def fallback_search(args,result,search):
-    """One extra public search for an empty result. Keep the original isolation envelope."""
+def fallback_search(args,result,search,independent=None):
+    """On an empty public result, blend fallback sources within a single time budget."""
     if not isinstance(result,str) or not isinstance(args,dict):return
     query=args.get("query","")
-    if not isinstance(query,str) or not query or len(query)>260 or re.search(
-            r"[!@\n]|://|\d{8}|(?i:password|credential|token|passcode|secret|bearer)",query):
+    if not isinstance(query,str) or not query.strip() or len(query)>260 or re.search(
+            r"[!@\n]|://|(?:\d[ .()-]?){8}|(?i:password|credential|token|passcode|secret|bearer|\botp\b|private key)",query):
         return
     try:
         data=json.loads(result)
-    except ValueError:
-        return
+        cap=min(10,max(1,int(args.get("limit",5))))
+    except (ValueError,TypeError):return
     if not isinstance(data,dict) or not isinstance(data.get("data"),dict) or data["data"].get("web")!=[]:
         return
-    try:
-        alt=search("!yh "+query,limit=min(10,max(1,int(args.get("limit",5)))))
-    except Exception:
+    if independent is None:
+        try:alt=search("!yh "+query,limit=cap)
+        except Exception:return
+        if isinstance(alt,dict) and alt.get("success") and (alt.get("data") or {}).get("web"):
+            return json.dumps(dict(alt,search_fallback=True),ensure_ascii=False)
         return
-    if isinstance(alt,dict) and alt.get("success") and (alt.get("data") or {}).get("web"):
-        return json.dumps(dict(alt,search_fallback=True),ensure_ascii=False)
+    from concurrent.futures import ThreadPoolExecutor,wait
+    from urllib.parse import urlsplit,parse_qsl
+    pool=ThreadPoolExecutor(max_workers=2)
+    calls=[pool.submit(search,"!yh "+query,limit=cap),pool.submit(independent,query,limit=cap)]
+    done,_=wait(calls,timeout=4)
+    pool.shutdown(wait=False,cancel_futures=True)
+    groups=[]
+    for call in calls:
+        if call not in done or call.cancelled() or call.exception():continue
+        raw=call.result()
+        if not isinstance(raw,dict) or raw.get("success") is not True:continue
+        records=raw.get("data")
+        hits=records.get("web") if isinstance(records,dict) else None
+        if isinstance(hits,list) and hits:groups.append(hits[:cap])
+    seen=set()
+    merged=[]
+    for i in range(cap):
+        for rows in groups:
+            if i>=len(rows) or len(merged)>=cap or not isinstance(rows[i],dict):continue
+            item=rows[i]
+            url=item.get("url")
+            if not isinstance(url,str) or len(url)>1600:continue
+            try:
+                parts=urlsplit(url)
+                if parts.scheme not in ("http","https") or not parts.hostname or parts.username or parts.password:continue
+                key=(parts.hostname,parts.port,parts.path.rstrip("/"),tuple((k,v) for k,v in
+                        parse_qsl(parts.query) if not k.lower().startswith("utm_")))
+            except ValueError:continue
+            if key in seen:continue
+            seen.add(key)
+            merged.append(dict(url=url,title=str(item.get("title") or "")[:250],
+                               description=str(item.get("description") or "")[:600],position=len(merged)+1))
+    if merged:return json.dumps(dict(success=True,data=dict(web=merged),search_fallback=True),ensure_ascii=False)

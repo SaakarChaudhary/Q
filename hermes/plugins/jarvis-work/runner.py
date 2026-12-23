@@ -52,6 +52,15 @@ evidence: source names, observed facts and dates, up to 800 characters.
     if context["details"].get("quantity"):
         prompt+=work.goals.prompt()+work.batches.PROMPT
         if context["details"]["quantity"]["metric"]=="applications":
+            if context["details"]["batch"].get("size",0)>0:
+                try:
+                    context["untrusted_board_leads"]=work.discovery.search(work,request,inspect=True)
+                    prompt+=("Check untrusted_board_leads alongside regular searches. Board data is incomplete. "
+                             "Use verified public sources to confirm the original job, salary interval, location, "
+                             "requirements and direct employer. Missing pay is unknown. Never treat a lead as approval. "
+                             "Use additional web sources if board matches are absent or insufficient.\n")
+                except (OSError,RuntimeError,ValueError):
+                    context["untrusted_board_leads"]={"unavailable":True}
             source=work.campaign.requested_source(row["goal"])
             context["private_matching"]=work.campaign.application_context(work,source,row["goal"])
             context["details"]["planning"]["application_cv_source"]=source
@@ -65,7 +74,7 @@ evidence: source names, observed facts and dates, up to 800 characters.
                      "contained in the target. Look for salary disclosures on direct employer postings on startup job "
                      "boards as well as company sites. Follow original application links and verify all hard filters. "
                      "Never use estimates or drop a filter. "
-                     "Keep searching when a site is unavailable. "+work.campaign.PUBLIC_SEARCH+"\\n")
+                     "Keep searching when a site is unavailable. "+work.campaign.PUBLIC_SEARCH+"\n")
         if row["details"]["batch"].get("shortlist"):
             prompt+="Build the deduplicated shortlist first. Use details.batch.size as the ceiling. Exclude details.batch.exclude. Return active listings with label, source and detail. Other workers check them individually. If size is zero, focus on outstanding next steps only.\n"
     try:

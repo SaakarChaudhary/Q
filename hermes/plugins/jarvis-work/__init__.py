@@ -627,6 +627,12 @@ def handle(a,**kwargs):
             result=recall(origin,chat,anchor,a)
         elif action=="export":
             result=export(origin,a)
+        elif action=="job_discover":
+            query=work.clean(a.get("terms"),500)
+            if a.get("url"):
+                if not work.discovery.board(a["url"]):raise ValueError("Use a supported public employer board URL.")
+                work.discovery.observe(work,[a["url"]])
+            result=work.discovery.search(work,query,inspect=True)
         elif action=="public_page":
             url=work.clean(a["url"],450)
             try:
@@ -800,14 +806,37 @@ def before_turn(**kwargs):
     return result
 
 
+def search_update(home,args,result):
+    """Use only configured search services. Index public board names without saving queries."""
+    update=None
+    if len(result)<1500 and uses_local_search(home):
+        from plugins.web.searxng.provider import SearXNGWebSearchProvider
+        secondary=None
+        try:
+            from hermes_cli.config import load_config_readonly
+            web=(load_config_readonly() or {}).get("web",{})
+            if web.get("extract_backend")=="keenable" and web.get("provider_tier",{}).get("keenable")=="free":
+                from plugins.web.keenable.provider import KeenableWebSearchProvider
+                secondary=KeenableWebSearchProvider().search
+        except (ImportError,OSError,ValueError,AttributeError):
+            pass
+        update=work.execution.fallback_search(args,result,SearXNGWebSearchProvider().search,secondary)
+    try:
+        web=json.loads(update or result).get("data",{}).get("web",[])
+        work.discovery.observe(work,[item.get("url") for item in web[:20] if isinstance(item,dict)])
+    except (ValueError,TypeError,AttributeError,sqlite3.Error,OSError):
+        pass
+    return update
+
+
 def recovery_hint(*,tool_name,args,result,status="",**kwargs):
     try:
-        if tool_name=="web_search" and isinstance(result,str) and len(result)<1500:
+        if tool_name=="web_search" and isinstance(result,str) and len(result)<=150000:
             from hermes_constants import get_hermes_home
             home=get_hermes_home()
-            if home==work.home("q") and uses_local_search(home):
-                from plugins.web.searxng.provider import SearXNGWebSearchProvider
-                return work.execution.fallback_search(args,result,SearXNGWebSearchProvider().search)
+            if home==work.home("q"):
+                fallback=search_update(home,args,result)
+                if fallback:return fallback
         origin,chat,anchor=identity()
         if origin=="q":
             try:memory.capture(work,chat,anchor,tool_name,result,status)
@@ -850,13 +879,13 @@ def register(ctx):
                  allow_proposals={"type":"array","items":{"type":"string","enum":sorted(work.planner.PROPOSALS)}},
                  family=string,links={"type":"array","items":{"type":"object","properties":
                  {k:string for k in ("kind","id","account","baseline")},"required":["kind","id"],"additionalProperties":False}})
-    props.update(action={"type":"string","enum":[*work.campaign.ACTIONS,"overview","timeline","goal_status","start_goal","google_accounts","agenda","create","list","get","edit","stop","report","public_page","site_read","export","group","send","receipt","share","unshare",*work.operations.ACTIONS,*work.coord.ACTIONS,*work.outcomes.ACTIONS]},
+    props.update(action={"type":"string","enum":[*work.campaign.ACTIONS,"job_discover","overview","timeline","goal_status","start_goal","google_accounts","agenda","create","list","get","edit","stop","report","public_page","site_read","export","group","send","receipt","share","unshare",*work.operations.ACTIONS,*work.coord.ACTIONS,*work.outcomes.ACTIONS]},
         revision={"type":"integer"},minutes={"type":"integer","minimum":0},mode={"type":"string","enum":["change","each"]},
 
         headers={"type":"array","items":string},rows={"type":"array","items":{"type":"array","items":string}})
     ctx.register_tool("jarvis_work","jarvis-work",{
         "name":"jarvis_work",
-        "description":("Private Telegram work. start_goal creates a durable outcome across turns with title, instructions and criteria. goal_status with id checks actual progress, evidence and next step. Native research, monitoring, reporting, scheduling and outreach use the same goal flow. job_renew reissues an expired job profile for fresh approval only. overview for current status, receipts, decisions and progress across tasks. timeline with id for an event history. Use source for a public vacancy URL when staging an application. google_accounts checks all live Google Super identities directly without browsing mail. agenda brings together open decisions, due tasks and pending approvals. job_access with url and account checks an exact Workday employer against prior candidate notices and Vault before registration. It never logs in or resets a password. job_status distinguishes uploaded_cv and vault_cv. Only use resume=vault for an owner-selected active Vault PDF. Never substitute a chat upload for a Vault request. public_page with url reads public form fields and HTTP status without signing in. job_profile with task binds an open displayed shortlist only. job_profile previews saved settings (account,name,resume uploaded, vault or HTTPS link,phone,linkedin,message,roles,locations,min_lpa,max_lpa,required literal terms,exclude,skills,work_mode,instructions for review criteria,domains,target,daily,start_now,published,forms,register,verification_senders,discover_employers,signup_email). Echo show_exactly. job_start takes target from a direct apply request only. job_pause revokes saved runs. job_answers lists blockers. For browser work use create with links [{kind:site,id:exact approved HTTPS URL}]. Site verification pauses and resumes on reconnection. site_read automatically uses a matching Q Vault login without a separate approval before reading. Use the exact hostname, never pass credentials. web_form needs url/post/verify_url/expected plus fields as JSON text, never credentials. create supports criteria, format, expected_rows and ordered steps (subset of allow_proposals), one approval per write. outcome with task reads evidence. deliverable with file creates and reopens xlsx/pptx/pdf/docx. lesson/priority value with family, optional expires, lessons/priorities/remove_lesson/remove_priority. opportunities and screening_status (last collection, coverage and schedule). report resolves a quoted result or recent reports. For numerical goals create with target, unit, metric (applications requires employer receipt, research requires sources, sent requires verified sent items), and optional expires in IST. Edit target by id and revision. Never mark progress from prose. create: title, stable source_id, instructions, optional family, at ISO with offset. Bounded watches require minutes, stop and expires ISO. For ongoing read-only checks use minutes and until_stopped=true. Use mode change for alerts or each for scheduled reports. No external action by workers. list/get. edit/stop require id & revision. export CSV with headers and rows. Q only: group by group_name, stage a send with exact chat_id, group_name and message on explicit owner request. receipt with chat_id + operation_id. share a recurring public watch using id, revision, group_name, chat_id and scope, echo show_exactly for approval. unshare by id & revision. create supports allow_proposals for explicitly requested drafts of sensitive actions. Never grants authority. A task without a fixed cadence can choose wake times. Provide an expiry when needed. Use links (kind gmail thread or calendar event with account, id, baseline updated timestamp for calendar, or whatsapp chat id, notion or obsidian). recall, remember name/value, forget name. commitments and history paginate via offset. document task and optional body + latest digest to edit. External actions are previews. Echo show_exactly verbatim. email account/to/subject/body. Use resume=uploaded to attach the owner's latest uploaded CV PDF directly, without a link. Use task + employer for counted sends, create_event account/subject/start/end, move_event account/event_id/start/end, peer chat_id/name/expires, coordinate chat_id/topic/date/slot/intent, revoke id, peers and actions."),
+        "description":("Private Telegram work. start_goal creates a durable outcome across turns with title, instructions and criteria. goal_status with id checks actual progress, evidence and next step. Native research, monitoring, reporting, scheduling and outreach use the same goal flow. job_renew reissues an expired job profile for fresh approval only. overview for current status, receipts, decisions and progress across tasks. timeline with id for an event history. Use source for a public vacancy URL when staging an application. google_accounts checks all live Google Super identities directly without browsing mail. agenda brings together open decisions, due tasks and pending approvals. job_access with url and account checks an exact Workday employer against prior candidate notices and Vault before registration. It never logs in or resets a password. job_discover with terms (roles, locations) and optional public board url ranks recent employer listings. Verify pay and eligibility independently. job_status distinguishes uploaded_cv and vault_cv. Only use resume=vault for an owner-selected active Vault PDF. Never substitute a chat upload for a Vault request. public_page with url reads public form fields and HTTP status without signing in. job_profile with task binds an open displayed shortlist only. job_profile previews saved settings (account,name,resume uploaded, vault or HTTPS link,phone,linkedin,message,roles,locations,min_lpa,max_lpa,required literal terms,exclude,skills,work_mode,instructions for review criteria,domains,target,daily,start_now,published,forms,register,verification_senders,discover_employers,signup_email). Echo show_exactly. job_start takes target from a direct apply request only. job_pause revokes saved runs. job_answers lists blockers. For browser work use create with links [{kind:site,id:exact approved HTTPS URL}]. Site verification pauses and resumes on reconnection. site_read automatically uses a matching Q Vault login without a separate approval before reading. Use the exact hostname, never pass credentials. web_form needs url/post/verify_url/expected plus fields as JSON text, never credentials. create supports criteria, format, expected_rows and ordered steps (subset of allow_proposals), one approval per write. outcome with task reads evidence. deliverable with file creates and reopens xlsx/pptx/pdf/docx. lesson/priority value with family, optional expires, lessons/priorities/remove_lesson/remove_priority. opportunities and screening_status (last collection, coverage and schedule). report resolves a quoted result or recent reports. For numerical goals create with target, unit, metric (applications requires employer receipt, research requires sources, sent requires verified sent items), and optional expires in IST. Edit target by id and revision. Never mark progress from prose. create: title, stable source_id, instructions, optional family, at ISO with offset. Bounded watches require minutes, stop and expires ISO. For ongoing read-only checks use minutes and until_stopped=true. Use mode change for alerts or each for scheduled reports. No external action by workers. list/get. edit/stop require id & revision. export CSV with headers and rows. Q only: group by group_name, stage a send with exact chat_id, group_name and message on explicit owner request. receipt with chat_id + operation_id. share a recurring public watch using id, revision, group_name, chat_id and scope, echo show_exactly for approval. unshare by id & revision. create supports allow_proposals for explicitly requested drafts of sensitive actions. Never grants authority. A task without a fixed cadence can choose wake times. Provide an expiry when needed. Use links (kind gmail thread or calendar event with account, id, baseline updated timestamp for calendar, or whatsapp chat id, notion or obsidian). recall, remember name/value, forget name. commitments and history paginate via offset. document task and optional body + latest digest to edit. External actions are previews. Echo show_exactly verbatim. email account/to/subject/body. Use resume=uploaded to attach the owner's latest uploaded CV PDF directly, without a link. Use task + employer for counted sends, create_event account/subject/start/end, move_event account/event_id/start/end, peer chat_id/name/expires, coordinate chat_id/topic/date/slot/intent, revoke id, peers and actions."),
         "parameters":{"type":"object","required":["action"],"properties":props,"additionalProperties":False}},handle)
     ctx.register_hook("transform_llm_output",work.voice.transform)
     ctx.register_hook("pre_llm_call",before_turn)
