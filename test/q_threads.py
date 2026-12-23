@@ -259,3 +259,9 @@ with tempfile.TemporaryDirectory() as tmp,patch.object(Path,'home',return_value=
   assert 'Juniper' in reply and 'Aspen' not in reply and 'Pine' not in reply,reply
   assert 'Juniper' not in receive(821,None,'Any meetings tomorrow?')['text']
   print('PASS A future agenda can include prior deadline notices separately from calendar entries')
+  notices.update({'777:804':dict(ts=stamp-60,t=f"Juniper’s deadline was {notice_day}."),
+                  '777:805':dict(ts=stamp-50,t=f"The deadline was {notice_day}.")})
+  index.write_text(json.dumps(notices))
+  result=receive(822,None,'What does tomorrow look like?')['text']
+  assert result.count('Earlier notice')==1 and 'Juniper needs your form' in result,result
+  print('PASS Unnamed date echoes and repeated recaps never crowd out the actionable notice')

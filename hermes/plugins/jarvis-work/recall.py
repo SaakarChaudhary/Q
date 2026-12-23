@@ -590,14 +590,16 @@ def deadline_hints(w,chat,anchor,first,last):
     ready=current(w,chat,anchor)
     docs=ready['archive'] if ready else archive(w,chat,anchor,[])
     seen=set()
-    results=[]
+    results={}
     now=time.time()
     for source,stamp,body in sorted(docs,key=lambda x:-x[1]):
         if source!='previous Telegram reply' or not 0<=now-stamp<=14*86400:continue
         if 'Earlier notice' in body or ' · checked ' in body:continue
         line=re.split(r'[.!?;\n]',body,1)[0].strip()
         if not 8<len(line)<200 or not safe(w,line):continue
-        words=[k for k in re.findall(r'[\w-]{4,}',line.casefold()) if k not in _IGNORE]
+        subject=_DATE.sub(" ",line).casefold()
+        ignored=_IGNORE|{"deadline","form","needs","date","there","earlier","notice","required","submit","before","until","must","expires","details"}
+        words=[k for k in re.findall(r'[^\W\d_]{3,}',subject) if k not in ignored]
         if not words:continue
         if re.search(r"(?i)\b(cancelled|canceled|updated|withdrawn|no longer|completed|confirmed|extended|changed|resolved)\b",line):
             seen.update(words[:2])
@@ -612,10 +614,15 @@ def deadline_hints(w,chat,anchor,first,last):
         month=re.search('[A-Za-z]{3,}',raw)[0][:3].title()
         years=[int(n) for n in numbers if len(n)==4] or sorted({first.year,last.year})
         if not any(first<=date<=last for date in _matching_dates(numbers[0],month,years)):continue
-        seen.add(words[0])
-        results.append('Earlier notice · '+line+'.')
-        if len(results)==2:break
-    return results
+        key=words[0]
+        detail=bool(re.search(r'(?i)\b(?:needs?|required|submit\w*|must)\b',line))
+        # A restatement of the same date can be less useful than the original.
+        # Never replace a newer date with an older one.
+        day=(month,int(numbers[0]))
+        prior=results.get(key)
+        if prior is None or (day==prior[0] and detail and not prior[1]):
+            results[key]=(day,detail,line)
+    return ['Earlier notice · '+row[2]+'.' for row in list(results.values())[:2]]
 
 
 def _matching_dates(day,month,years):
