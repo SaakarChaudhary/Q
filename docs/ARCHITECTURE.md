@@ -75,3 +75,9 @@ Provider references cover the [Greenhouse job board](https://docs.greenhouse.io/
 When a parallel application goal is between scheduled passes, the idle worker can prepare public listing details from its existing index. It checks up to four openings per batch and waits at least 90 seconds between batches on a goal. It gives different employers a turn, skips fresh results and prioritizes previously unread postings. A denied or rate-limited board goes on hold. This process excludes fixed shortlists, unstarted searches and completed or cancelled tasks. It cannot approve a submission, change a deadline or contact a recruiter.
 
 Explicit city and remote-country alternatives narrow these public reads. The ranking step surfaces pay evidence found beyond the first results page. A mention of compensation still needs to be verified against all requirements.
+
+### Fast follow-ups during a running request
+
+On Hermes installations with the shared session queue, Q keeps private owner replies and standalone questions separate before the adapter groups rapid messages. The same Hermes authorization and delivery path handles each message. Ordinary text fragments keep the default debounce. Legacy adapters retain their original behavior.
+
+Run `python3 -B test/q_threads.py --hermes` in the Hermes environment to exercise simultaneous replies to different earlier messages with the native burst handler and a simulated transport.

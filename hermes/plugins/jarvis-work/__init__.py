@@ -185,12 +185,48 @@ def wake_events():
         pass  # The normal timer also drains the durable queue.
 
 
+def separate_busy_turn(event,owner):
+    """Only classify boundaries. Hermes still authorizes and admits each message."""
+    src=event.source
+    raw=getattr(event,"raw_message",None)
+    if (getattr(src.platform,"value",None)!="telegram" or src.profile!="q" or src.chat_type!="dm"
+            or str(src.user_id)!=owner or str(src.chat_id)!=owner or src.is_bot or event.internal
+            or not str(event.message_id).isdigit() or getattr(event,"edit_revision",None)
+            or getattr(event,"media_urls",None) or getattr(event,"media_types",None)
+            or not getattr(event,"allow_gateway_control",True) or getattr(src,"delivered_via_upstream_relay",False)
+            or any(getattr(raw,k,None) for k in ("forward_origin","forward_date","via_bot"))):
+        return False
+    if event.reply_to_message_id:return True
+    text=(event.text or "").strip()
+    return bool(text.endswith("?") or work.conversation.STATUS.fullmatch(text)
+                or work.conversation.APPLICATION_PROGRESS.fullmatch(text)
+                or work.conversation.THANKS.fullmatch(text))
+
+
+def install_busy_boundaries(adapter,owner):
+    native=getattr(adapter,"_is_queue_text_debounce_candidate",None)
+    if not callable(native) or not callable(getattr(adapter,"_shared_runtime_owns_input",None)):return
+    # A plugin reload replaces the decision, never wraps an existing wrapper.
+    previous=getattr(adapter,"_q_separate_busy_turn",None)
+    adapter._q_separate_busy_turn=separate_busy_turn
+    if previous is not None:return
+
+    def merge_candidate(event):
+        if not native(event):return False
+        # The legacy adapter has a single pending slot. Only the durable FIFO
+        # can preserve the order and identity of independent busy arrivals.
+        if not adapter._shared_runtime_owns_input(event):return True
+        return not adapter._q_separate_busy_turn(event,owner)
+    adapter._is_queue_text_debounce_candidate=merge_candidate
+
+
 def install_dialogue(gateway,src):
     """Keep successful Telegram response IDs associated with their originating turn."""
     adapter_for=getattr(gateway,"_delivery_adapter_for",None)
     if not callable(adapter_for):return
     adapter=adapter_for(src)
     if not adapter:return
+    install_busy_boundaries(adapter,str(src.chat_id))
     if getattr(adapter,"_q_reply_clocks",None) is not None:
         adapter._q_observer=observe_delivery
         return
@@ -328,7 +364,8 @@ async def dispatch_turn(event,gateway,**kwargs):
     if not decision or not decision.get("_quick"):return decision
     kind=decision["_quick"]
     if timing and kind=="status":
-        timing[0][2]="combined" if getattr(event,"_q_parts",None) else "memory" if getattr(event,"_q_recall",False) else "direct"
+        route="combined" if getattr(event,"_q_parts",None) else "memory" if getattr(event,"_q_recall",False) else "direct"
+        timing[0][2]=route+"_busy" if getattr(event,"_busy_observed",False) else route
     result=None
     def failed_delivery():
         if timing:timing[0][2]="fallback"

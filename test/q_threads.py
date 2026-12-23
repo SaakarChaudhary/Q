@@ -6,6 +6,14 @@ from types import SimpleNamespace as Obj
 import asyncio
 from unittest.mock import AsyncMock
 from jarvis_work_audit import load, PLUGIN
+if "--hermes" in sys.argv:
+ from gateway.platforms.event import MessageEvent
+ from gateway.platforms.base import BasePlatformAdapter
+ from gateway.session import SessionSource
+ from gateway.config import Platform
+ from gateway.session_ingress_burst import dispatch_busy_burst
+ import gateway.session_ingress as ingress
+
 with tempfile.TemporaryDirectory() as tmp,patch.object(Path,'home',return_value=Path(tmp)),patch('socket.socket.connect',side_effect=AssertionError),patch('subprocess.Popen',side_effect=AssertionError):
  h=Path(tmp)/".hermes";(h/'profiles/q').mkdir(parents=True);(h/'profiles/q/config.yaml').touch()
  (h/'.env').write_text('TELEGRAM_HOME_CHANNEL=777\n');shutil.copytree(PLUGIN,h/'jarvis-work')
@@ -25,6 +33,36 @@ with tempfile.TemporaryDirectory() as tmp,patch.object(Path,'home',return_value=
    c.execute("""insert into deliveries(task,slot,channel,target,revision,body,status,receipt,updated)
        values (?,?,'telegram','777',1,?,'accepted',?,?)""",(str(i),i,'Task '+str(i),str(100+i),now))
 
+ if "--hermes" in sys.argv:
+  async def busy_native():
+   class Adapter:
+    name="fixture"
+    _busy_text_mode="queue"
+    _busy_text_debounce_seconds=.35
+    _busy_text_hard_cap_seconds=1
+    _is_queue_text_debounce_candidate=BasePlatformAdapter._is_queue_text_debounce_candidate
+    _can_merge_text_debounce_events=BasePlatformAdapter._can_merge_text_debounce_events
+    def _shared_runtime_owns_input(self,event):return True
+   adapter=Adapter()
+   adapter._background_tasks=set()
+   transport=adapter.send=AsyncMock(side_effect=[Obj(success=True,message_id="197"),Obj(success=True,message_id="198")])
+   source=SessionSource(platform=Platform.TELEGRAM,chat_id="777",user_id="777",chat_type="dm",profile="q")
+   gw=Obj(_delivery_adapter_for=lambda _:adapter,session_authority=object(),_is_user_authorized_for_source=lambda *a,**kw:True)
+   plugin.install_dialogue(gw,source)
+   async def admit(adapter,event,key,**kwargs):
+    result=await plugin.dispatch_turn(event,gw)
+    assert result["action"]=="skip"
+    event._gateway_accepted=True
+   def quoted(mid,quote):
+    return MessageEvent(source=source,text="Any update?",message_id=mid,reply_to_message_id=quote,reply_to_is_own_message=True)
+   with patch.object(ingress,"dispatch_shared_busy",side_effect=admit):
+    await asyncio.gather(dispatch_busy_burst(adapter,quoted("195","101"),"fixture"),
+                         dispatch_busy_burst(adapter,quoted("196","115"),"fixture"))
+   replies={call.kwargs["reply_to"]:call.args[1] for call in transport.await_args_list}
+   assert len(replies)==2 and "Task 1”" in replies["195"] and "Task 15”" in replies["196"],replies
+   assert view(195)[0]=="1" and view(196)[0]=="15"
+  asyncio.run(busy_native())
+  print("PASS Hermes shared burst handler retains both original reply anchors during an active session")
  receive(201,101,'any update?')
  receive(202,115,'how is it going with that one?')
  assert view(201)==('1',['1']) and view(202)==('15',['15'])
@@ -359,3 +397,30 @@ with tempfile.TemporaryDirectory() as tmp,patch.object(Path,'home',return_value=
   assert not receive(944,None,"Any update on my 4 applications?")
   assert view(943)[0]==active
   print("PASS A unique job goal reports only verified receipts, keeps unresolved sends separate and respects the requested count")
+
+ # The shared Hermes runtime merges same-sender text before the plugin sees it.
+ # Keep normal fragment and legacy adapter behavior, including other profiles.
+ adapter=Obj(send=AsyncMock(),_is_queue_text_debounce_candidate=lambda x:True,
+             _shared_runtime_owns_input=lambda x:True)
+ gateway=Obj(_delivery_adapter_for=lambda _:adapter)
+ def busy(text,reply=None,**extra):
+  return Obj(text=text,source=src,message_id="949",reply_to_message_id=reply,
+             message_type=Obj(value='text'),internal=False,**extra)
+ plugin.install_dialogue(gateway,src)
+ classify=adapter._is_queue_text_debounce_candidate
+ assert not classify(busy("First reply","101"))
+ assert not classify(busy("Second reply","115"))
+ assert not classify(busy("How many jobs have you applied to so far?"))
+ assert classify(busy("and include the dates"))
+ assert classify(busy("only these clients"))
+ assert classify(busy("please apply to 5 jobs"))
+ assert classify(busy("forwarded?",raw_message=Obj(forward_date="x")))
+ assert classify(busy("Other content?",media_urls=["file"]))
+ other=busy("Different chat?","101")
+ other.source=Obj(**dict(vars(src),chat_id='888'))
+ assert classify(other)
+ plugin.install_dialogue(gateway,src)
+ assert adapter._is_queue_text_debounce_candidate is classify
+ adapter._shared_runtime_owns_input=lambda x:False
+ assert classify(busy("First reply","101"))
+ print("PASS Busy owner questions and replies reach separate admissions, while fragments and other chats retain native behavior")
