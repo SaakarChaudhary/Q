@@ -33,7 +33,7 @@ def target(url):
         ref=re.search(r"([a-z])(\d{4,})(?:[A-Za-z]+)?$",dict(parse_qsl(u.query)).get("jobSeqNo",""),re.I)
     if ref:return digest("vacancy",host,ref[1].upper(),ref[2])
     if host.endswith(".myworkdayjobs.com"):
-        ref=re.search(r"_(R[\w-]*\d{3,})(?:/apply)?$",path,re.I)
+        ref=re.search(r"_(R[\w-]*\d{3,}|[A-Z0-9][A-Z0-9-]*\d{3,})(?:/apply(?:/(?:autofillWithResume|applyManually|useMyLastApplication))?)?$",path,re.I)
         if ref:
             return digest("workday",host,ref[1].upper())
     if host=="linkedin.com" or host.endswith(".linkedin.com"):
@@ -81,7 +81,20 @@ def schema(c):
           INSERT OR IGNORE INTO journal SELECT NEW.task, NEW.revision, 'action.'||NEW.state, NEW.id, NEW.changed
             WHERE EXISTS (SELECT 1 FROM work WHERE id=NEW.task AND kind='action');
         END""")
+    if c.execute("SELECT 1 FROM continuity_version WHERE version=2").fetchone():
+        return
     if c.execute("SELECT 1 FROM continuity_version WHERE version=1").fetchone():
+        # Keep previous fingerprints. Add the requisition key for old application routes.
+        for row in c.execute("SELECT id,source,stamp FROM job_writes WHERE source LIKE '%.myworkdayjobs.com/%'"):
+            fp=target(row["source"])
+            if fp and not conflict(c,{fp}):
+                c.execute("INSERT OR REPLACE INTO action_identity VALUES(?,?,?)",(fp,row["id"],row["stamp"]))
+        for row in c.execute("""SELECT id,task,payload,changed FROM approvals
+                WHERE payload LIKE '%.myworkdayjobs.com/%' AND state IN
+                ('verified','accepted','observed','uncertain','sending','ready','pending','waiting')
+                ORDER BY changed"""):
+            remember(c,row["id"],row["task"],json.loads(row["payload"]),row["changed"])
+        c.execute("INSERT INTO continuity_version VALUES(2)")
         return
     # A unique employer is a per-run cap, not a lifetime ban on other roles.
     sql=c.execute("SELECT sql FROM sqlite_master WHERE name='job_writes'").fetchone()[0]
@@ -102,7 +115,7 @@ def schema(c):
         remember(c,r["id"],r["task"],a,r["changed"])
         if r["state"]=="verified" and r["receipt"]:
             track(c,r,a,r["changed"])
-    c.execute("INSERT INTO continuity_version VALUES(1)")
+    c.execute("INSERT INTO continuity_version VALUES(1),(2)")
 
 
 def keys(c,task,a):
@@ -387,6 +400,63 @@ def _label(w,value):
     if not s or w.SECRET.search(s) or re.search(r"(?i)https?://|@|\d{6,}|\b(?:otp|passcode|password|verification code)\b",s):
         return "Private item"
     return re.sub(r"[\[\]*_~<>|"+chr(96)+r"]","",s)[:90]
+
+
+ACTIVITY=re.compile(
+    r"(?:(?P<current>what are you (?:working on|doing|tracking)(?: right now| now)?)|"
+    r"(?:(?:show(?: me)?|list) (?:my )?(?:active |scheduled )?(?P<show>routines|reminders)|"
+    r"what (?P<active>routines|reminders) are active|"
+    r"how many (?:active |scheduled )?(?P<count>routines|reminders) do i have))[?.! ]*",re.I)
+
+
+def work_reply(w,chat,text):
+    """Answer bounded owner questions from the two schedulers without invoking a model."""
+    query=ACTIVITY.fullmatch((text or "").strip())
+    if not query or not chat or chat!=w.owner():return
+    routines=[]
+    reminders=[]
+    running=[]
+    now=int(time.time())
+    with w.db(readonly=True) as c:
+        for row in c.execute("""SELECT title,kind,status,cadence FROM work
+                WHERE origin='q' AND chat=? AND status IN ('running','waiting')
+                AND (expires IS NULL OR expires>?) ORDER BY changed DESC,rowid DESC""",(chat,now)):
+            label=_label(w,row["title"])
+            if row["status"]=="running":running.append(label)
+            if row["kind"]=="reminder":reminders.append(label)
+            elif row["cadence"]:routines.append(label)
+        if c.execute("SELECT 1 FROM job_profiles WHERE active=1 AND json_extract(settings,'$.daily')=1").fetchone():
+            routines.append("Daily job search")
+    unavailable=False
+    try:
+        jobs=json.loads((w.home("q")/"cron/jobs.json").read_text())["jobs"]
+        if not isinstance(jobs,list):raise ValueError()
+        for job in jobs:
+            if job.get("enabled") is not True or job.get("state") not in ("scheduled","running"):continue
+            origin=job.get("origin") or {}
+            own=origin.get("platform")=="telegram" and str(origin.get("chat_id"))==chat
+            if origin and not own:continue
+            delivery=job.get("deliver")
+            if delivery not in ("local","telegram:"+chat) and not (own and delivery=="origin"):continue
+            label=_label(w,job.get("name"))
+            if job.get("state")=="running":running.append(label)
+            if job.get("last_delivery_error") or job.get("last_delivery_unverified"):
+                label+=" (delivery issue)"
+            elif job.get("last_status") in ("failed","error"):label+=" (last run failed)"
+            bucket=reminders if job["schedule"]["kind"]=="once" else routines
+            bucket.append(label)
+    except (OSError,ValueError,KeyError,TypeError,AttributeError):
+        unavailable=True
+    what=(query["count"] or query["show"] or query["active"] or "routines").lower()
+    items=reminders if what=="reminders" else routines
+    noun=what[:-1] if len(items)==1 else what
+    count=f"{len(items)} {noun}"
+    if unavailable:count="I couldn’t check all schedules. I can see "+count
+    if query["current"]:
+        active="I’m working on "+", ".join(running[:3])+"." if running else "I don’t see anything running right now."
+        return active+" "+(count if unavailable else "You have "+count+" scheduled")+"."
+    if query["count"] or not items:return count+"."
+    return "\n".join([count,*("• "+name for name in items[:10])]+([f"Plus {len(items)-10} more."] if len(items)>10 else []))
 
 
 def save_agenda(w,now,status,calendars,items,*,until=None):

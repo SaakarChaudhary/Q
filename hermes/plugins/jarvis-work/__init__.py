@@ -402,7 +402,11 @@ def incoming(event,gateway,**kwargs):
     if plain and not event.reply_to_message_id:
         if re.fullmatch(r"(?i)\s*(?:yo+|hey+|hi+|hello+)(?:[, ]+q)?[!. ]*",event.text or ""):
             return {"_quick":"status","text":"Yo! What’s up?" if event.text.strip().lower().startswith("yo") else "Hey! How’s it going?"}
-        answer=work.continuity.clock_reply(event.text) or agenda(owner,event.message_id,event.text)
+        try:
+            answer=(work.continuity.clock_reply(event.text) or work.continuity.work_reply(work,owner,event.text)
+                    or agenda(owner,event.message_id,event.text))
+        except (sqlite3.Error,OSError,ValueError):
+            answer=None
         if answer:return {"_quick":"status","text":answer}
     parts=work.continuity.clauses(event.text) if plain and not event.reply_to_message_id else []
     if (not parts and plain and not event.reply_to_message_id and str(event.message_id).isdigit()

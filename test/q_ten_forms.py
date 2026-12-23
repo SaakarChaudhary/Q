@@ -1,11 +1,12 @@
-"""Exercise Q's actual isolated browser ten times. No real employer, mailbox or Telegram traffic."""
-import base64,json,sqlite3,shutil,tempfile,time,socket
+"""Exercise Q's actual isolated browser with local fixtures. No real employer, mailbox or Telegram traffic."""
+import argparse,base64,json,sqlite3,shutil,tempfile,time,socket
 from pathlib import Path
 from types import SimpleNamespace as Obj
 from unittest.mock import patch
 from jarvis_work_audit import PLUGIN,load
 
-def exercise(tmp):
+def exercise(tmp,mixed):
+    target=20 if mixed else 10
     home=tmp/".hermes"
     q=home/"profiles/q"
     docs=q/"cache/documents"
@@ -22,9 +23,10 @@ def exercise(tmp):
     plugin=load("trial",home/"jarvis-work/__init__.py")
     plugin.identity=lambda:("q","777","42")
     w=plugin.work
-    firms={f"example{i}.org":f"Example{i}" for i in range(1,11)}
+    firms={f"example{i}.org":f"Example{i}" for i in range(1,target+1)}
+    if mixed:firms={"blocked.example.org":"Paused",**firms}
     with patch.object(w.connected,"mailbox",return_value=(None,"fixture")):
-        offer=json.loads(plugin.handle(dict(action="job_profile",target=10,account="fixture@gmail.com",
+        offer=json.loads(plugin.handle(dict(action="job_profile",target=target,account="fixture@gmail.com",
             name="Fictional Candidate",resume="uploaded",roles=["Data Engineer"],locations=["Example City"],
             forms=True,domains=list(firms),min_lpa=15,max_lpa=20,start_now=True)))
     with w.db() as c:
@@ -38,20 +40,30 @@ def exercise(tmp):
     def status():
         return w.manage("q","777","42",dict(action="get",id=task))
     rows=[dict(label=firm,source=f"https://{host}/job",detail="Data Engineer, Example City") for host,firm in firms.items()]
-    job=w.claim(task)
-    w.finish(job,dict(state="watch",signal="initial",evidence="Test listing index",summary="Found ten.",items=rows+[rows[0]]))
-    time.sleep(2)
-    job=w.claim(task)
-    assert job and len(job["details"]["reviews"])==10
     def review(prompt):
         return dict(reviews=[dict(identity=r['identity'],state="eligible",detail="Listed in test index")
                              for r in json.loads(prompt.splitlines()[-1])["assigned"]])
-    w.finish(job,w.shortlist.run(w,job,3,review))
+    def shortlist(batch):
+        job=w.claim(task)
+        assert job and not job["details"].get("reviews")
+        w.finish(job,dict(state="watch",signal="initial",evidence="Test listing index",summary="Found matches.",items=batch+[batch[0]]))
+        remaining=len(batch)
+        while remaining:
+            time.sleep(2)
+            job=w.claim(task)
+            assert job and job["details"].get("reviews"),remaining
+            remaining-=len(job["details"]["reviews"])
+            assert remaining>=0
+            w.finish(job,w.shortlist.run(w,job,3,review))
+    shortlist(rows[:target])
     sink=tmp/"form-receipts.db"
     with sqlite3.connect(sink) as c:c.execute("create table received(host text,bytes integer)")
     def transport(site,request,content):
         host=site.removeprefix('https://')
         assert host in firms and request["url"].startswith(site+"/")
+        if host=="blocked.example.org":
+            assert request["method"]=="GET"
+            return dict(status=403,headers={},body=base64.b64encode(b"Verify you are human").decode())
         if request["method"]=="POST":
             assert request["url"]==site+"/apply" and pdf in content and b'fixture@gmail.com' in content
             if host=="example1.org":
@@ -82,20 +94,29 @@ def exercise(tmp):
         return dict(status=200,headers={"content-type":"text/html"},body=base64.b64encode(html.encode()).decode())
     browser=w.site.run
     with patch.object(w.site,"request",side_effect=transport),patch.object(w.site,"run",side_effect=lambda root,spec,**kw:browser(root,spec,transport,**kw)):
-        for iteration in range(5):
+        for iteration in range(target//3+4):
+            if mixed and iteration==1:
+                with w.db() as c:
+                    assert c.execute("select count(*) from job_cases where stage='connection'").fetchone()[0]==1
+                time.sleep(2)
+                shortlist(rows[target:])
             w.campaign.tick(w)
             w.operations.process(w)
             print('pass',iteration+1,'confirmed',status()['quantity']['confirmed'],flush=True)
+        assert status()['status']=='completed',status()['quantity']['confirmed']
     with sqlite3.connect(sink) as c:
-        assert c.execute("select count(*),count(distinct host) from received").fetchone()==(10,10)
-    assert status()['quantity']['confirmed']==10 and status()['status']=='completed' and not w.due_work()
+        assert c.execute("select count(*),count(distinct host) from received").fetchone()==(target,target)
+    assert status()['quantity']['confirmed']==target and status()['status']=='completed' and not w.due_work()
     with w.db() as c:
-        assert c.execute("select count(distinct receipt) from job_cases where stage='confirmed'").fetchone()[0]==10
+        assert c.execute("select count(distinct receipt) from job_cases where stage='confirmed'").fetchone()[0]==target
         assert not c.execute("select 1 from approvals where state in ('ready','sending','pending')").fetchone()
         w.campaign.deactivate(c)
         assert w.campaign.scope(c) is None
-    print('PASS 10 browser forms, 10 unique receipts and zero extra sends. Profile off.')
+    print(f'PASS {target} unique form receipts, zero extra sends, profile off.', 'Replaced one challenged employer.' if mixed else '')
 
 if __name__=='__main__':
+    parser=argparse.ArgumentParser()
+    parser.add_argument("--mixed",action="store_true")
+    args=parser.parse_args()
     with tempfile.TemporaryDirectory() as d,patch.object(Path,"home",return_value=Path(d)),patch.object(socket.socket,"connect",side_effect=AssertionError):
-        exercise(Path(d))
+        exercise(Path(d),args.mixed)

@@ -100,6 +100,11 @@ for name in ('shared-vendors.min.js','2.390.0/shared-vendors.min.js'):
     assert site.workday_asset(tenant,{'public':True},dict(asset,url=vendor+name))=='https://www.myworkday.com'
 assert not site.workday_asset(tenant,{'public':True},dict(asset,url=vendor+'2.390.0/other.js'))
 assert not site.workday_asset(tenant,{'public':True},dict(asset,url=vendor+'shared-vendors.min.js?state=private'))
+regional=vendor.replace("www.", "wd5.")+"shared-vendors.min.js"
+assert site.workday_asset(tenant,{'public':True},dict(asset,url=regional))=="https://wd5.myworkday.com"
+for other in (regional.replace('wd5.','wd2.'),regional+'?id=42',regional.replace('.com/','.com.evil/')):
+    assert not site.workday_asset(tenant,{'public':True},dict(asset,url=other))
+assert not site.workday_asset(tenant,{},dict(asset,url=regional))
 print('PASS Workday vendor scripts retain exact path, version and query constraints')
 
 labels='https://www.myworkdaycdn.com/wday/asset/candidate-experience-jobs/'

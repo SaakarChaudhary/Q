@@ -41,6 +41,22 @@ def exercise(tmp):
         mail.run.return_value=dict(messages=[],nextPageToken='more')
         assert w.campaign.workday_account(w,tenant,'owner@example.org')=='incomplete'
     print('PASS Workday registration checks distinguish prior account, prior application, different tenant and partial inbox')
+    vacancy=tenant+"/en-US/Jobs/job/City/Engineer_AP-42197"
+    metadata={"@type":"JobPosting","title":"Engineer","identifier":{"value":"AP-42197"},
+              "jobLocation":{"address":{"addressLocality":"City"}},"hiringOrganization":{"name":"Acme Subsidiary"}}
+    filters=dict(cv_pdf=True,roles=["Engineer"],locations=["City"],required=[],exclude=[],forms=True,
+                 account="owner@example.org",domains=["acme.wd3.myworkdayjobs.com"])
+    with patch.object(w.site,"browser_page",return_value={"postings":[metadata]}),             patch.object(w.campaign,"workday_account",return_value="no_match"),             patch.object(w.site,"vault_request",return_value={"status":"none"}),             patch.object(w.site,"run",return_value={"gate":"signup_consent"}) as read,             patch.object(w.campaign,"broker",side_effect=AssertionError):
+        assert w.campaign.listing(w,vacancy,"Acme",dict(filters,min_lpa=15,max_lpa=20)) is None
+        assert not read.called
+        try:w.campaign.listing(w,vacancy,"Acme",filters)
+        except w.site.HumanStep as step:assert step.kind=="login" and "consent" in str(step)
+        else:raise AssertionError("Missing consent hold")
+        read.assert_called_once_with(w.ROOT,dict(url=vacancy+"/apply/autofillWithResume",public=True,account_check=True))
+        read.side_effect=w.site.HumanStep(tenant,"challenge")
+        report=w.campaign.handle(w,dict(action="job_access",url=vacancy,account=filters["account"]),None)
+        assert report["read_only"] and report["account_screen"]=="challenge" and "human" in report["guidance"]
+    print("PASS Incomplete Workday metadata permits a scoped account check only after eligibility, with no Vault write")
     def posting(site,req,body):
         assert req["method"]=="GET" and not body
         name=site[8:].split(".")[0]
@@ -79,6 +95,24 @@ def exercise(tmp):
         with w.db() as c:w.campaign.intent(c,"3","Please apply to 3 jobs")
         task=call("job_start","3",target=3)["id"]
         assert call("job_start","3",target=3)["duplicate"]
+        with w.db() as c:
+            w.campaign.intent(c,"910","apply to 1 jobs for me")
+        transient=call("job_start","910",target=1)["id"]
+        stage(transient,["offline"])
+        with patch.object(w.campaign,"listing",side_effect=TimeoutError()) as offline:
+            for n,delay in enumerate((60,300,900),1):
+                w.campaign.tick(w)
+                now[0]+=delay-1
+                w.campaign.tick(w)
+                assert offline.call_count==n
+                now[0]+=1
+            w.campaign.tick(w)
+            w.campaign.tick(w)
+            with w.db() as c:
+                assert c.execute("SELECT stage FROM job_cases WHERE task=?",(transient,)).fetchone()[0]=="review"
+                assert not c.execute("SELECT 1 FROM job_writes WHERE task=?",(transient,)).fetchone()
+            assert offline.call_count==4 and not send.called
+        print("PASS Transient listing errors back off, stop at four reads and never dispatch")
         stage(task,["alpha","unlisted","beta"])
         w.campaign.tick(w)
         w.operations.process(w)

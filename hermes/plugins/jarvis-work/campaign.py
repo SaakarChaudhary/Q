@@ -30,6 +30,9 @@ def schema(c):
     CREATE TABLE IF NOT EXISTS job_runs(task TEXT PRIMARY KEY,profile TEXT,revision INTEGER,anchor TEXT UNIQUE);
     CREATE TABLE IF NOT EXISTS job_cases(id TEXT PRIMARY KEY,task TEXT,employer TEXT,source TEXT,
       stage TEXT,question TEXT,answer TEXT,stamp INTEGER,receipt TEXT,UNIQUE(task,employer));
+    CREATE TABLE IF NOT EXISTS job_read_retry(
+        task TEXT, revision INTEGER, employer TEXT, source TEXT, attempts INTEGER, due INTEGER,
+        PRIMARY KEY(task,revision,employer,source));
     CREATE TABLE IF NOT EXISTS job_registrations(
         id TEXT PRIMARY KEY,task TEXT,employer TEXT,site TEXT,stamp INTEGER,state TEXT,
         UNIQUE(task,employer),UNIQUE(task,site));
@@ -42,7 +45,7 @@ def intent(c,anchor,body):
     # Only an authenticated inbound owner message can establish the numeric cap.
     if not isinstance(body,str):
         return
-    match=re.fullmatch(r"(?i)\s*(?:please )?(?:find and )?apply (?:to |for )?([1-9]\d{0,2}) (?:new |matching |more )?(?:jobs|employers|roles)(?: using (?:my )?saved (?:profile|criteria))?[.!]?\s*",body)
+    match=re.fullmatch(r"(?i)\s*(?:please )?(?:find and )?apply (?:to |for )?([1-9]\d{0,2}) (?:new |matching |more )?(?:jobs|employers|roles)(?: for me)?(?: using (?:my )?saved (?:profile|criteria))?[.!]?\s*",body)
     c.execute("DELETE FROM job_intents WHERE created<?",(time.time()-900,))
     if match and scope(c):
         c.execute("INSERT OR IGNORE INTO job_intents VALUES(?,?,?)",(anchor,int(match[1]),int(time.time())))
@@ -328,6 +331,7 @@ def deactivate(c):
             (TICKETS/ident).unlink(missing_ok=True)
     c.execute("UPDATE job_registrations SET state='revoked' WHERE state='pending'")
     c.execute("DELETE FROM job_intents")
+    c.execute("DELETE FROM job_read_retry")
     c.execute("UPDATE approvals SET state='cancelled' WHERE task IN (SELECT task FROM job_runs) AND state IN ('pending','ready')")
     c.execute("UPDATE job_profiles SET active=0 WHERE active=1")
     c.execute("""UPDATE work SET status='cancelled',claim=NULL,revision=revision+1,due=NULL
@@ -373,6 +377,38 @@ def external_receipts(c):
             for r in rows if re.fullmatch(r"external:gmail:[a-f0-9]{64}",r["evidence"] or "")]
 
 
+def workday_route(url):
+    match=re.fullmatch(r"(https://[a-z0-9-]+\.wd[0-9]+\.myworkdayjobs\.com/(?:[\w-]+/){1,2}job/"
+                       r"(?:[\w-]+/)*[\w.-]+_([a-zA-Z0-9-]*\d{3,}))(?:/apply(?:/autofillWithResume)?)?",url,re.ASCII)
+    if match:return match[1]+"/apply/autofillWithResume",match[2]
+
+
+def workday_gate(w,url):
+    """Read the account screen without loading a session or sending any form."""
+    route=workday_route(url)
+    if not route:return "no_vacancy"
+    route=route[0]
+    try:
+        result=w.site.run(w.ROOT,dict(url=route,public=True,account_check=True))
+        return result["gate"]
+    except w.site.HumanStep as step:
+        return step.kind
+    except (OSError,ValueError,KeyError,RuntimeError):
+        return "unavailable"
+
+
+def account_guidance(gate,history,status):
+    if gate=="challenge":return "Workday needs a human check. Open this employer in Connect Q."
+    if history=="incomplete":return "I couldn’t finish checking for an existing account."
+    if status in ("ready","recent"):return "Use the existing Q Vault login. Don’t create another account."
+    if status=="attention" or history in ("prior_application","prior_account"):
+        return "Check the existing account before continuing. Don’t register again."
+    if gate=="signup_consent":return "The employer asks for consent at sign-up. Review that choice in Connect Q."
+    if gate in ("signup","signup_review"):return "Workday has a sign-up screen. This form needs review in Connect Q."
+    if gate=="verification":return "There’s a verification step. Keep codes out of chat."
+    return "Account access is unverified. No password reset or application was attempted."
+
+
 def handle(w,a,anchor):
     action=a["action"]
     if action=="job_access":
@@ -380,8 +416,9 @@ def handle(w,a,anchor):
         account=w.clean(a["account"],200)
         signal=workday_account(w,site,account)
         status=w.site.vault_request(w.ROOT,site).get("status")
-        return dict(site=site,history=signal,vault=status,read_only=True,
-                    guidance="Prior evidence is not proof of current access. Check the existing account first. No automatic reset, duplicate account or submission.")
+        gate=workday_gate(w,a["url"])
+        return dict(site=site,history=signal,vault=status,read_only=True,account_screen=gate,
+                    guidance=account_guidance(gate,signal,status))
     if action=="job_profile":
         return setup(w,a)
     if action=="job_renew":
@@ -593,6 +630,21 @@ def portal_links(w,page,url,origin):
     return {k:next(iter(v)) for k,v in choices.items()}
 
 
+def meets_criteria(w,job,profile):
+    org=job["hiringOrganization"]
+    title=w.clean(job["title"],140)
+    if re.search(r"[\r\n\x00-\x1f]",title):raise ValueError("Invalid title")
+    description=html.unescape(re.sub("<[^>]*>"," ",job.get("description","")))
+    full=" ".join((title,org["name"],description)).casefold()
+    if (title.casefold() not in {x.casefold() for x in profile["roles"]} or
+        not location_matches(job,profile["locations"]) or
+        not pay_matches(job,profile) or
+        not all(t.casefold() in full for t in profile["required"]) or
+        excluded(profile["exclude"],org["name"],title,full)):
+        return None
+    return title
+
+
 def listing(w,source,label,profile,*,restored=False):
     site=w.site.origin(source)
     if profile.get("cv_pdf"):
@@ -605,8 +657,31 @@ def listing(w,source,label,profile,*,restored=False):
     if len(records)!=1:raise ValueError("Unsupported posting structure")
     job=records[0]
     org=job["hiringOrganization"]
-    if w.goals.identity(org["name"])!=w.goals.identity(label):raise ValueError("Employer mismatch")
     host=urlsplit(site).hostname
+    route=workday_route(source)
+    # A hosted employer may omit the closing date and corporate URL or list a
+    # subsidiary. That supports a read-only check, never authority to submit.
+    if (route and not restored and profile.get("forms") and profile.get("cv_pdf")
+            and (host in profile["domains"] or profile.get("discover_employers"))
+            and (not job.get("validThrough") or not (org.get("url") or org.get("sameAs"))
+                 or w.goals.identity(org["name"])!=w.goals.identity(label))):
+        if (route[1]!=str((job.get("identifier") or {}).get("value")) or
+                w.goals.identity(label) not in (w.goals.identity(host.split(".")[0]),w.goals.identity(org["name"]))):
+            raise ValueError("Employer or vacancy mismatch")
+        if job.get("validThrough"):
+            closes=datetime.fromisoformat(job["validThrough"].replace("Z","+00:00"))
+            if not closes.tzinfo or closes.timestamp()<=time.time():return None
+        if not meets_criteria(w,job,profile):return None
+        gate=workday_gate(w,source)
+        if gate=="challenge":raise w.site.HumanStep(site,"challenge")
+        if gate=="unavailable":raise RuntimeError("Account screen temporarily unavailable")
+        if gate in ("signup_consent","signup_review","signup","sign_in","verification"):
+            reason=w.site.HumanStep(site,"login")
+            status=w.site.vault_request(w.ROOT,site).get("status")
+            reason.args=(account_guidance(gate,workday_account(w,site,profile["account"]),status),)
+            raise reason
+        return {}
+    if w.goals.identity(org["name"])!=w.goals.identity(label):raise ValueError("Employer mismatch")
     home=org.get("url") or org["sameAs"]
     domain=urlsplit(home).hostname.lower().removeprefix("www.")
     if (not re.fullmatch(r"[a-z0-9.-]+\.[a-z]{2,}",domain) or ".." in domain or
@@ -618,16 +693,8 @@ def listing(w,source,label,profile,*,restored=False):
     expires=datetime.fromisoformat(job["validThrough"].replace("Z","+00:00"))
     if not expires.tzinfo or expires.timestamp()<=time.time():
         raise ValueError("Closing time unavailable or passed")
-    title=w.clean(job["title"],140)
-    if re.search(r"[\r\n\x00-\x1f]",title):raise ValueError("Invalid title")
-    description=html.unescape(re.sub("<[^>]*>"," ",job.get("description","")))
-    full=" ".join((title,org["name"],description)).casefold()
-    if (title.casefold() not in {x.casefold() for x in profile["roles"]} or
-        not location_matches(job,profile["locations"]) or
-        not pay_matches(job,profile) or
-        not all(t.casefold() in full for t in profile["required"]) or
-        excluded(profile["exclude"],org["name"],title,full)):
-        return None
+    title=meets_criteria(w,job,profile)
+    if not title:return None
     links=portal_links(w,parsed,source,site)
     addresses={href[7:].split("?")[0] for href,text in parsed.links if href.startswith("mailto:") and
                re.fullmatch(r"(?i)apply(?: now| by email)?|submit application",text.strip())}
@@ -730,11 +797,23 @@ def prepare(w,candidate):
             generation=w.site.generation(w.ROOT,step.site)
             binding=w.site.vault_request(w.ROOT,step.site).get("binding","") if step.kind=="login" else None
     except (OSError,RuntimeError):
+        # Retry only pre-registration, read-only failures. A write with an unknown
+        # outcome must be reconciled separately and can never enter this queue.
         if post is None:
+            delays=(60,300,900)
+            now=int(time.time())
             with w.db() as c:
-                c.execute("UPDATE goal_items SET updated=? WHERE task=? AND identity=? AND stage='candidate'",
-                          (int(time.time()),task,key))
-            return
+                current=live(c,task,now)
+                if not current or current["revision"]!=run["revision"]:return
+                lookup=(task,run["revision"],key,url)
+                prev=c.execute("""SELECT attempts FROM job_read_retry
+                    WHERE task=? AND revision=? AND employer=? AND source=?""",lookup).fetchone()
+                count=prev[0] if prev else 0
+                if count<len(delays) and now+delays[count]<current["expires"]:
+                    c.execute("INSERT OR REPLACE INTO job_read_retry VALUES(?,?,?,?,?,?)",
+                              (*lookup,count+1,now+delays[count]))
+                    return
+            question="I couldn’t verify the listing in time. No application was sent."
     except (KeyError,AttributeError,TypeError,ValueError):
         pass
     now=int(time.time())
@@ -746,6 +825,8 @@ def prepare(w,candidate):
         ident=uuid.uuid4().hex
         if not c.execute("INSERT OR IGNORE INTO job_cases VALUES(?,?,?,?,?,?,NULL,?,NULL)",
                          (ident,task,key,url,kind,question,now)).rowcount:return
+        c.execute("DELETE FROM job_read_retry WHERE task=? AND revision=? AND employer=? AND source=?",
+                  (task,run["revision"],key,url))
         if kind=="connection":
             if w.batches.hold_site(c,(task,run["revision"],post["site"]),generation,binding):
                 w.operations.notice(w,c,"q",f"{candidate['label']} needs a site check. {question} I’ll continue with other matches.",now)
@@ -796,7 +877,9 @@ def tick(w):
             JOIN work w ON w.id=r.task AND w.revision=r.revision JOIN job_profiles p ON p.id=r.profile
             LEFT JOIN job_cases j ON j.task=i.task AND j.employer=i.identity
             WHERE w.status IN ('waiting','running') AND w.expires>? AND p.active=1 AND i.stage='candidate'
-            AND j.id IS NULL ORDER BY i.updated,i.rowid LIMIT 3""",(now,)).fetchall()
+            AND j.id IS NULL AND NOT EXISTS (SELECT 1 FROM job_read_retry t WHERE
+                t.task=i.task AND t.revision=r.revision AND t.employer=i.identity AND t.source=i.source AND t.due>?)
+            ORDER BY i.updated,i.rowid LIMIT 3""",(now,now)).fetchall()
     if cases:
         with ThreadPoolExecutor(max_workers=3) as pool:
             futures=[pool.submit(prepare,w,candidate) for candidate in cases]

@@ -37,3 +37,13 @@ For supported native Telegram replies, the gateway logs timing measurements thro
 The optional calendar collection records its actual end boundary. Date and time-range questions require a recent snapshot covering the full requested interval. Partial or missing sources defer to the agent. Calendar events, due dates and Q reminders are separate. When relevant, a previous dated notice appears as historical context only. Schedules and permissions cannot be created from that evidence.
 
 The read-only job_access operation checks the selected connected mailbox for Workday candidate history associated with a specific tenant. A previous application is a hint, not proof of current login access. A credential missing from the local store does not imply a new account is needed. The check never changes an account, requests a password reset or submits a form. The portable package does not include the private sign-in service.
+
+## Job applications across multiple employers
+
+A counted run uses a separate case for each employer. The coordinator reviews up to 15 listings at once and prepares up to three cases per timer pass. A site that asks for human verification keeps its own hold. Other matches can proceed. Receipt evidence determines the count. A pending or uncertain write reserves capacity until reconciled.
+
+Q retries temporary listing failures after one, five and fifteen minutes while the original authorization is active. The schedule is stored with the task revision, employer and listing. These retries apply only to reads that occur before registration. Workday listing, application and résumé-upload links for the same tenant and requisition share a duplicate check.
+
+With a supported Workday vacancy URL, job_access checks the public account screen. It reports a fixed category such as human verification or a consent prompt. This check sends no forms and returns no field values. Missing employer metadata never authorizes a submission. The private Vault service handles registration for supported forms. Dynamic Workday sign-up and legal consent still require review.
+
+On a host with the isolated browser image installed, run `python3 -B test/q_ten_forms.py --mixed` to exercise 20 simulated receipts plus a held site and a replacement. The scenario supplies fixture listings and synthetic responses. It makes no requests to employers.

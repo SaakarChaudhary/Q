@@ -96,6 +96,18 @@ def exercise(root):
     assert not w.campaign.pay_matches({"description":"Estimated annual salary ₹15–20 lakh"},dict(min_lpa=15,max_lpa=20))
     print("PASS One search fallback only, no requery for sensitive inputs, estimated pay never accepted")
     url="https://company.wd1.myworkdayjobs.com/Jobs/job/City/Engineer_R12345"
+    alt=url.replace("R12345","AP-12345")
+    route=alt+"/apply/autofillWithResume?q=City"
+    assert w.continuity.target(alt)==w.continuity.target(route)
+    assert w.continuity.target(alt)!=w.continuity.target(route.replace("AP-12345","AP-12346"))
+    assert w.continuity.target(alt)!=w.continuity.target(route.replace("company.","different."))
+    with w.db() as c:
+        c.execute("INSERT INTO job_writes VALUES('older','prior','example',?,10,'job_portal')",(route,))
+        c.execute("DELETE FROM continuity_version WHERE version=2")
+        w.continuity.schema(c)
+        assert w.continuity.seen(c,alt)
+        assert not w.continuity.seen(c,url)
+    print("PASS Historical Workday autofill routes and listing URLs share one tenant-specific receipt")
     assert w.continuity.target(url)==w.continuity.target(url+"/apply")
     assert w.continuity.target(url)!=w.continuity.target(url.replace("company.","other."))
     with patch.object(w.site,"browser_page",side_effect=[{"text":"Engineer R12345","external_application_links":[url+"/apply"]},

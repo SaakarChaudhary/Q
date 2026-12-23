@@ -128,6 +128,28 @@ with tempfile.TemporaryDirectory() as d:
         <button>Apply</button></section></form>""")
     assert site.run(root,public_spec,wizard,before_post=lambda:True)["verified"] and len(staged)==1
     print("PASS A two-step local form with autocomplete posts exactly once")
+    employer="https://example.wd5.myworkdayjobs.com"
+    def registration(origin,req,body):
+        assert origin==employer and req["method"]=="GET" and not body
+        assert "cookie" not in req["headers"]
+        return reply("""<input type=email value="fixture@example.org">
+            <input type=password><input type=password>
+            <label><input type=checkbox>I consent to recruitment</label>
+            <button>Create Account</button>""")
+    check=site.run(root,dict(url=employer+"/jobs/job/role_AP-12345/apply/autofillWithResume",
+                             public=True,account_check=True),registration)
+    assert check=={"gate":"signup_consent"}
+    print("PASS Workday consent detection returns only the gate with no cookies, credentials or writes")
+
+    outages=[]
+    def offline(origin,req,body):
+        outages.append(req["method"])
+        return reply("Service unavailable",503)
+    try:site.run(root,dict(url=host+"/job",public=True),offline)
+    except OSError:pass
+    else:raise AssertionError("Public outage must reach the scheduled retry queue")
+    assert outages==["GET","GET"]
+    print("PASS A persistent public outage is retryable after bounded browser reads")
     wall=[]
     def challenge(_,r,b):
         wall.append(r["method"])

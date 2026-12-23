@@ -265,3 +265,36 @@ with tempfile.TemporaryDirectory() as tmp,patch.object(Path,'home',return_value=
   result=receive(822,None,'What does tomorrow look like?')['text']
   assert result.count('Earlier notice')==1 and 'Juniper needs your form' in result,result
   print('PASS Unnamed date echoes and repeated recaps never crowd out the actionable notice')
+
+ with patch("time.time",return_value=stamp):
+  folder=h/'profiles/q/cron'
+  folder.mkdir(parents=True,exist_ok=True)
+  file=folder/'jobs.json'
+  def native(name,**extra):
+   item=dict(name=name,enabled=True,state='scheduled',schedule=dict(kind='cron'),deliver='telegram:777',
+             last_status='ok',next_run_at=(local+timedelta(hours=4)).isoformat())
+   return dict(item,**extra)
+  jobs=[native('Quarterly digest'),native('Background scan',deliver='local'),
+        native('Other chat',deliver='telegram:999'),native('Paused',enabled=False),
+        native('Origin only',deliver='origin',origin=dict(platform='telegram',chat_id='777'),last_delivery_error='SECRET TRACE'),
+        native('Foreign',deliver='origin',origin=dict(platform='telegram',chat_id='888')),
+        native('Private task',deliver='local',origin=dict(platform='telegram',chat_id='888')),
+        native('One-time',schedule=dict(kind='once'),next_run_at=(local+timedelta(minutes=5)).isoformat())]
+  file.write_text(json.dumps(dict(jobs=jobs)))
+  with w.db() as c:
+   for id_,title,status,minutes in [('r1','Design review','waiting',60),('r2','Old schedule','cancelled',60),('g1','Supplier comparison','running',0)]:
+    c.execute("""INSERT INTO work(id,title,goal,source,origin,worker,kind,chat,status,cadence,changed,due)
+                 VALUES(?,?,?,?,'q','q','watch','777',?,?,?,?)""",(id_,title,title,id_,status,minutes,stamp,stamp+3600))
+  msg=receive(910,None,'What are you working on right now?')
+  assert msg and msg['_quick']=='status' and 'Supplier comparison' in msg['text'] and '4 routines' in msg['text'],msg
+  answer=receive(911,None,'Show my active routines')['text']
+  assert all(x in answer for x in ('Design review','Quarterly digest','Background scan','Origin only','delivery'))
+  assert not any(x in answer for x in ('SECRET TRACE','Foreign','Private task','Other chat','Old schedule','One-time','Paused','Supplier comparison'))
+  assert not w.continuity.work_reply(w,'999','Show my active routines')
+  assert not w.continuity.work_reply(w,'777','Show my active routines and stop the first one')
+  assert '4 routines' in receive(912,None,'How many scheduled routines do I have?')['text']
+  assert 'One-time' in receive(913,None,'What reminders are active?')['text']
+  assert not receive(914,115,'Show my active routines')
+  file.write_text('broken')
+  assert 'couldn’t check' in receive(915,None,'Show my routines')['text']
+  print('PASS Live activity combines owner schedules and current tasks, separates one-offs and reports missed delivery')

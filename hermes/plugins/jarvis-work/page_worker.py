@@ -343,6 +343,24 @@ def workflow_info(page,site):
         return dict(platform="workday" if workday else "web",fields=fields[:40],actions=actions[:10])
 
 
+def workday_gate(page,site):
+    """Return fixed categories only. Never export page text, values, or credentials."""
+    if not page.url.startswith(site+"/"):return "unavailable"
+    if page.locator('iframe[src*="captcha" i]:visible,[data-sitekey]:visible,iframe[title*="challenge" i]:visible').count():
+        return "challenge"
+    if page.locator('input[autocomplete=one-time-code]:visible').count():return "verification"
+    passwords=page.locator('input[type=password]:visible').count()
+    if passwords==1:return "sign_in"
+    if passwords!=2 or page.get_by_role("button",name="Create Account",exact=True).count()!=1:
+        return "unknown"
+    checks=page.locator('input[type=checkbox],[role=checkbox]:visible')
+    if checks.count():
+        text=page.locator("body").inner_text(timeout=2000)
+        if re.search(r"(?i)consent|agree|privacy|terms",text):return "signup_consent"
+        return "signup_review"
+    return "signup"
+
+
 def main(spec):
     with sync_playwright() as pw:
         browser=pw.chromium.launch(headless=True,args=["--disable-background-networking"])
@@ -379,6 +397,16 @@ def main(spec):
             history=ctx.new_page()
             open_page(history,site,spec["verify_url"])
             wait_for_status(history,spec,before=True)
+        if spec.get("account_check") and spec.get("public") and not spec.get("post") and site.endswith(".myworkdayjobs.com"):
+            try:
+                open_page(page,site,spec["url"])
+                gate="no_login_observed"
+            except Pause as pause:
+                if str(pause)!="login":raise
+                gate=workday_gate(page,site)
+            print(json.dumps({"result":{"gate":gate}}),flush=True)
+            browser.close()
+            return
         summary=open_page(page,site,spec["url"])
         if spec.get("post"):
             try:

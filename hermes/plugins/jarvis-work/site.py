@@ -257,8 +257,9 @@ def workday_asset(site,spec,req):
                            r"(?:[0-9]+(?:\.[0-9]+){1,4}/)?compiled-lang/[a-z0-9_-]{1,72}/[a-z]{2,3}(?:-[A-Za-z]{2,4})?\.json",req["url"])
         return label[1] if label else None
     if req.get('resource') not in ('script','stylesheet'):return
-    if re.fullmatch(r"https://www\.myworkday\.com/wday/asset/uic-shared-vendors/(?:[0-9]+(?:\.[0-9]+){1,4}/)?shared-vendors\.min\.js",req["url"]):
-        return "https://www.myworkday.com"
+    vendor=re.fullmatch(r"https://(www|wd[0-9]+)\.myworkday\.com/wday/asset/uic-shared-vendors/(?:[0-9]+(?:\.[0-9]+){1,4}/)?shared-vendors\.min\.js",req["url"])
+    if vendor and (vendor[1]=="www" or site.endswith("."+vendor[1]+".myworkdayjobs.com")):
+        return "https://"+vendor[1]+".myworkday.com"
     match=re.fullmatch(r"(https://(?:www|wd[0-9]+)\.myworkdaycdn\.com)/wday/asset/(?:[a-zA-Z0-9_-]+(?:[.][a-zA-Z0-9_-]+)*/)+[a-zA-Z0-9_.-]+\.(?:js|css)",req["url"])
     if match:return match[1]
 
@@ -392,7 +393,9 @@ def run(root,spec,transport=request,*,before_post=None,resolve_fields=None):
                                 raise HumanStep(site,"challenge")
                             if outcome["status"]==429:
                                 raise RuntimeError("The site rate-limited this request. Wait before trying again.")
-                        if public and not posted and (outcome["status"]==403 or outcome["status"]>=500):
+                        if public and not posted and outcome["status"]>=500:
+                            raise OSError("Temporary public site outage")
+                        if public and not posted and outcome["status"]==403:
                             raise ValueError("Public page currently unavailable")
                         if outcome["status"] in (401,403) and not posted:
                             raise HumanStep(site,"login")
@@ -401,7 +404,10 @@ def run(root,spec,transport=request,*,before_post=None,resolve_fields=None):
                         response=exchange(outcome)
             except (HumanStep,Uncertain):
                 raise
-            except (OSError,ValueError,TypeError,KeyError):
+            except (OSError,http.client.HTTPException) as exc:
+                if public and not posted and attempt==1:
+                    raise OSError("Temporary public site outage") from exc
+            except (ValueError,TypeError,KeyError):
                 pass
             finally:
                 with contextlib.suppress(BrokenPipeError):
@@ -587,7 +593,7 @@ def job_source(w,row,url):
             links=rendered.get("external_application_links",[])
             if len(links)==1:
                 dest=links[0]
-                ref=re.fullmatch(r"https://[a-z0-9.-]+\.myworkdayjobs\.com/[^?#\s]+_(R[\w-]*\d{3,})/apply",dest)
+                ref=re.fullmatch(r"https://[a-z0-9.-]+\.myworkdayjobs\.com/[^?#\s]+_(R[\w-]*\d{3,}|[A-Za-z0-9][A-Za-z0-9-]*\d{3,})/apply",dest)
                 if ref and re.search(r"\b"+re.escape(ref[1])+r"\b",rendered["text"],re.I):
                     try:
                         remote=job_page(w,row,dest)
