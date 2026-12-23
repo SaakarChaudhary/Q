@@ -19,6 +19,12 @@
 
 **Q** is an independent [Hermes Agent](https://github.com/NousResearch/hermes-agent) extension that keeps track of unfinished work in your private Telegram chat. It remembers which message started a task, when to check back, and what evidence would show the work is done.
 
+## Why Q?
+
+The inspiration is Q from the James Bond films. He’s usually built the gadget before Bond even knows he’ll need it.
+
+The aim is to make Q as capable as possible while keeping it easy to talk to. Think smart, insightful, and a little dry. If you ask which train to take, Q should spot the three-minute connection, suggest a better route, and skip the lecture on planning ahead.
+
 ## Fifteen messages later, just reply
 
 Imagine you’re waiting for two suppliers to confirm a delivery date.
@@ -107,7 +113,9 @@ python3 -m venv .venv
 
 The installer tests cover reproducible archives, repeated installation, rollback, conflicting owners and symlink handling.
 
-## Help make Q more reliable
+## Build Q with us
+
+What do you wish Q could do? [Share an idea](https://github.com/SaakarChaudhary/Q/issues/new), bring a friend, or [open a pull request](CONTRIBUTING.md). New integrations and smarter follow-ups are welcome. First time contributing? Adding an example to the docs is a great place to start.
 
 Found a case where Q loses the thread or repeats a task? [Open an issue](https://github.com/SaakarChaudhary/Q/issues) with the smallest conversation that reproduces it, using made-up names and data. Please keep real chat logs, tokens and personal files private.
 
