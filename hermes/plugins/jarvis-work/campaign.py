@@ -387,6 +387,7 @@ def workday_gate(w,url):
     """Read the account screen without loading a session or sending any form."""
     route=workday_route(url)
     if not route:return "no_vacancy"
+    if w.site.waiting_challenge(w,url):return "challenge"
     route=route[0]
     try:
         result=w.site.run(w.ROOT,dict(url=route,public=True,account_check=True))

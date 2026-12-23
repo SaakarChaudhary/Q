@@ -606,14 +606,22 @@ def handle(a,**kwargs):
         elif action=="public_page":
             url=work.clean(a["url"],450)
             try:
+                if work.site.waiting_challenge(work,url):
+                    raise work.site.HumanStep(work.site.public_origin(url),"challenge")
                 result={"untrusted_page":work.site.browser_page(work,url)}
+            except work.site.HumanStep as step:
+                result={"unavailable":True,"gate":step.kind,"reason":str(step)}
             except (OSError,ValueError):
                 if work.site.careers_view(url):raise
                 result=work.site.public_page(url)
             if work.SECRET.search(json.dumps(result)):
                 raise ValueError("Private page data withheld")
         elif action=="site_read":
-            result=work.site.inspect(work,work.clean(a["url"],450))
+            url=work.clean(a["url"],450)
+            if work.site.waiting_challenge(work,url):
+                result={"unavailable":True,"gate":"challenge","reason":"Waiting for verification in Connect Q."}
+            else:
+                result=work.site.inspect(work,url)
         elif action in work.outcomes.ACTIONS:
             result=work.outcomes.tools(work,a)
         elif action in work.operations.ACTIONS:

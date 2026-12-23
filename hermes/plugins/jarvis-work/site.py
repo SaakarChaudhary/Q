@@ -247,6 +247,22 @@ def public_origin(url):
     return origin(url)
 
 
+def waiting_challenge(w,url):
+    """Stop repeated chat reads of a challenged vacancy until the session changes."""
+    site=public_origin(url)
+    if not site.endswith(".myworkdayjobs.com"):return False
+    fp=w.continuity.target(url)
+    generation_now=generation(w.ROOT,site)
+    with w.db(readonly=True) as c:
+        rows=c.execute("""SELECT p.links FROM site_pauses s JOIN work w ON w.id=s.task
+            AND w.revision=s.revision JOIN plans p ON p.task=w.id
+            WHERE s.site=? AND s.resumed IS NULL AND s.reason='challenge' AND s.generation>=?
+            AND w.origin='q' AND w.status='blocked' AND (w.expires IS NULL OR w.expires>?)""",
+            (site,generation_now,time.time()))
+        return any(x.get("kind")=="site" and w.continuity.target(x.get("id"))==fp
+                   for row in rows for x in json.loads(row[0]))
+
+
 def workday_asset(site,spec,req):
     """Only anonymous GETs for Workday's public renderer. No form or private state."""
     if (not site.endswith('.myworkdayjobs.com') or spec.get('public') is not True

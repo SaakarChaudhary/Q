@@ -135,6 +135,21 @@ def exercise(root):
     print("PASS Workday handoff resumes only the same task revision on the exact connected site")
     assert w.continuity.target("https://careers.example/job/P-24680/Title")==w.continuity.target(
         "https://careers.example/apply?jobSeqNo=XXP24680EN")
+    waiting=goal("Apply for a sample job",links=[{"kind":"site","id":alt}])
+    with w.db() as c:
+        assert w.resume.pause(w,c,waiting,1,w.site.HumanStep(site,"challenge"),now)
+    with patch.object(w.site,"run",side_effect=AssertionError),patch.object(w.site,"public_page",side_effect=AssertionError):
+        response=call("public_page",url=alt+"/apply")
+        assert response.get("gate")=="challenge",response
+        assert call("site_read",url=alt)["gate"]=="challenge"
+        with patch.object(w.campaign,"workday_account",return_value="no_match"):
+            assert call("job_access",url=alt,account="owner@example.org")["account_screen"]=="challenge"
+        assert not w.site.waiting_challenge(w,url)
+        with patch.object(w.site,"generation",return_value=100):
+            assert not w.site.waiting_challenge(w,alt)
+    with patch.object(w.site,"browser_page",side_effect=w.site.HumanStep(site,"challenge")),             patch.object(w.site,"public_page",side_effect=AssertionError):
+        assert call("public_page",url=url)["gate"]=="challenge"
+    print("PASS Workday challenge survives route changes without fallback traffic or blocking another job")
     cv=q/"cache/documents/Fixture_Resume.pdf"
     cv.parent.mkdir(parents=True)
     cv.write_bytes(b"%PDF-1.4\n"+b"fixture only "*8+b"%%EOF")
