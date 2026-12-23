@@ -60,4 +60,7 @@ A local fixture pass cannot establish that a particular provider or employer por
 - [Security and private reporting](SECURITY.md)
 - [Contributing](CONTRIBUTING.md)
 - [Third-party software](THIRD_PARTY.md)
-- [MIT license](LICENSE)
+
+## License
+
+Copyright (c) 2026 [SaakarChaudhary](https://github.com/SaakarChaudhary). Licensed under the [MIT License](LICENSE).
