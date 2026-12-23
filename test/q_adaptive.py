@@ -161,3 +161,20 @@ else:
                          clamp_effort=lambda requested,supported:requested if requested in supported else supported[0])
     with patch.dict(sys.modules,{"agent.reasoning_effort":fake}):
         check(adaptive.before_turn,adaptive.adapt)
+
+for i,msg in enumerate(("his age?","what's her birthplace","Who founded that company?")):
+    turn="lookup"+str(i)
+    ctx=adaptive.before_turn(user_message=msg,session_id="owner",turn_id=turn,platform="telegram",compact_history=True)
+    assert "web_search" in ctx["context"]
+    original=dict(input=[dict(role="user",content=msg)],tools=[dict(type="function",name=k) for k in ("web_search","execute_code","terminal","web_extract")])
+    updated=adaptive.adapt(request=original,session_id="owner",turn_id=turn,platform="telegram",api_mode="codex_responses",provider="openai-codex")
+    assert [x["name"] for x in updated["request"]["tools"]]==["web_search","web_extract"]
+    assert len(original["tools"])==4
+    for extra in (dict(tool_choice="required"),dict(tool_choice={"type":"function","name":"terminal"})):
+        changed=adaptive.adapt(request=dict(original,**extra),session_id="owner",turn_id=turn,platform="telegram",api_mode="codex_responses",provider="openai-codex")
+        assert not changed or len(changed["request"]["tools"])==4
+for msg in ("Run the python script","What's her age and run the report?","What does this script do?","What's in my inbox?"):
+    adaptive.before_turn(user_message=msg,session_id="owner",turn_id="action",platform="telegram",compact_history=True)
+    changed=adaptive.adapt(request=original,session_id="owner",turn_id="action",platform="telegram",api_mode="codex_responses",provider="openai-codex")
+    assert not changed or len(changed["request"]["tools"])==4,msg
+print("PASS Short factual follow-ups prefer direct web tools while explicit script requests retain their tools")

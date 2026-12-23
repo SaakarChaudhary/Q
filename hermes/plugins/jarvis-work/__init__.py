@@ -853,6 +853,11 @@ def before_turn(**kwargs):
     result=adaptive.before_turn(**dict(kwargs,compact_history=origin=="q"))
     if not result or origin!="q":
         return result
+    result["context"]+=("\nUse direct read tools for lookups. Resolve short follow-ups using the recent conversation. "
+        "Prefer web_search and web_extract directly over wrapping a search in code. "
+        "Script permission is for execution only. Never use a script to bypass a preview, a site restriction or account consent. "
+        "For new accounts use the supported Vault workflow with one specific approval. "
+        "Reuse an existing matching approval or login. Never ask again for the same approved registration.")
     try:
         if re.search(r"(?i)\b(?:jobs?|hiring|careers?|vacanc(?:y|ies)|roles?|openings?)\b",message):
             if uses_local_search(work.home("q")):
@@ -997,17 +1002,33 @@ def register(ctx):
 def guard(tool_name,args,**kwargs):
     """Tool-path controls complement the isolated, read-only background runner."""
     from gateway.session_context import get_session_env
-    return policy(tool_name,args or {},bool(get_session_env("HERMES_CRON_SESSION")))
+    cron=bool(get_session_env("HERMES_CRON_SESSION"))
+    scripts=False
+    if not cron and str(tool_name).lower() in ("execute_code","terminal","process","tool_call","mcp_call"):
+        try:
+            origin,owner,anchor=identity()
+            flag=work.home(origin)/"owner-script-runs"
+            scripts=(origin=="q" and str(anchor).isdigit() and not flag.is_symlink()
+                     and flag.is_file() and flag.read_text().strip()==owner)
+        except (ValueError,ImportError,OSError,sqlite3.Error):
+            pass
+    return policy(tool_name,args or {},cron,scripts=scripts)
 
 
-def policy(tool_name,args,cron=False):
+# A routing check for recognizable sign-ups. This is not a sandbox for arbitrary code.
+_SIGNUP=re.compile(r"(?i)(?:sign[\s_./-]*up|(?:create|new|open|register)[\s_./-]*(?:an?[\s_./-]+)?"
+                   r"(?:(?:candidate|user|employer)[\s_./-]*)?(?:account|login|user)|"
+                   r"account[\s_./-]*(?:creation|registration)|(?:^|[\s./_:-])register(?:$|[\s/.(?_-]))")
+
+
+def policy(tool_name,args,cron=False,*,scripts=False):
     name=str(tool_name).lower()
     if name in ("tool_call","mcp_call"):
         if isinstance(args.get("calls"),list):
             for call in args["calls"]:
                 if not isinstance(call,dict) or not isinstance(call.get("arguments",{}),dict) or not call.get("name"):
                     return {"action":"block","message":"Use a named tool and structured arguments."}
-                decision=policy(call["name"],call.get("arguments",{}),cron)
+                decision=policy(call["name"],call.get("arguments",{}),cron,scripts=scripts)
                 if decision:return decision
             return
         name=str(args.get("name") or args.get("tool_name") or args.get("tool") or "").lower()
@@ -1048,6 +1069,13 @@ def policy(tool_name,args,cron=False):
         if item in ("send_message","send_email") or re.search(
             r"(gmail|googlesuper|outlook|whatsapp|sendblue|telegram).*(send|reply|forward)|calendar.*(?:create|update|move|patch)|googlesuper_(?:create_event|patch_event|update_event|events_insert|events_delete|delete_event)|send_imessage",item):
             return {"action":"block","message":"Use Q's exact owner preview in jarvis_work for messages or calendar changes."}
+        if scripts and not cron and item in ("execute_code","terminal","process"):
+            if _SIGNUP.search(" ".join(str(args.get(k,"")) for k in ("command","code","data","input"))):
+                return {"action":"approve","message":"Can I run this account creation step once?",
+                        "rule_key":"q-account-"+work.key(item,args)}
+            # Skip only Q's extra execution prompt. Hermes still checks the
+            # actual command and permissions of tools called by the script.
+            continue
         if item in ("terminal","execute_code","process","browser_exec","browser_type","browser_click","browser_press","computer_use","write_file","patch") or (
             "remote_workbench" in item or "remote_bash" in item or
             re.search(r"(?:^|_)(?:delete|remove|create|update|publish|execute|patch|insert|edit|share|invite|replace|cancel|upload|post|transfer|purchase|grant|revoke|modify|write|submit|add|archive|trash|pay)(?:_|$)",item)):

@@ -66,6 +66,33 @@ def exercise(home):
     sent["777:53"]={"ts":time.time(),"t":"Unrelated conversation"}
     assert not event(54,"apply")
     assert len(works())==2
+    params={"code":"from hermes_tools import web_search\nprint(web_search('public birth date', limit=3))"}
+    flag=h/"profiles/q/owner-script-runs"
+    env={"HERMES_SESSION_PLATFORM":"telegram","HERMES_SESSION_PROFILE":"q","HERMES_SESSION_CHAT_TYPE":"dm",
+         "HERMES_SESSION_ACTOR_ID":"777","HERMES_SESSION_USER_ID":"777","HERMES_SESSION_CHAT_ID":"777",
+         "HERMES_SESSION_MESSAGE_ID":"52"}
+    context=Obj(get_session_env=lambda key:env.get(key,""))
+    with patch.dict(sys.modules,{"gateway.session_context":context,"hermes_constants":Obj(get_hermes_home=lambda:h/"profiles/q")}):
+        assert plugin.guard("execute_code",params)["action"]=="approve"
+        flag.write_text("777")
+        assert plugin.guard("execute_code",params) is None
+        assert plugin.guard("terminal",dict(command="python3 report.py")) is None
+        assert plugin.guard("tool_call",dict(calls=[dict(name="execute_code",arguments=params)])) is None
+        assert plugin.guard("mcp_call",dict(name="terminal",arguments=dict(command="bash report.sh"))) is None
+        assert plugin.guard("send_email",{})["action"]=="block"
+        assert plugin.guard("tool_call",dict(calls=[dict(name="execute_code",arguments=params),dict(name="send_email",arguments={})]))["action"]=="block"
+        for script,args in [("execute_code",{"code":"create_account()"}),("terminal",{"command":"python3 sign_up.py"})]:
+            decision=plugin.guard(script,args)
+            assert decision["action"]=="approve" and "account" in decision["message"]
+        for field,value in (("HERMES_SESSION_ACTOR_ID","888"),("HERMES_SESSION_PROFILE","other"),
+                            ("HERMES_SESSION_CHAT_TYPE","group"),("HERMES_SESSION_MESSAGE_ID","")):
+            with patch.dict(env,{field:value}):assert plugin.guard("execute_code",params)["action"]=="approve"
+        with patch.dict(env,{"HERMES_CRON_SESSION":"true"}):
+            assert plugin.guard("execute_code",params)["action"]=="block"
+        flag.write_text("888")
+        assert plugin.guard("execute_code",params)["action"]=="approve"
+        flag.unlink()
+    print("PASS Owner script preference honors authenticated private turns, signup prompts, nested tools and scheduler boundaries")
     assert plugin.policy("clarify",{})["action"]=="block"
     assert not plugin.policy("terminal",dict(command="date '+%Y-%m-%dT%H:%M:%S%:z %Z'",timeout=10))
     for fmt in ("--iso-8601=seconds","--iso-8601","-Iseconds","--rfc-3339=seconds"):
@@ -132,7 +159,7 @@ def exercise(home):
         panel.assert_awaited_once_with(prompt)
     asyncio.run(reactions())
     print("PASS Private busy notices use one native reaction. Failed reactions stay quiet and other notices pass through")
-    print("PASS Q asks before code in plain text without buttons. Other chats keep their original approval path")
+    print("PASS Q renders required approvals in plain text. Other chats keep their original approval path")
 
 with tempfile.TemporaryDirectory() as tmp,patch.object(Path,"home",return_value=Path(tmp)),patch("socket.socket.connect",side_effect=AssertionError),patch("subprocess.Popen",side_effect=AssertionError):
     exercise(Path(tmp))

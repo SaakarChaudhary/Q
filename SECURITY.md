@@ -10,3 +10,9 @@ The default branch is the supported developer preview. For a suspected vulnerabi
 - Confirm a write only on the matching preview. Treat a reaction as acknowledgement. If a response was lost, check the destination first. Do not repeatedly authorize the same action.
 - A browser or email confirmation can be incomplete or misleading. Inspect the original evidence for important submissions. Review the exact scope before enabling recurring actions.
 - Do not include real screenshots, session cookies, private task content, contact lists, service logs or credentials in issues, fixtures or pull requests. Rotate any exposed credentials at the original provider.
+
+## Private owner script preference
+
+Script prompts are enabled by default. An operator may opt in for one authenticated Telegram owner by putting that account’s numeric Telegram ID in `owner-script-runs` in the private Q profile directory. Restrict this file to the profile owner and keep it out of source control. Remove it to restore normal prompting. A different owner, group chat or background run does not inherit the preference.
+
+This setting skips Q’s extra prompt for Python, shell and process tools in that owner's private chat. A script can use the permissions and data of its runtime. Use an isolated account with limited privileges. Q asks for confirmation for recognizable account creation operations and uses Vault for supported signup workflows. Code inspection cannot reliably determine every effect of an arbitrary script. Hermes and the operating system may enforce additional checks.
