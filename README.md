@@ -1,12 +1,12 @@
 <p align="center">
-  <img src="docs/q-goals.svg" width="100%" alt="Q Goals for Hermes Agent. Pick up where the chat left off.">
+  <img src="docs/Q.svg" width="100%" alt="Q. Pick up where the chat left off.">
 </p>
 
 <p align="center">
-  <a href="https://github.com/SaakarChaudhary/q-goals/actions/workflows/checks.yml"><img alt="Offline checks" src="https://github.com/SaakarChaudhary/q-goals/actions/workflows/checks.yml/badge.svg?branch=main"></a>
+  <a href="https://github.com/SaakarChaudhary/Q/actions/workflows/checks.yml"><img alt="Offline checks" src="https://github.com/SaakarChaudhary/Q/actions/workflows/checks.yml/badge.svg?branch=main"></a>
   <a href="LICENSE"><img alt="MIT license" src="https://img.shields.io/badge/license-MIT-92e7c9?style=flat"></a>
   <img alt="Python 3.11 or newer" src="https://img.shields.io/badge/python-3.11%2B-92beff?style=flat">
-  <a href="https://github.com/SaakarChaudhary/q-goals/releases"><img alt="Developer preview" src="https://img.shields.io/badge/status-developer%20preview-e8c485?style=flat"></a>
+  <a href="https://github.com/SaakarChaudhary/Q/releases"><img alt="Developer preview" src="https://img.shields.io/badge/status-developer%20preview-e8c485?style=flat"></a>
 </p>
 
 <p align="center">
@@ -17,7 +17,7 @@
   <a href="CONTRIBUTING.md">Contribute</a>
 </p>
 
-**Q Goals** is an independent [Hermes Agent](https://github.com/NousResearch/hermes-agent) extension that keeps track of unfinished work in your private Telegram chat. It remembers which message started a task, when to check back, and what evidence would show the work is done.
+**Q** is an independent [Hermes Agent](https://github.com/NousResearch/hermes-agent) extension that keeps track of unfinished work in your private Telegram chat. It remembers which message started a task, when to check back, and what evidence would show the work is done.
 
 ## Fifteen messages later, just reply
 
@@ -40,8 +40,8 @@ That’s an illustrative conversation. The underlying behavior is [tested with o
 You need **Python 3.11+** on macOS or Linux. The demo runs in a temporary directory and blocks socket connections. You can try it without an API key, a Telegram bot or a Hermes installation.
 
 ```sh
-git clone https://github.com/SaakarChaudhary/q-goals.git
-cd q-goals
+git clone https://github.com/SaakarChaudhary/Q.git
+cd Q
 python3 -B examples/demo.py
 ```
 
@@ -109,7 +109,7 @@ The installer tests cover reproducible archives, repeated installation, rollback
 
 ## Help make Q more reliable
 
-Found a case where Q loses the thread or repeats a task? [Open an issue](https://github.com/SaakarChaudhary/q-goals/issues) with the smallest conversation that reproduces it, using made-up names and data. Please keep real chat logs, tokens and personal files private.
+Found a case where Q loses the thread or repeats a task? [Open an issue](https://github.com/SaakarChaudhary/Q/issues) with the smallest conversation that reproduces it, using made-up names and data. Please keep real chat logs, tokens and personal files private.
 
 [Contributing](CONTRIBUTING.md) · [Report a vulnerability privately](SECURITY.md) · [Third-party software](THIRD_PARTY.md)
 

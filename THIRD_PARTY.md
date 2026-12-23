@@ -1,6 +1,6 @@
 # Third-party software and services
 
-Q Goals is an independent extension. It does not include the Hermes Agent source, a model, private Vault software or prebuilt containers. The project license covers the contributors' code. Each dependency retains its own license.
+Q is an independent extension. It does not include the Hermes Agent source, a model, private Vault software or prebuilt containers. The project license covers the contributors' code. Each dependency retains its own license.
 
 | Component | Scope | Upstream |
 |---|---|---|

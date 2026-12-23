@@ -1,4 +1,4 @@
-# Installing Q Goals
+# Installing Q
 
 ## Requirements
 

@@ -27,17 +27,22 @@ with TemporaryDirectory() as tmp:
     assert (folder / "a.zip").read_bytes() == (folder / "b.zip").read_bytes()
     with zipfile.ZipFile(folder / "a.zip") as archive:
         assert archive.testzip() is None
-        assert archive.read("q-goals/docs/q-goals.svg") == (ROOT/"docs/q-goals.svg").read_bytes()
+        assert archive.read("Q/docs/Q.svg") == (ROOT/"docs/Q.svg").read_bytes()
         for path in archive.namelist():
-            assert path.startswith("q-goals/") and ".." not in Path(path).parts
+            assert path.startswith("Q/") and ".." not in Path(path).parts
             assert not set(Path(path).parts) & {".env", ".git", ".hermes", "backups", "__pycache__"}
         archive.extractall(folder)
-    release = folder / "q-goals"
+    release = folder / "Q"
     print("PASS Reproducible source archive")
     conf = install / ".hermes/profiles/q/config.yaml"
     conf.parent.mkdir(parents=True)
     conf.write_text("sample: keep\n")
+    soul = conf.with_name("SOUL.md")
+    previous = "My instructions\n\n<!-- Q GOALS -->\nOriginal plugin instructions\n"
+    soul.write_text(previous)
     first = run(*args, root=release)
+    assert soul.read_text().count("<!-- Q GOALS -->") == 1
+    assert soul.read_text().startswith("My instructions") and "Original plugin instructions" not in soul.read_text()
     backup = first.split()[-1]
     assert run(*args, root=release) == "Already installed"
     env = dict(os.environ, HOME=str(install))
@@ -53,6 +58,7 @@ with TemporaryDirectory() as tmp:
     conf.write_bytes(current)
     run(*rollback)
     assert conf.read_text()=="sample: keep\n"
+    assert soul.read_text()==previous
     assert not (install / ".hermes/jarvis-work/work.py").exists()
     print("PASS Rollback refuses newer edits and restores original settings")
     (install / ".hermes/.env").write_text("TELEGRAM_HOME_CHANNEL=778\n")

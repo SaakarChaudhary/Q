@@ -22,4 +22,4 @@ jobs:
           .venv/bin/python -B deploy/q_portable.py --check
           .venv/bin/python -B test/jarvis_work_audit.py
           .venv/bin/python -B test/install_check.py
-          .venv/bin/python -B deploy/q_portable.py --build q-goals.zip
+          .venv/bin/python -B deploy/q_portable.py --build Q.zip

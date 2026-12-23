@@ -21,7 +21,7 @@ def files():
     yield Path(__file__)
     for name in ("README.md","LICENSE","THIRD_PARTY.md","CONTRIBUTING.md","SECURITY.md",
                  "requirements.txt","requirements-browser.txt",".gitignore",".gitattributes",
-                 "examples/demo.py","test/install_check.py","docs/INSTALL.md","docs/ARCHITECTURE.md","docs/q-goals.svg",
+                 "examples/demo.py","test/install_check.py","docs/INSTALL.md","docs/ARCHITECTURE.md","docs/Q.svg",
                  ".github/workflows/checks.yml"):
         yield ROOT/name
 
@@ -35,7 +35,7 @@ def build(path):
         entries[str(p.relative_to(ROOT))]=data.encode()
     with zipfile.ZipFile(path,"w",zipfile.ZIP_DEFLATED) as out:
         for name,data in sorted(entries.items()):
-            entry=zipfile.ZipInfo("q-goals/"+name)
+            entry=zipfile.ZipInfo("Q/"+name)
             entry.compress_type=zipfile.ZIP_DEFLATED
             entry.external_attr=0o100644<<16
             out.writestr(entry,data)
@@ -64,6 +64,7 @@ def install(home,owner):
         command=sys.executable,args=[str(target/"sources.py")],enabled=True)
     cfg.setdefault("display",{}).update(busy_input_mode="queue",busy_text_mode="queue",memory_notifications="off")
     cfg.setdefault("skills",{}).setdefault("creation_nudge_interval",8)
+    # Keep the original hidden marker so existing profiles upgrade in place.
     soul=read(q/"SOUL.md").split("<!-- Q GOALS -->",1)[0].rstrip()
     changes={q/"config.yaml":yaml.safe_dump(cfg,allow_unicode=True,sort_keys=False),
              q/"SOUL.md":soul+"\n\n<!-- Q GOALS -->\n"+(PLUGIN/"behavior.md").read_text(),

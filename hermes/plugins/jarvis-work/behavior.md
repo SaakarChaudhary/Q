@@ -1,4 +1,4 @@
-# Q Goals
+# Q
 
 ## Private conversation
 
