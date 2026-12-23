@@ -140,7 +140,7 @@ def host_actions(row,fields):
     quantity=row.get("details",{}).get("quantity") or {}
     if "web_form" in inputs and quantity.get("metric")=="applications":
         inputs["web_form"]+=["employer (exact saved candidate label)","title (exact job title)",
-            "resume (uploaded, only if authorized)","pdf_field (actual resume upload input name)",
+            "resume ("+planning.get("application_cv_source","uploaded")+", only if authorized)","pdf_field (actual resume upload input name)",
             "fields (JSON string including applicant email)",
             "expected (Application received — followed by the exact job title)",
             "verify_url (same as url for inline acknowledgement)"]

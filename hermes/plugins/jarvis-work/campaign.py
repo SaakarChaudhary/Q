@@ -76,8 +76,38 @@ def defaults(c):
     return saved
 
 
-def approved_cv(w):
-    """Bind a preview to the specific PDF supplied by the owner."""
+def vault_cv_request(w,ref=None):
+    """Local, opt-in application PDF service. Never pass PDF content to a chat tool."""
+    if not (w.ROOT/"jarvis-work/vault-enabled").is_file():return {"status":"none"}
+    request=dict(action="job_cv_status") if ref is None else dict(action="job_cv_read",binding=ref["binding"])
+    try:
+        with socket.socket(socket.AF_UNIX) as sock:
+            sock.settimeout(6)
+            sock.connect("/run/q-signin.sock")
+            sock.sendall(json.dumps(request).encode()+b"\n")
+            data=json.loads(sock.makefile("rb").readline(6800000 if ref else 2048))
+            if isinstance(data,dict):return data
+    except (OSError,ValueError):pass
+    return {"status":"unavailable"}
+
+
+def vault_cv_status(w):
+    data=vault_cv_request(w)
+    if data.get("status")!="ready":return {"status":"unavailable" if data.get("status")=="unavailable" else "none"}
+    if (not re.fullmatch(r"[A-Za-z0-9_ ().+-]{1,180}\.pdf",str(data.get("name","")),re.I)
+            or not all(re.fullmatch("[a-f0-9]{64}",str(data.get(k,""))) for k in ("binding","sha256"))
+            or type(data.get("expires"))!=int or data["expires"]<=time.time()):return {"status":"unavailable"}
+    return {k:data[k] for k in ("status","binding","name","sha256","expires")}
+
+
+def approved_cv(w,source="uploaded"):
+    """Bind a preview to a single source. Never substitute a different PDF."""
+    if source=="vault":
+        doc=vault_cv_status(w)
+        if doc.pop("status")!="ready":
+            raise ValueError("Open the saved PDF in Q Vault and select Use this CV for 24 hours.")
+        return dict(doc,source="vault")
+    if source!="uploaded":raise ValueError("Choose the original upload or an enabled Vault PDF.")
     upload=current_cv(w)
     if not upload:raise ValueError("No recent CV found in Q uploads")
     file=Path(upload["file"])
@@ -203,12 +233,12 @@ def setup(w,a):
     if not re.fullmatch(r"[a-z0-9][a-z0-9.+_-]+@gmail\.com",account):
         raise ValueError("Choose a connected Gmail address for job applications.")
     resume=w.clean(a.get("resume") or "uploaded",360)
-    note=a.get("message") or ("Please find my CV attached for your consideration." if resume=="uploaded"
+    note=a.get("message") or ("Please find my CV attached for your consideration." if resume in ("uploaded","vault")
                               else "Please find my CV below for your consideration.")
     profile={"account":account,"name":w.clean(a["name"],120),"resume":resume,"message":w.clean(note,640)}
-    if resume=="uploaded":
-        profile["cv_pdf"]=approved_cv(w)
-        resume=profile["cv_pdf"]["name"]
+    if resume in ("uploaded","vault"):
+        profile["cv_pdf"]=approved_cv(w,resume)
+        resume=("Q Vault · " if resume=="vault" else "")+profile["cv_pdf"]["name"]
     else:
         u=urlsplit(resume)
         if u.scheme!="https" or not u.hostname or u.username or u.password or any(x.isspace() for x in resume):
@@ -347,7 +377,7 @@ def deactivate(c):
 
 
 def activate(w,row,profile):
-    if profile.get("cv_pdf") and approved_cv(w)!=profile["cv_pdf"]:
+    if profile.get("cv_pdf") and approved_cv(w,profile["resume"])!=profile["cv_pdf"]:
         return "held",None,"The CV has changed. I held the search until you review the new version."
     now=int(time.time())
     with w.db() as c:
@@ -438,6 +468,8 @@ def handle(w,a,anchor):
             settings=json.loads(prior["payload"])["profile"]
             if settings.get("selection"):raise ValueError("Check the original shortlist before preparing a new preview.")
         return setup(w,settings)
+    if action=="job_status":
+        vault={k:v for k,v in vault_cv_status(w).items() if k in ("status","name","expires")}
     with w.db() as c:
         if action=="job_pause":
             deactivate(c)
@@ -460,7 +492,7 @@ def handle(w,a,anchor):
                 ORDER BY f.stamp DESC LIMIT 100""")]
             return dict(last_setup=dict(preview) if preview else None,tracked=tracked,
                         external_confirmations=external_receipts(c),
-                        uploaded_cv=current_cv(w),profile=json.loads(p["settings"]) if p else None,saved=defaults(c),cases=[dict(x) for x in cases],
+                        vault_cv=vault,uploaded_cv=current_cv(w),profile=json.loads(p["settings"]) if p else None,saved=defaults(c),cases=[dict(x) for x in cases],
                         registrations=[dict(x) for x in registrations],reply_signals=[dict(s) for s in signals])
         if not p:
             raise ValueError("Ask once for a mailbox, job criteria and approved application details, then use job_profile.")
@@ -1007,9 +1039,24 @@ def enroll(w,candidate,post,profile):
             c.execute("UPDATE job_registrations SET state=? WHERE id=? AND state='pending'",(outcome,ident))
 
 
+def cv_still_enabled(w,ref):
+    if not ref or ref.get("source")!="vault":return True
+    current=vault_cv_status(w)
+    return current["status"]=="ready" and all(current[k]==ref[k] for k in ("binding","sha256","expires","name"))
+
+
 def cv_bytes(w,ref):
     """Reopen only the document displayed in the owner's approval."""
     import hashlib
+    if ref.get("source")=="vault":
+        if ref.get("expires",0)<=time.time():raise ValueError("Vault CV expired")
+        result=vault_cv_request(w,ref)
+        if result.get("status")!="ready" or any(result.get(k)!=ref[k] for k in ("binding","name","sha256","expires")):
+            raise ValueError("Vault CV changed or access ended")
+        content=base64.b64decode(result.get("pdf",""),validate=True)
+        if not 40<=len(content)<=5000000 or not content.startswith(b"%PDF-") or hashlib.sha256(content).hexdigest()!=ref["sha256"]:
+            raise ValueError("Vault CV did not match the preview")
+        return content
     folder=w.home("q")/"cache/documents"
     path=folder/ref["name"]
     if (path.parent!=folder or path.is_symlink() or not path.is_file() or path.suffix.lower()!=".pdf"
@@ -1020,7 +1067,24 @@ def cv_bytes(w,ref):
     return content
 
 
-def application_context(w):
+def requested_source(goal):
+    """A Vault-only request must never silently attach a recent upload."""
+    if re.search(r"(?i)\bresume\s*=\s*uploaded\b",goal):return "uploaded"
+    if re.search(r"(?i)\b(?:Q )?Vault\b",goal):return "vault"
+    return "uploaded"
+
+
+def check_requested_document(goal,ref):
+    source=requested_source(goal)
+    if source!=ref.get("source","uploaded"):raise ValueError("Review the selected CV source.")
+    names=re.findall(r"(?i)(?<![\w.-])[\w.-]+\.pdf\b",goal)
+    actual=ref["name"].casefold()
+    if source=="uploaded":actual=re.sub(r"^doc_[a-f0-9]{3,64}_","",actual)
+    if names and {actual}!={name.casefold() for name in names}:
+        raise ValueError("The selected PDF does not match the named résumé.")
+
+
+def application_context(w,source="uploaded",goal=""):
     """Private matching evidence, never authority to attach an upload or open the Vault."""
     import subprocess
     import sys
@@ -1033,7 +1097,8 @@ def application_context(w):
     parser=w.ROOT/"venvs/q-office-v1/bin/python"
     if not parser.is_file():parser=sys.executable
     try:
-        document=approved_cv(w)
+        document=approved_cv(w,source)
+        if goal:check_requested_document(goal,document)
         data=cv_bytes(w,document)
         code="""import io,sys,resource
 resource.setrlimit(resource.RLIMIT_CPU,(5,5))
@@ -1054,7 +1119,7 @@ for page in list(reader.pages)[:4]:
                          r"built|created|implemented|deployed|maintained|developed|led|managed|automated|"
                          r"reduced|delivered|improved|optimized|migrated|trained|20[0-9]{2})\b",line):
                 lines.append(line)
-        if lines:result.update(cv_source="Earlier owner upload in Q chat. Vault file identity unverified.",
+        if lines:result.update(cv_source="Owner-selected Vault PDF" if source=="vault" else "Earlier owner upload in Q chat. Vault file identity unverified.",
                                matching_evidence=" ".join(lines)[:2800])
     except (ValueError,OSError,subprocess.SubprocessError):
         pass
@@ -1197,6 +1262,7 @@ def wait_for_connection(w,c,row,step,now):
 
 def submit(w,row,payload):
     def authorized():
+        if not cv_still_enabled(w,payload.get("document")):return False
         with w.db() as c:
             return bool(live(c,row["task"],time.time()) and c.execute("""SELECT 1 FROM approvals
                 WHERE id=? AND state='sending' AND expires>? AND revision=?""",

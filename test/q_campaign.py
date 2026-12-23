@@ -21,6 +21,38 @@ def exercise(tmp):
         with w.db() as c:
             assert w.operations.confirm(w,c,"q",res["show_exactly"],"99","approve")
         w.operations.process(w)
+    # A named upload and an owner-selected Vault PDF are different sources.
+    import hashlib
+    fixture=b"%PDF-1.5"+b"sample"*20
+    meta=dict(name="Saved.pdf",binding="a"*64,sha256=hashlib.sha256(fixture).hexdigest(),expires=now[0]+600)
+    def receive_pdf(w,ref=None):
+        return dict(status="ready",**meta,**({"pdf":base64.b64encode(fixture).decode()} if ref else {}))
+    with patch.object(w.campaign,"vault_cv_request",side_effect=receive_pdf),patch.object(w.campaign,"current_cv",side_effect=AssertionError):
+        ref=w.campaign.approved_cv(w,"vault")
+        assert ref["source"]=="vault" and "pdf" not in ref
+        assert w.campaign.cv_bytes(w,ref)==fixture and w.campaign.cv_still_enabled(w,ref)
+        for changed in (dict(ref,sha256="b"*64),dict(ref,binding="b"*64),dict(ref,name="Another.pdf"),dict(ref,expires=now[0]-1)):
+            try:w.campaign.cv_bytes(w,changed)
+            except ValueError:pass
+            else:raise AssertionError("Wrong grant accepted")
+    with patch.object(w.campaign,"vault_cv_request",return_value={"status":"none"}),patch.object(w.campaign,"current_cv",side_effect=AssertionError):
+        try:w.campaign.cv_bytes(w,ref)
+        except ValueError:pass
+        else:raise AssertionError("Revoked CV allowed")
+        assert not w.campaign.cv_still_enabled(w,ref)
+        try:w.campaign.approved_cv(w,"vault")
+        except ValueError:pass
+        else:raise AssertionError("Substitution allowed")
+    print("PASS Vault PDF is bound to the selected file, expiry and authorization with no upload fallback")
+    w.campaign.check_requested_document("Attach the CV from Vault",ref)
+    w.campaign.check_requested_document("Use Approved.pdf (resume=uploaded), no Vault needed",dict(name="doc_abc_Approved.pdf"))
+    for goal,wrong in (("Only attach my Vault CV",dict(name="Alternate.pdf")),
+                       ("Only attach Named.pdf",dict(name="Other.pdf")),
+                       ("Use resume=uploaded",ref)):
+        try:w.campaign.check_requested_document(goal,wrong)
+        except ValueError:pass
+        else:raise AssertionError("CV source or filename silently changed")
+    print("PASS Named upload, updated authorization and Vault-only instructions stay distinct")
     tenant='https://acme.wd3.myworkdayjobs.com'
     mail=Mock()
     def notice(name,body):

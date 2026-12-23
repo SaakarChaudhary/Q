@@ -145,14 +145,14 @@ def stage(w,origin,a,*,job=None):
         elif kind=="email":
             require(r"[\w.+-]+@[\w.-]+\.\w+",payload["to"])
             if "resume" in a:
-                if a["resume"]!="uploaded":
+                if a["resume"] not in ("uploaded","vault"):
                     raise ValueError("Use resume=uploaded for the CV from this chat.")
-                payload["cv_pdf"]=w.campaign.approved_cv(w)
+                payload["cv_pdf"]=w.campaign.approved_cv(w,a["resume"])
         elif kind=="web_form":
             spec=w.site.validate(payload)
             site=w.site.origin(payload["url"])
             if a.get("resume") is not None or a.get("pdf_field") is not None:
-                if not job or a.get("resume")!="uploaded" or not w.goals.get(c,job["id"]):
+                if not job or a.get("resume") not in ("uploaded","vault") or not w.goals.get(c,job["id"]):
                     raise ValueError("Choose an application from the current list.")
                 field=require(r"[A-Za-z][A-Za-z0-9_.\[\]-]{0,79}",a.get("pdf_field"))
                 if not w.campaign.resume_field([{"name":field,"multiple":False}]) or field in spec["values"]:
@@ -164,7 +164,9 @@ def stage(w,origin,a,*,job=None):
                 if (payload["expected"]!="Application received — "+title or
                         not re.search(r"(?i)/(?:apply|applications?|submit-application)(?:/|$)",payload["post"])):
                     raise ValueError("Check the employer application and exact confirmation.")
-                payload.update(cv_pdf=w.campaign.approved_cv(w),pdf_field=field,title=title,account=accounts[0])
+                ref=w.campaign.approved_cv(w,a["resume"])
+                w.campaign.check_requested_document(job["goal"],ref)
+                payload.update(cv_pdf=ref,pdf_field=field,title=title,account=accounts[0])
             else:
                 try:
                     w.site.read_state(w.ROOT,site)
@@ -246,7 +248,8 @@ def stage(w,origin,a,*,job=None):
         ref=uuid.uuid4().hex
         values="\n".join(k.replace("_"," ").title()+" · "+str(v) for k,v in payload.items() if k not in ("action","cv_pdf"))
         if "cv_pdf" in payload:
-            values+="\nAttached CV · "+payload["cv_pdf"]["name"]
+            attachment=("Q Vault · " if payload["cv_pdf"].get("source")=="vault" else "")+payload["cv_pdf"]["name"]
+            values+="\nAttached CV · "+attachment
         label={"web_form":"Submit the exact fields below to this site and check the receipt page?","create_event":"Add this event to your primary calendar without inviting anyone?","peer":"Allow scheduling proposals only. No automatic replies.",
                "move_event":"Move this calendar event and notify attendees."}.get(kind,"Send this "+kind+"?")
         expires=now+900
@@ -261,7 +264,7 @@ def stage(w,origin,a,*,job=None):
             if payload.get("source"):
                 value+="\nSource: "+payload["source"]
             if payload.get("cv_pdf"):
-                value+="\n\nAttached: "+payload["cv_pdf"]["name"]
+                value+="\n\nAttached: "+attachment
             preview=w.clean(f"{value}\n\nReady to send?",1800)
             if c.execute("SELECT 1 FROM approvals WHERE preview=?",(preview,)).fetchone():
                 preview=w.clean(f"{value}\n\nDraft {ref[:8]} · Ready to send?",1800)
@@ -315,6 +318,7 @@ def execute(w,row,*,verify_ref=None):
         spec=dict(w.site.validate(fields),generation=session["generation"])
         if a.get("cv_pdf"):
             def authorized():
+                if not w.campaign.cv_still_enabled(w,a["cv_pdf"]):return False
                 with w.db(readonly=True) as c:
                     return bool(c.execute("""SELECT 1 FROM approvals a JOIN work w
                         ON w.id=a.task AND w.revision=a.revision JOIN goal_attempts t ON t.approval=a.id
