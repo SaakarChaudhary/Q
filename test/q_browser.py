@@ -141,6 +141,21 @@ with tempfile.TemporaryDirectory() as d:
     assert check=={"gate":"signup_consent"}
     print("PASS Workday consent detection returns only the gate with no cookies, credentials or writes")
 
+    probe=dict(url=employer+"/jobs/job/role_AP-12345/apply/autofillWithResume",public=True,account_check=True)
+    def delayed(html):
+        def transport(origin,req,body):
+            assert origin==employer and req["method"]=="GET" and not body and "cookie" not in req["headers"]
+            return reply(html)
+        return site.run(root,probe,transport)
+    assert delayed("""<h1>Careers</h1><script>
+        setTimeout(()=>document.body.innerHTML='<input type=password>',900)
+        </script>""")=={"gate":"sign_in"}
+    assert delayed("""<input type=password><input type=password><button>Create Account</button>
+        <script>setTimeout(()=>document.body.insertAdjacentHTML('beforeend',
+        '<label><input type=checkbox>I consent to recruitment</label>'),850)</script>""")=={"gate":"signup_consent"}
+    assert delayed("<h1>Careers</h1>")=={"gate":"unknown"}
+    print("PASS A delayed Workday login or consent control wins over early page text, and empty shells stay unknown")
+
     outages=[]
     def offline(origin,req,body):
         outages.append(req["method"])

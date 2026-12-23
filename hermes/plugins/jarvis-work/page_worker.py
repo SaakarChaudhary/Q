@@ -366,6 +366,30 @@ def workday_gate(page,site):
     return "signup"
 
 
+def account_screen(page,site,url):
+    """Wait through a dynamic Workday shell without entering or submitting data."""
+    page.goto(url,wait_until="domcontentloaded",timeout=16000)
+    deadline=time.monotonic()+3
+    previous=None
+    since=time.monotonic()
+    while True:
+        try:
+            check_page(page,site)
+            current="unknown"
+        except Pause as pause:
+            if str(pause)!="login":raise
+            current=workday_gate(page,site)
+        now=time.monotonic()
+        if current in ("challenge","verification","signup_consent","unavailable"):return current
+        if current!=previous:
+            since=now
+            previous=current
+        # A password field can render ahead of consent controls.
+        if current!="unknown" and now-since>=1.1:return current
+        if now>=deadline:return "unknown"
+        page.wait_for_timeout(150)
+
+
 def main(spec):
     with sync_playwright() as pw:
         browser=pw.chromium.launch(headless=True,args=["--disable-background-networking"])
@@ -403,12 +427,7 @@ def main(spec):
             open_page(history,site,spec["verify_url"])
             wait_for_status(history,spec,before=True)
         if spec.get("account_check") and spec.get("public") and not spec.get("post") and site.endswith(".myworkdayjobs.com"):
-            try:
-                open_page(page,site,spec["url"])
-                gate="no_login_observed"
-            except Pause as pause:
-                if str(pause)!="login":raise
-                gate=workday_gate(page,site)
+            gate=account_screen(page,site,spec["url"])
             print(json.dumps({"result":{"gate":gate}}),flush=True)
             browser.close()
             return
