@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/Q.svg" width="100%" alt="Q. Pick up where the chat left off.">
+  <img src="docs/Q.svg" width="144" height="144" alt="Q">
 </p>
 
 <p align="center">

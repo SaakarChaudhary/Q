@@ -1,56 +1,5 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="368" viewBox="0 0 1280 368" role="img" aria-labelledby="title desc">
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512" role="img" aria-labelledby="title">
   <title id="title">Q</title>
-  <desc id="desc">Pick up where the chat left off. A single illuminated path connects a conversation, saved progress and a confirmed result.</desc>
-  <defs>
-    <linearGradient id="night" x2="1" y2="0.25">
-      <stop stop-color="#0a1021"/><stop offset="1" stop-color="#111832"/>
-    </linearGradient>
-    <radialGradient id="halo">
-      <stop stop-color="#205977" stop-opacity=".6"/><stop offset="1" stop-color="#102444" stop-opacity="0"/>
-    </radialGradient>
-    <linearGradient id="track" x1="0" y1="0.8" x2="1" y2="0">
-      <stop stop-color="#679cff"/><stop offset=".55" stop-color="#75ecdd"/><stop offset="1" stop-color="#c4ffaa"/>
-    </linearGradient>
-    <pattern id="grid" width="32" height="32" patternUnits="userSpaceOnUse">
-      <circle cx="3" cy="3" r="1.1" fill="#aacdf4" opacity=".19"/>
-    </pattern>
-    <path id="route" d="M668 266H734C837 266 800 180 896 180H962C1060 180 1008 94 1116 94H1320"/>
-  </defs>
-  <rect width="1280" height="368" rx="24" fill="url(#night)"/>
-  <ellipse cx="959" cy="169" rx="500" ry="348" fill="url(#halo)"/>
-  <rect x="655" width="625" height="368" rx="24" fill="url(#grid)"/>
-  <g fill="none" stroke="#6b92bb" stroke-linecap="round" opacity=".28" stroke-width="2">
-    <path d="M634 130H681C777 130 757 180 824 180H928M930 180H1040C1100 180 1087 253 1163 253H1280"/>
-    <path stroke-dasharray="3 9" d="M610 338H843C918 338 898 180 931 180S957 28 1042 28H1276"/>
-    <path d="M852 0V27C852 103 931 78 931 180S1008 245 1008 324V368"/>
-    <circle cx="662" cy="130" r="6" fill="#a2c9ff"/><circle cx="1181" cy="253" r="6" fill="#a2c9ff"/>
-  </g>
-  <g font-family="Helvetica Neue,Arial,sans-serif">
-    <g fill="none" stroke="#8ef4d8" stroke-width="26">
-      <circle cx="152" cy="178" r="78"/>
-      <path d="M166 196l70 70" stroke-linecap="round"/>
-    </g>
-    <text x="293" y="123" fill="#84e6d4" font-size="17" font-weight="bold" letter-spacing="2.5">TELEGRAM / HERMES AGENT</text>
-    <text x="291" y="190" fill="#f6f9ff" font-size="51" font-weight="700" letter-spacing="-1.7">Pick up where</text>
-    <text x="291" y="248" fill="#f6f9ff" font-size="51" font-weight="700" letter-spacing="-1.7">the chat left off.</text>
-  </g>
-  <g fill="none" stroke="url(#track)">
-    <use href="#route" opacity=".08" stroke-width="26"/>
-    <use href="#route" opacity=".14" stroke-width="12"/>
-    <use href="#route" stroke-width="4"/>
-  </g>
-  <g fill="#0e2035" stroke-width="3">
-    <circle cx="734" cy="266" r="43" stroke="#86bcff"/>
-    <circle cx="931" cy="180" r="43" stroke="#76ecdd"/>
-    <circle cx="1116" cy="94" r="57" stroke="#c4ffaa" opacity=".18"/>
-    <circle cx="1116" cy="94" r="44" fill="#bcf5ac" stroke="#d5ffc3"/>
-  </g>
-  <g stroke-linejoin="round" stroke-linecap="round" fill="none">
-    <path stroke="#a7cdff" stroke-width="4" d="M722 250h24q8 0 8 8v13q0 8-8 8h-14l-13 9v-10q-5-1-5-7v-13q0-8 8-8zm3 11h18m-18 8h10"/>
-    <g stroke="#7eeddd" stroke-width="3.6">
-      <ellipse cx="931" cy="167" rx="18" ry="7"/>
-      <path d="M913 167v26a18 7 0 0 0 36 0v-26m-36 13a18 7 0 0 0 36 0"/>
-    </g>
-    <path stroke="#0b2530" stroke-width="7" d="M1097 93l12 13 25-26"/>
-  </g>
+  <rect x="1" y="1" width="510" height="510" rx="114" fill="#000" stroke="#37374a" stroke-width="2"/>
+  <path fill="#f6f2ff" fill-rule="evenodd" d="M246.521,95.895C256.958,96.087 307.456,91.076 349.382,136.611C374.374,163.754 386.68,201.376 385.656,238.501C383.374,321.261 329.109,352.454 324.843,355.791C324.246,356.257 323.986,356.938 330.911,363.052C375.83,402.709 409.607,373.904 410.448,373.398C418.143,368.773 404.366,402.443 371.557,412.679C314.658,430.43 281.866,373.737 277.487,374.375C93.003,401.263 61.831,112.879 246.521,95.895ZM318.946,264.552C327.537,168.577 296.896,112.185 248.541,115.843C164.111,122.23 165.058,377.433 264.641,357.83C268.775,357.016 248.101,333.031 232.37,326.845C221.059,322.397 196.373,328.984 210.837,318.985C258.849,285.794 297.384,331.805 299.397,330.358C309.732,322.926 318.09,269.976 318.946,264.552Z"/>
 </svg>
