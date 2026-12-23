@@ -333,7 +333,11 @@ def fallback_search(args,result,search,independent=None):
     from concurrent.futures import ThreadPoolExecutor,wait
     from urllib.parse import urlsplit,parse_qsl
     pool=ThreadPoolExecutor(max_workers=2)
-    calls=[pool.submit(search,"!yh "+query,limit=cap),pool.submit(independent,query,limit=cap)]
+    # Hermes scopes provider configuration to the active profile. A bare pool
+    # loses that context. Each concurrent call needs its own copy.
+    from contextvars import copy_context
+    calls=[pool.submit(copy_context().run,fn,term,limit=cap)
+           for fn,term in ((search,"!yh "+query),(independent,query))]
     done,_=wait(calls,timeout=4)
     pool.shutdown(wait=False,cancel_futures=True)
     groups=[]

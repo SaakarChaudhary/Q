@@ -132,19 +132,19 @@ def read(w,key,now):
         return key,"unavailable",[]
 
 
-def refresh(w,now):
+def refresh(w,now,limit=9):
     with w.db() as c:
         c.execute("DELETE FROM public_boards WHERE seen<?",(now-30*86400,))
         c.execute("DELETE FROM public_roles WHERE expires<=?",(now,))
         c.execute("DELETE FROM public_role_details WHERE checked<=?",(now-86400,))
         batch=list(map(tuple,c.execute("""SELECT provider,tenant FROM public_boards WHERE due<=?
-             ORDER BY checked,seen DESC,tenant LIMIT 9""",(now,))))
+             ORDER BY checked,seen DESC,tenant LIMIT ?""",(now,limit))))
         c.executemany("UPDATE public_boards SET due=? WHERE provider=? AND tenant=?",
                       [(now+90,*key) for key in batch])
     if not batch:return
     with ThreadPoolExecutor(max_workers=3) as pool:
         for key,state,rows in pool.map(lambda k:read(w,k,now),batch):
-            delay={"denied":86400,"limited":7200,"unavailable":900,"invalid":7200}.get(state,TTL)
+            delay={"denied":86400,"limited":7200,"unavailable":900,"invalid":7200}.get(state,TTL-300)
             with w.db() as c:
                 if not c.execute("""UPDATE public_boards SET state=?,checked=?,due=?
                     WHERE provider=? AND tenant=? AND due=?""",(state,now,now+delay,*key,now+90)).rowcount:
@@ -329,13 +329,15 @@ def prefetch(w,*,now=None):
            AND w.status='waiting' AND w.due>? AND w.expires>? AND g.metric='applications'
            AND g.automatic=1 AND g.passes>0 AND NOT EXISTS(SELECT 1 FROM displayed_lists WHERE task=w.id)
            AND (b.checked IS NULL OR b.revision!=w.revision OR b.checked<=?)
-           AND EXISTS(SELECT 1 FROM public_roles WHERE expires>?)
+           AND (EXISTS(SELECT 1 FROM public_roles WHERE expires>?) OR EXISTS(SELECT 1 FROM public_boards WHERE due<=?))
            AND (SELECT count(*) FROM goal_items i WHERE i.task=w.id
                 AND i.stage IN ('confirmed','uncertain','submitted','sending'))<g.target
            ORDER BY coalesce(b.checked,0),w.due LIMIT 1""",
-           (w.owner(),now+60,now+60,now-90,now)).fetchone()
+           (w.owner(),now+60,now+60,now-90,now,now)).fetchone()
         if not row:return 0
         c.execute("INSERT OR REPLACE INTO board_scans VALUES(?,?,?)",(row["id"],row["revision"],now))
+    # Recover empty inventories and spread larger refreshes across idle ticks.
+    refresh(w,now,limit=3)
     _,ranked=ranked_roles(w,row["title"]+" "+row["goal"],now)
     with w.db(readonly=True) as c:
         if not c.execute("""SELECT 1 FROM work WHERE id=? AND revision=? AND status='waiting'

@@ -99,6 +99,20 @@ with tempfile.TemporaryDirectory() as d, patch.object(Path,"home",return_value=P
     assert json.loads(w.execution.fallback_search({"query":"public data vacancies"},empty,a,b))["success"]
     print("PASS Empty results trigger independent providers, isolated failures and duplicate filtering without replaying sensitive queries")
 
+    from contextvars import ContextVar
+    profile=ContextVar("current_search_profile",default="other")
+    def scoped(query,limit):
+        assert profile.get()=="q"
+        profile.set("provider-local")
+        return {"success":True,"data":{"web":[{"url":gh if query.startswith("!yh") else lv}]}}
+    token=profile.set("q")
+    try:
+        scoped_result=w.execution.fallback_search({"query":"public engineering jobs"},empty,scoped,scoped)
+        assert scoped_result and len(json.loads(scoped_result)["data"]["web"])==2
+        assert profile.get()=="q"
+    finally:profile.reset(token)
+    print("PASS Both backup providers retain the active profile and isolate worker-local changes")
+
     # Exercise a larger catalog than the first page, with a distant pay match.
     task=w.create("q",dict(source_id="board-rotation",title="Find five",instructions="Data engineers in Example City",
         target=5,metric="applications",parallel=True,at=w.datetime.fromtimestamp(now+2400,w.timezone.utc).isoformat()),"777","92")["id"]
@@ -151,3 +165,21 @@ with tempfile.TemporaryDirectory() as d, patch.object(Path,"home",return_value=P
         assert limited.call_count==1
         assert not w.discovery.search(w,"Data engineer",now=now+892)["leads"]
     print("PASS One rate limit pauses detail reads on the affected board across openings")
+
+    # A feed can expire between hourly passes. Refill even an empty cache
+    # without waiting for the next foreground search or consuming a goal pass.
+    with w.db() as c:
+        c.execute("UPDATE public_roles SET expires=?",(now+895,))
+        c.execute("UPDATE public_boards SET due=? WHERE provider='lever'",(now+896,))
+    with patch.object(w.site,"request",side_effect=transport) as probe:
+        w.discovery.prefetch(w,now=now+900)
+        probe.assert_not_called()
+        second=w.create("q",dict(source_id="refill",title="Find five openings",instructions="Remote India data analytics roles",
+            target=5,metric="applications",parallel=True,at=w.datetime.fromtimestamp(now+2600,w.timezone.utc).isoformat()),"777","93")["id"]
+        with w.db() as c:c.execute("UPDATE goals SET passes=1 WHERE task=?",(second,))
+        w.discovery.prefetch(w,now=now+910)
+        with w.db(readonly=True) as c:
+            assert c.execute("SELECT count(*) FROM public_roles WHERE expires>?",(now+910,)).fetchone()[0]==1
+            assert c.execute("SELECT passes FROM goals WHERE task=?",(second,)).fetchone()[0]==1
+        assert probe.call_count and all(a.args[0]=="https://api.lever.co" for a in probe.call_args_list)
+    print("PASS Idle search refreshes expired feeds only for a live goal and respects provider holds")
