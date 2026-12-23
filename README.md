@@ -2,6 +2,8 @@
   <img src="docs/Q.svg" width="144" height="144" alt="Q">
 </p>
 
+<p align="center"><strong>Your personal assistant on Telegram.</strong></p>
+
 <p align="center">
   <a href="https://github.com/SaakarChaudhary/Q/actions/workflows/checks.yml"><img alt="Offline checks" src="https://github.com/SaakarChaudhary/Q/actions/workflows/checks.yml/badge.svg?branch=main"></a>
   <a href="LICENSE"><img alt="MIT license" src="https://img.shields.io/badge/license-MIT-92e7c9?style=flat"></a>
@@ -10,24 +12,45 @@
 </p>
 
 <p align="center">
-  <a href="#try-it-offline">Try the demo</a> ·
+  <a href="#what-can-q-do">What Q can do</a> ·
+  <a href="#try-it-offline">Offline demo</a> ·
   <a href="docs/INSTALL.md">Install</a> ·
   <a href="docs/ARCHITECTURE.md">How it works</a> ·
   <a href="SECURITY.md">Security</a> ·
   <a href="CONTRIBUTING.md">Contribute</a>
 </p>
 
-**Q** is an independent [Hermes Agent](https://github.com/NousResearch/hermes-agent) extension that keeps track of unfinished work in your private Telegram chat. It remembers which message started a task, when to check back, and what evidence would show the work is done.
-
 I've always wanted a Q of my own. So I started building one.
 
 The ambition is to make Q as capable as possible, while keeping it effortless to talk to.
 
-It's open source. Make it yours, break things, build things, and contribute back.
+## What can Q do?
+
+**Plan your day.** Get a morning rundown of your meetings, deadlines and loose ends. If the afternoon fills up, ask Q what can wait.
+
+**Catch up on email.** Find the messages that need a reply, get the short version of a long thread, and review a draft before it goes out.
+
+**Do the legwork.** Give Q a budget and a few things you care about. It can research options, compare the trade-offs and show you the sources behind its recommendation.
+
+**Keep an eye on things.** Ask Q to watch a careers page for roles that fit your criteria, or to put together a weekly reading list. Choose a regular update or a heads-up only when something changes.
+
+**Follow through.** Set a reminder, check whether someone replied, or pick up an earlier conversation by replying to the original message. You can have several things going at once.
+
+You decide which accounts to connect. Email and calendar features need [Google setup](docs/INSTALL.md#optional-services). Q can work with reminders and local tasks without access to either.
+
+## Make Q yours
+
+Q runs on [Hermes Agent](https://github.com/NousResearch/hermes-agent). You host it, choose the model and connect your own Telegram bot. Live use requires a Linux host with systemd user services.
+
+[Set up Q](docs/INSTALL.md) · [Connect your tools](docs/INSTALL.md#optional-services) · [Review permissions](SECURITY.md)
+
+Q keeps task history in a local SQLite database. Your model provider may receive relevant parts of a conversation when Q answers. Read [how Q handles your data](docs/ARCHITECTURE.md) before connecting accounts.
+
+This is a **developer preview**. The private Vault service, mobile app, hosted database and messaging bridges are outside this release. Some sign-ins and online forms still need you to step in.
 
 ## Try it offline
 
-You need **Python 3.11+** on macOS or Linux. The demo runs in a temporary directory and blocks socket connections. You can try it without an API key, a Telegram bot or a Hermes installation.
+On macOS or Linux with **Python 3.11+**, you can run a [small demo](examples/demo.py) without setting up Hermes, Telegram or an API key.
 
 ```sh
 git clone https://github.com/SaakarChaudhary/Q.git
@@ -35,57 +58,14 @@ cd Q
 python3 -B examples/demo.py
 ```
 
-```text
-Created: Compare two suppliers - waiting
-After reload: same goal, no duplicate
-Stopped. No messages sent.
-```
-
-[Read the demo](examples/demo.py) to see Q reopen the same task after a restart. If you downloaded a ZIP, unpack it and run the last command from the folder containing `examples/`.
-
-## What happens when plans change?
-
-| In the chat | What Q keeps track of |
-| --- | --- |
-| You reply to an old message. | The original task and its revision, even if a newer conversation is active. |
-| You repeat a request. | The existing goal, so a retry can reuse it without creating a second schedule. |
-| You change a deadline. | The revised time and which earlier work is now out of date. |
-| One source is unavailable. | The unresolved item and the remaining work that can proceed independently. |
-| A send times out. | The uncertain outcome. Q checks for a receipt before another attempt. |
-| You ask what’s still open. | Active goals, confirmed progress, pending decisions and scheduled routines. |
-
-### Under the hood
-
-```mermaid
-flowchart LR
-    A[Telegram reply] --> B[Match task and revision]
-    B --> C[(SQLite)]
-    C --> D[Worker]
-    D --> E{Outcome}
-    E -->|Needs input| F[Ask in chat]
-    E -->|Uncertain| G[Check for a receipt]
-    E -->|Confirmed| H[Record result]
-    F --> C
-    G --> C
-    H --> C
-```
-
-The gateway handles conversation and quick reads. Two user timers handle due work and delivery. A local SQLite database holds the task history. An optional local encoder helps match related questions. The model provider can receive selected context. See [architecture and evidence](docs/ARCHITECTURE.md) for storage and retention details.
-
-## Connect your own bot
-
-Live use requires a **Linux host with systemd user services**, a compatible Hermes installation, a model provider and your own private Telegram bot. The installer uses the profile name `q` and the internal plugin name `jarvis-work`. The default time zone is Asia/Kolkata.
-
-1. [Rehearse the installation](docs/INSTALL.md#rehearse-the-installation) in a temporary home.
-2. [Install for one owner](docs/INSTALL.md#install-for-one-owner) and check access with a harmless reminder.
-3. Enable [optional integrations](docs/INSTALL.md#optional-services) individually. Review [permissions and security](SECURITY.md) before connecting real accounts.
-
-> [!IMPORTANT]
-> This is a **developer preview**. The private Vault service, mobile app, hosted database, messaging bridges and personal schedules are excluded. Some actions require compatible services you supply. Sign-ins, declarations and complex forms can still require a person. The offline checks use synthetic data and cannot demonstrate live provider compatibility.
+The demo creates a temporary task and reloads it. It sends no messages. To chat with Q, follow the [installation guide](docs/INSTALL.md).
 
 ## Verify before connecting accounts
 
-Run the same core checks as [GitHub Actions](.github/workflows/checks.yml).
+<details>
+<summary>Run the offline checks and rehearse the installation</summary>
+
+These are the same checks that run in [GitHub Actions](.github/workflows/checks.yml).
 
 ```sh
 python3 -m venv .venv
@@ -97,11 +77,13 @@ python3 -m venv .venv
 
 The installer tests cover reproducible archives, repeated installation, rollback, conflicting owners and symlink handling.
 
+</details>
+
 ## Contributing
 
-If you build something for your own setup that others might use, [send a pull request](CONTRIBUTING.md). Still thinking it through? [Share the idea](https://github.com/SaakarChaudhary/Q/issues/new).
+It's open source. Make it yours, break things, build things, and contribute back.
 
-Found a case where Q loses the thread or repeats a task? [Open an issue](https://github.com/SaakarChaudhary/Q/issues) with the smallest conversation that reproduces it, using made-up names and data. Please keep real chat logs, tokens and personal files private.
+If you’ve connected a tool you use every day or taught Q a useful routine, [send a pull request](CONTRIBUTING.md). Ideas and bug reports are welcome in [Issues](https://github.com/SaakarChaudhary/Q/issues). Please use made-up data and keep personal details out of public posts.
 
 [Contributing](CONTRIBUTING.md) · [Report a vulnerability privately](SECURITY.md) · [Third-party software](THIRD_PARTY.md)
 
