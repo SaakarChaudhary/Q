@@ -19,21 +19,11 @@
 
 **Q** is an independent [Hermes Agent](https://github.com/NousResearch/hermes-agent) extension that keeps track of unfinished work in your private Telegram chat. It remembers which message started a task, when to check back, and what evidence would show the work is done.
 
-The idea is to see how much Q can take on while keeping the conversation this short.
+I've always wanted a Q of my own. So I started building one.
 
-> **You** Can I make the 6:10?
->
-> **Q** If you run. The 6:25 gets you there four minutes later.
+The ambition is to make Q as capable as possible, while keeping it effortless to talk to.
 
-## Fifteen messages later, just reply
-
-The conversation moves on. The worker restarts. You reply to that train message.
-
-> **You** How long did I have to change platforms on the first one?
->
-> **Q** Three minutes. Two platforms over.
-
-This example illustrates how replies work. The [thread tests](test/q_threads.py) cover replies to the first and last of fifteen messages arriving while Q is busy.
+It's open source. Make it yours, break things, build things, and contribute back.
 
 ## Try it offline
 
@@ -114,7 +104,5 @@ If you build something for your own setup that others might use, [send a pull re
 Found a case where Q loses the thread or repeats a task? [Open an issue](https://github.com/SaakarChaudhary/Q/issues) with the smallest conversation that reproduces it, using made-up names and data. Please keep real chat logs, tokens and personal files private.
 
 [Contributing](CONTRIBUTING.md) · [Report a vulnerability privately](SECURITY.md) · [Third-party software](THIRD_PARTY.md)
-
-*With a nod to Q Branch.*
 
 **MIT licensed** · Copyright © 2026 [SaakarChaudhary](https://github.com/SaakarChaudhary) · [License text](LICENSE)
