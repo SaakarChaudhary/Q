@@ -377,13 +377,18 @@ def reserve(c,row,now):
     payload=json.loads(row["payload"])
     task=g["task"]
     employer=identity(payload.get("employer",""))
-    if (payload["action"]!="email" and not (payload["action"]=="job_portal" and payload.get("campaign")==row["id"])) or g["metric"]=="research":
+    upload=payload["action"]=="web_form" and payload.get("cv_pdf") and g["metric"]=="applications"
+    if (not upload and payload["action"]!="email" and not (payload["action"]=="job_portal" and payload.get("campaign")==row["id"])) or g["metric"]=="research":
         return False
     item=c.execute("SELECT * FROM goal_items WHERE task=? AND identity=?",(task,employer)).fetchone()
     active=c.execute("""SELECT 1 FROM work WHERE id=? AND status IN ('waiting','running')
                      AND revision=? AND expires>?""",(task,row["revision"],now)).fetchone()
     used=committed(c,task)
     if not active or used>=g["target"] or not item or item["stage"]!="candidate":
+        return False
+    if upload and (payload.get("source")!=item["source"] or not row["mid"] or not c.execute(
+            "INSERT OR IGNORE INTO job_writes VALUES(?,?,?,?,?,?)",
+            (row["id"],task,employer,item["source"],now,"web_form")).rowcount):
         return False
     if not c.execute("INSERT OR IGNORE INTO goal_attempts VALUES(?,?,?,'sending',?)",
                      (task,employer,row["id"],now)).rowcount:
@@ -399,7 +404,7 @@ def settle(c,w,row,state,ref,now):
     task=attempt["task"]
     g=get(c,task)
     step="uncertain"
-    portal=json.loads(row["payload"])["action"]=="job_portal"
+    portal=json.loads(row["payload"])["action"] in ("job_portal","web_form")
     if state=="held" and portal:
         step="review"
     if state=="verified" and ref:

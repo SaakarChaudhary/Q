@@ -1,5 +1,6 @@
 """Owner approvals for single-use provider actions. An interrupted write never replays."""
 import json
+import base64
 import re
 import sqlite3
 import time
@@ -148,13 +149,28 @@ def stage(w,origin,a,*,job=None):
                     raise ValueError("Use resume=uploaded for the CV from this chat.")
                 payload["cv_pdf"]=w.campaign.approved_cv(w)
         elif kind=="web_form":
-            w.site.validate(payload)
+            spec=w.site.validate(payload)
             site=w.site.origin(payload["url"])
-            try:
-                w.site.read_state(w.ROOT,site)
-            except w.site.HumanStep:
-                if not w.site.connect(w.ROOT,site):
-                    raise
+            if a.get("resume") is not None or a.get("pdf_field") is not None:
+                if not job or a.get("resume")!="uploaded" or not w.goals.get(c,job["id"]):
+                    raise ValueError("Choose an application from the current list.")
+                field=require(r"[A-Za-z][A-Za-z0-9_.\[\]-]{0,79}",a.get("pdf_field"))
+                if not w.campaign.resume_field([{"name":field,"multiple":False}]) or field in spec["values"]:
+                    raise ValueError("Verify the exact résumé upload field.")
+                title=w.clean(a.get("title"),140)
+                accounts=[v for k,v in spec["values"].items() if w.campaign.field_name(k) in ("email","emailaddress")]
+                if len(accounts)!=1 or not re.fullmatch(r"[\w.+-]+@[\w.-]+\.[a-zA-Z]+",accounts[0]):
+                    raise ValueError("Use the applicant email field exactly once.")
+                if (payload["expected"]!="Application received — "+title or
+                        not re.search(r"(?i)/(?:apply|applications?|submit-application)(?:/|$)",payload["post"])):
+                    raise ValueError("Check the employer application and exact confirmation.")
+                payload.update(cv_pdf=w.campaign.approved_cv(w),pdf_field=field,title=title,account=accounts[0])
+            else:
+                try:
+                    w.site.read_state(w.ROOT,site)
+                except w.site.HumanStep:
+                    if not w.site.connect(w.ROOT,site):
+                        raise
         elif kind=="create_event":
             if w.timestamp(payload["start"])>=w.timestamp(payload["end"]):
                 raise ValueError("Check event times")
@@ -192,9 +208,17 @@ def stage(w,origin,a,*,job=None):
             g=w.goals.get(c,task)
             if g:
                 entity=w.goals.identity(w.clean(a.get("employer"),120))
-                item=c.execute("SELECT label,stage FROM goal_items WHERE task=? AND identity=?",(task,entity)).fetchone()
-                if kind!="email" or g["metric"]=="research" or not item or item["stage"]!="candidate":
-                    raise ValueError("Choose an unattempted email candidate for this goal.")
+                item=c.execute("SELECT label,stage,source FROM goal_items WHERE task=? AND identity=?",(task,entity)).fetchone()
+                if g["metric"]=="research" or not item or item["stage"]!="candidate":
+                    raise ValueError("Choose an unattempted candidate for this goal.")
+                if kind=="web_form" and job and g["metric"]=="applications" and payload.get("cv_pdf"):
+                    if (w.site.origin(item["source"])!=site or a.get("source",item["source"])!=item["source"]
+                            or w.continuity.seen(c,item["source"])
+                            or c.execute("SELECT 1 FROM job_runs WHERE task=?",(task,)).fetchone()):
+                        raise ValueError("Use one unattempted employer on its original site.")
+                    payload["source"]=item["source"]
+                elif kind!="email":
+                    raise ValueError("Choose an email or verified application form.")
                 if job:
                     pending=c.execute("""SELECT json_extract(payload,'$.employer') FROM approvals
                         WHERE task=? AND state IN ('pending','ready') AND expires>?""",(task,now)).fetchall()
@@ -288,8 +312,27 @@ def execute(w,row,*,verify_ref=None):
             session=c.execute("SELECT generation FROM site_checks WHERE approval=?",(row["id"],)).fetchone()
         if not session:
             raise ValueError("Session binding unavailable")
-        result=w.site.run(w.ROOT,dict(w.site.validate(fields),generation=session["generation"]))
-        if result.get("verified"):
+        spec=dict(w.site.validate(fields),generation=session["generation"])
+        if a.get("cv_pdf"):
+            def authorized():
+                with w.db(readonly=True) as c:
+                    return bool(c.execute("""SELECT 1 FROM approvals a JOIN work w
+                        ON w.id=a.task AND w.revision=a.revision JOIN goal_attempts t ON t.approval=a.id
+                        WHERE a.id=? AND a.state='sending' AND t.state='sending' AND a.expires>?
+                        AND w.expires>? AND w.status IN ('waiting','running')""",
+                        (row["id"],time.time(),time.time())).fetchone())
+            try:pdf=w.campaign.cv_bytes(w,a["cv_pdf"])
+            except (OSError,ValueError):
+                return "held",None,"The approved CV changed. I’ve held this application."
+            spec.update(public=True,inline=a["url"]==a["verify_url"],application=a["title"],
+                        application_account=a["account"],pdf_field=a["pdf_field"],
+                        pdf_sha256=a["cv_pdf"]["sha256"],pdf_bytes=base64.b64encode(pdf).decode())
+            try:result=w.site.run(w.ROOT,spec,before_post=authorized)
+            except w.site.HumanStep:
+                return "held",None,"I couldn’t complete this form. I’ll continue with the other employers."
+        else:
+            result=w.site.run(w.ROOT,spec)
+        if result.get("verified") is True:
             return "verified",w.key(row["id"],a["verify_url"],a["expected"]),"I verified the confirmation on the site's receipt page."
         raise ValueError("Receipt not found")
     if kind=="create_event":

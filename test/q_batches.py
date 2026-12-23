@@ -212,6 +212,47 @@ def exercise(root):
     assert "2 short at the deadline" in state(task)["summary"]
     print("PASS Expired answer cannot restart work or change shortfall")
 
+    task=make("Manual application previews",2,allow_proposals=["web_form"])
+    finish(w.claim(task),[candidate(61),candidate(62)])
+    pdf=home/"profiles/q/cache/documents/Fixture_Resume.pdf"
+    pdf.parent.mkdir(parents=True,exist_ok=True)
+    pdf.write_bytes(b"%PDF-1.4"+b"demo"*100)
+    def proposal(i):
+        host=f"https://firm{i}.example"
+        return dict(action="web_form",employer=f"Firm {i}",title="Analyst",url=host+"/apply",post=host+"/apply",
+                    expected="Application received — Analyst",verify_url=host+"/apply",
+                    fields=json.dumps({"name":"Fixture","email":"fixture@example.org"}),resume="uploaded",pdf_field="resume")
+    with patch.object(w.campaign,"current_cv",return_value={"file":str(pdf)}):
+        for i in (61,62):
+            job=advance(task)
+            assert "web_form" in job["details"]["planning"]["routes"]
+            for bad in (dict(proposal(i),employer="Firm 10"),dict(proposal(i),pdf_field="unrelated"),
+                        dict(proposal(i),employer="Firm 62" if i==61 else "Firm 61")):
+                try:w.operations.stage(w,"q",dict(bad,task=task),job=job)
+                except ValueError:pass
+                else:raise AssertionError("Mismatched candidate or attachment")
+            result={"plan":{"step":"propose","proposal":proposal(i)}}
+            w.planner.prepare(w,job,result)
+            assert result["_prepared"]
+            finish(job)
+            previews=[]
+            w.planner.deliver_previews(w,lambda body:previews.append(body) or str(700+i))
+            assert len(previews)==1 and pdf.name in previews[0] and 'Firm '+str(i) in previews[0]
+            with w.db() as c:
+                assert not w.operations.confirm(w,c,"q",previews[0],"wrong","approve")
+                assert w.operations.confirm(w,c,"q",previews[0],str(700+i),"approve")
+            def submit(root,spec,*,before_post):
+                assert before_post() and spec["pdf_field"]=="resume" and spec["public"] and spec["application"]=="Analyst"
+                assert spec["pdf_sha256"]==w.campaign.approved_cv(w)["sha256"]
+                return {"verified":True}
+            with patch.object(w.site,"run",side_effect=submit) as sent:
+                w.operations.process(w)
+                w.operations.process(w)
+                assert sent.call_count==1
+            assert state(task)["quantity"]["confirmed"]==i-60
+        assert state(task)["status"]=="completed"
+        print("PASS Two owner-approved upload forms bind exact employers and CV, count distinct receipts and never repeat")
+
 
 if __name__=="__main__":
     with tempfile.TemporaryDirectory() as tmp,patch.object(Path,"home",return_value=Path(tmp)), \

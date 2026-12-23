@@ -332,12 +332,25 @@ def manage(origin,chat,anchor,a):
         elif action=="edit":
             if row["status"] in ("cancelled","completed"):
                 raise ValueError("Closed task. Create a new request.")
-            if "steps" in a or ("routes" not in a and ("allow_proposals" in a or "criteria" in a)):
+            if "steps" in a or ("routes" not in a and "allow_proposals" in a):
                 raise ValueError("That edit would not change the workflow. Keep the current preview and inspect its state.")
             if c.execute("""SELECT 1 FROM approvals WHERE task=? AND revision=? AND
                     state IN ('pending','ready','sending','uncertain','waiting')""",(task,row["revision"])).fetchone():
                 raise ValueError("An action is still open. Keep this task intact and check the existing action before editing.")
-            if not set(a).intersection({"minutes","expires","at","mode","instructions","stop","target","routes"}):
+            counted=goals.get(c,task)
+            if any(k in a and (not counted or a[k]!=counted[k]) for k in ("metric","unit")):
+                raise ValueError("Keep the original unit and success measure for this goal.")
+            if "criteria" in a and "routes" not in a:
+                criteria=a["criteria"]
+                if not isinstance(criteria,list) or not 1<=len(criteria)<=12:
+                    raise ValueError("Choose one to twelve specific outcome checks.")
+                if c.execute("SELECT 1 FROM approvals WHERE task=? UNION SELECT 1 FROM job_writes WHERE task=?",
+                             (task,task)).fetchone() or (counted and goals.committed(c,task)):
+                    raise ValueError("Keep the existing action and its receipt criteria.")
+                checks=[clean(x,360) for x in criteria]
+                if not c.execute("UPDATE contracts SET criteria=? WHERE task=?",(json.dumps(checks),task)).rowcount:
+                    raise ValueError("Missing verification contract")
+            if not set(a).intersection({"minutes","expires","at","mode","instructions","stop","target","routes","criteria"}):
                 return dict(view(row),unchanged=True)
             cadence=int(a.get("minutes",row["cadence"]))
             expires=timestamp(a["expires"]) if a.get("expires") else row["expires"]
@@ -347,7 +360,7 @@ def manage(origin,chat,anchor,a):
             stop=clean(a.get("stop",row["stop"]),500) if cadence else None
             policy=c.execute("SELECT * FROM request_policy WHERE task=?",(task,)).fetchone()
             # Legacy deadlines have unknown provenance. Never silently move one.
-            if policy and policy["automatic_deadline"] and not a.get("expires") and a.get("at"):
+            if policy and policy["automatic_deadline"] and not a.get("expires") and a.get("at") and not (counted and expires and due<expires):
                 expires=goals.deadline(goal,now,due)
             if policy:
                 c.execute("""UPDATE request_policy SET automatic_deadline=?, scheduled_at=?,
@@ -412,6 +425,11 @@ def claim(task):
             planning["uploaded_cv_available"]=bool(campaign.current_cv(globals_adapter()))
         quantity=goals.context(c,task)
         if quantity:
+            if quantity["metric"]=="applications" and "web_form" in planning["allowed_previews"] and not c.execute(
+                    "SELECT 1 FROM job_runs WHERE task=?",(task,)).fetchone():
+                # Independent candidates keep their own preview and receipt. Approval
+                # and capacity are still checked for each employer on dispatch.
+                planning["routes"]["web_form"]=execution.PREVIEWS["web_form"]
             details["quantity"]=quantity
             details["batch"]=batches.plan(c,row,quantity,now)
             shortlist.claim(c,row,details,token,now)

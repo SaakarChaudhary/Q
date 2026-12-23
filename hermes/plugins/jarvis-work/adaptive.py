@@ -174,7 +174,7 @@ def _replay_size(items,indices,budget):
 
 
 def compact_input(request):
-    """Project completed turns onto a single stateless Responses request."""
+    """Bound old replay for one stateless request without changing the saved transcript."""
     items=request.get("input")
     if (not isinstance(items,list) or request.get("previous_response_id") or
             request.get("conversation") or request.get("context_management") or
@@ -202,14 +202,18 @@ def compact_input(request):
     remove=set()
     remaining=REPLAY_BYTES
     tools_left=TOOL_BYTES
+    later_answers=0
+    redirected_groups=[]
     for left,right in reversed(list(zip(starts,starts[1:]))):
         # Always keep the final user turn, including its entire live tool loop.
         turn=items[left:right]
         last=turn[-1]
-        if (last.get("role")!="assistant" or not last.get("content") or
-                last.get("phase") not in (None,"final_answer") or
-                last.get("status","completed")!="completed"):
-            continue
+        answered=(last.get("role")=="assistant" and last.get("content")
+                  and last.get("phase") in (None,"final_answer")
+                  and last.get("status","completed")=="completed")
+        redirected=(last.get("type")=="function_call_output" and later_answers>=2
+                    and all(x.get("status","completed")=="completed" for x in turn))
+        if not (answered or redirected):continue
         pending=set()
         reasoning=[]
         tools=[]
@@ -226,10 +230,17 @@ def compact_input(request):
                     return items
                 pending.remove(key)
                 tools.append(i)
-        if pending or not (tools or reasoning):
+        if pending:continue
+        if answered:later_answers+=1
+        if not (tools or reasoning):
             continue
         if reasoning and any(x.get("id") for x in turn):
             # Provider IDs can depend on a paired reasoning item.
+            continue
+        if redirected:
+            # Keep every tool reply from an interruption. Its opaque context
+            # may use spare capacity but cannot evict completed tool evidence.
+            if reasoning:redirected_groups.append(reasoning)
             continue
         # Keep useful recent tool evidence ahead of opaque prior reasoning.
         # Never split a parallel call group or truncate a tool's output.
@@ -245,6 +256,10 @@ def compact_input(request):
             remove.update(reasoning)
         else:
             remaining-=cost
+    for group in redirected_groups:
+        cost=_replay_size(items,group,remaining)
+        if cost>remaining:remove.update(group)
+        else:remaining-=cost
     return [x for i,x in enumerate(items) if i not in remove] if remove else items
 
 

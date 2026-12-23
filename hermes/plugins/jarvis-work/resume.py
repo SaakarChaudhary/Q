@@ -82,9 +82,13 @@ def reconcile(w):
         try:
             payload=json.loads(row["payload"])
             portal=payload["action"]=="job_portal"
+            upload=payload["action"]=="web_form" and bool(payload.get("cv_pdf"))
             a=payload["spec"] if portal else payload
             spec=dict(url=a["verify_url"],verify_url=a["verify_url"],expected=a["expected"],public=portal and payload.get("public",False),
                       receipt_only=True,generation=row["generation"])
+            if upload:
+                spec.update(application=a["title"],application_account=a["account"],public=True,
+                            inline=a["url"]==a["verify_url"])
             if portal:
                 spec.update(application=payload["title"],application_account=payload["account"],
                             inline=bool(payload.get("inline")))
@@ -105,7 +109,7 @@ def reconcile(w):
                              (receipt,now,row["id"])).rowcount:
                 continue
             c.execute("UPDATE site_checks SET due=NULL WHERE approval=?",(row["id"],))
-            if portal:
+            if portal or upload:
                 w.goals.settle(c,w,row,"verified",receipt,int(time.time()))
                 continue
             if row["task"]:

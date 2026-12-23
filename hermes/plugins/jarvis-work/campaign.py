@@ -1020,6 +1020,47 @@ def cv_bytes(w,ref):
     return content
 
 
+def application_context(w):
+    """Private matching evidence, never authority to attach an upload or open the Vault."""
+    import subprocess
+    import sys
+    with w.db(readonly=True) as c:
+        employers=[x[0] for x in c.execute("""SELECT DISTINCT employer FROM job_writes WHERE employer IS NOT NULL
+            ORDER BY stamp DESC LIMIT 150""") if x[0] and not w.SECRET.search(x[0])]
+        pending=[x[0] for x in c.execute("""SELECT DISTINCT i.label FROM goal_items i
+            WHERE i.stage IN ('sending','uncertain','submitted','confirmed') LIMIT 150""") if not w.SECRET.search(x[0])]
+    result={"prior_employers":sorted(set(employers+pending)),"cv_source":"unavailable"}
+    parser=w.ROOT/"venvs/q-office-v1/bin/python"
+    if not parser.is_file():parser=sys.executable
+    try:
+        document=approved_cv(w)
+        data=cv_bytes(w,document)
+        code="""import io,sys,resource
+resource.setrlimit(resource.RLIMIT_CPU,(5,5))
+from pypdf import PdfReader
+reader=PdfReader(io.BytesIO(sys.stdin.buffer.read(5000001)))
+for page in list(reader.pages)[:4]:
+    print((page.extract_text() or '')[:9000])"""
+        parsed=subprocess.run([str(parser),"-I","-B","-c",code],input=data,stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL,timeout=8,check=True)
+        lines=[]
+        for line in parsed.stdout.decode("utf-8",errors="replace").splitlines():
+            line=" ".join(line.split())
+            if len(line)<5 or len(line)>400 or w.SECRET.search(line) or re.search(
+                    r"(?i)https?://|@|linkedin|github|(?:\d[ .()-]*){7}|password|birth|address|contact|passport",line):
+                continue
+            if re.search(r"(?i)\b(engineer\w*|analys\w*|developer|specialist|degree|experience|bachelor|master|"
+                         r"certifi\w*|skills|tools|technologies|languages|technician|manager|consultant|design\w*|"
+                         r"built|created|implemented|deployed|maintained|developed|led|managed|automated|"
+                         r"reduced|delivered|improved|optimized|migrated|trained|20[0-9]{2})\b",line):
+                lines.append(line)
+        if lines:result.update(cv_source="Earlier owner upload in Q chat. Vault file identity unverified.",
+                               matching_evidence=" ".join(lines)[:2800])
+    except (ValueError,OSError,subprocess.SubprocessError):
+        pass
+    return result
+
+
 def field_name(name):
     # Only flatten a single, known applicant namespace.
     match=re.fullmatch(r"(?:applicant|candidate|application|profile)(?:\[([\w-]+)\]|\.([\w-]+))",name,re.I)

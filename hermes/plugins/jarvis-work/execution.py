@@ -137,6 +137,13 @@ def host_actions(row,fields):
     inputs={key:fields[key].split() for key in permitted}
     if "email" in inputs and planning.get("uploaded_cv_available"):
         inputs["email"].append("resume (set to uploaded to attach the current CV)")
+    quantity=row.get("details",{}).get("quantity") or {}
+    if "web_form" in inputs and quantity.get("metric")=="applications":
+        inputs["web_form"]+=["employer (exact saved candidate label)","title (exact job title)",
+            "resume (uploaded, only if authorized)","pdf_field (actual resume upload input name)",
+            "fields (JSON string including applicant email)",
+            "expected (Application received — followed by the exact job title)",
+            "verify_url (same as url for inline acknowledgement)"]
     return """The worker returns data. The host runs the approved operations after you return.
 You do NOT need a preview tool in this session. To prepare a preview you MUST return a JSON proposal.
 The host validates it, shows the owner and waits for approval. Saying you cannot stage a preview

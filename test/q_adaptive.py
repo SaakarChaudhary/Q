@@ -124,6 +124,24 @@ def check(before,apply):
         assert projected(unchanged)==unchanged
     assert projected(history[:2]+old+latest)==history[:2]+old+latest
     assert projected(history[:2]+old[1:2]+[dict(old[2],output="short"),answer]+latest)==history[:2]+old[1:2]+[dict(old[2],output="short"),answer]+latest
+    # A busy owner can redirect after the last tool result. This is a
+    # real exchange, even when there is no assistant message at that boundary.
+    next_answer=[{"role":"user","content":"New direction"},answer]
+    follow=[{"role":"user","content":"Another question"},answer]
+    settled=history[:2]+old+next_answer+follow+latest
+    expected=history[:2]+old[1:]+next_answer+follow+latest
+    prior=history[:2]+[dict(old[1],call_id="earlier"),dict(old[2],call_id="earlier",output="receipt"),answer]
+    assert projected(prior+settled[1:])==prior+expected[1:]
+    assert projected(settled)==expected
+    interrupted=history[:2]+old+next_answer+latest
+    assert projected(interrupted)==interrupted
+    for bundle in (old[:2],old+[dict(old[-1],call_id="missing")],
+                   [dict(old[0],id="paired")]+old[1:],old+[dict(answer,status="in_progress")]):
+        incomplete=history[:2]+bundle+next_answer+follow+latest
+        assert projected(incomplete)==incomplete
+    assert projected(settled,{"previous_response_id":"prior"})==settled
+    assert projected(settled,{"reasoning":{"context":"all_turns","effort":"medium"}})==settled
+    print("PASS Old redirected turns shed only oversized opaque replay after two later answers, retaining every tool pair")
     print("PASS Stateful requests, other sessions, incomplete traces and small turns retain their inputs")
 if "--hermes" in sys.argv:
     from hermes_cli import plugins,lifecycle

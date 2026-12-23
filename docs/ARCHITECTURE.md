@@ -53,3 +53,9 @@ On a host with the isolated browser image installed, run `python3 -B test/q_ten_
 For an owner asking about a specific task, Q checks the current revision, actual approvals and pending verification records. A reply to an old message stays bound to that message. A named lookup requires a unique subject. Ambiguous questions and requests that combine a status check with another instruction stay with the full agent.
 
 A direct count such as “Apply to 20 jobs for me” starts a background search only with an approved reusable profile that covers the count. One-time and daily approvals cannot authorize another batch. A simple request with one supported Workday link creates a tracked application goal with a review step. Saving the request grants no account or submission permission. A reaction acknowledges queuing. A receipt confirms an action. More complex instructions stay with the full agent.
+
+### Individual reviews for counted applications
+
+A worker assigned a counted application task can now suggest a web form with a single owner-uploaded résumé. The form and receipt must use the candidate’s site. Q checks the employer, attachment field, email, application title, prior attempts and remaining capacity. The owner must review and approve the exact preview. The worker verifies the PDF again at dispatch. A delayed confirmation triggers a receipt read without replaying the submission.
+
+The optional office environment can read up to four PDF pages for matching. Install pypdf in the worker interpreter or its office environment to enable this step. The worker extracts a limited set of professional lines and treats them as untrusted data. A chat attachment has no verified relationship to a file inside an encrypted vault. A correction to eligibility checks can update an existing uncommitted task without changing its unit, permissions or deadline.

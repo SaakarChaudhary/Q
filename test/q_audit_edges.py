@@ -126,6 +126,19 @@ def run(folder,clock):
     docs=[dict(source='previous Telegram reply',text='Orion listed a role while Vega requested 9 years.')]
     check('Contrast does not transfer numbers between two subjects',
           p.memory.answer(w,'How many years did Orion want?',docs) is None,'two subjects')
+    exact=make('Match openings',target=5,metric='applications',unit='employers',parallel=True,
+               allow_proposals=['web_form'],criteria=['First check'],expires=date(1800))
+    before=status(exact)
+    corrected=call('edit',id=exact,revision=1,criteria=['Employer pay evidence','Hold uploads'],
+                   instructions='Verify employer evidence first',at=date(2),target=5,unit='employers',metric='applications')
+    after=status(exact)
+    check('Updating eligibility on an existing goal retains its deadline, count and exact action scope',
+          corrected.get("revision")==2 and after["expires"]==before["expires"] and
+          after["quantity"]["target"]==5 and after["outcome"]["contract"]["criteria"]==['Employer pay evidence','Hold uploads']
+          and after["planning"]["allowed_previews"]==["web_form"],corrected.get("error","updated"))
+    for changes in (dict(allow_proposals=["email"]),dict(criteria=[""]),dict(metric="sent"),dict(unit="messages")):
+        denied=call("edit",id=exact,revision=2,**changes)
+        assert "error" in denied and status(exact)["revision"]==2
     w.close_db()
 
 if __name__=='__main__':
