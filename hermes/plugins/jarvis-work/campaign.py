@@ -1089,17 +1089,22 @@ def application_context(w,source="uploaded",goal=""):
     import subprocess
     import sys
     with w.db(readonly=True) as c:
-        employers=[x[0] for x in c.execute("""SELECT DISTINCT employer FROM job_writes WHERE employer IS NOT NULL
-            ORDER BY stamp DESC LIMIT 150""") if x[0] and not w.SECRET.search(x[0])]
-        pending=[x[0] for x in c.execute("""SELECT DISTINCT i.label FROM goal_items i
-            WHERE i.stage IN ('sending','uncertain','submitted','confirmed') LIMIT 150""") if not w.SECRET.search(x[0])]
-    result={"prior_employers":sorted(set(employers+pending)),"cv_source":"unavailable"}
+        rows=c.execute("""SELECT employer FROM (
+              SELECT employer,stamp FROM job_writes
+              UNION ALL SELECT label,updated FROM goal_items
+               WHERE stage IN ('sending','uncertain','submitted','confirmed'))
+            WHERE employer IS NOT NULL AND trim(employer)!=''
+            GROUP BY employer COLLATE NOCASE ORDER BY max(stamp) DESC LIMIT 151""").fetchall()
+    names=[x[0] for x in rows[:150] if not w.SECRET.search(x[0]) and not re.search(r"@|://|[\r\n]",x[0])]
+    result=dict(prior_employers=names,ledger_check="complete" if len(names)==len(rows) else "partial",
+                cv_source=source,document_check="unavailable",extraction_check="unavailable")
     parser=w.ROOT/"venvs/q-office-v1/bin/python"
     if not parser.is_file():parser=sys.executable
     try:
         document=approved_cv(w,source)
         if goal:check_requested_document(goal,document)
         data=cv_bytes(w,document)
+        result["document_check"]="matched"
         code="""import io,sys,resource
 resource.setrlimit(resource.RLIMIT_CPU,(5,5))
 from pypdf import PdfReader
@@ -1119,7 +1124,7 @@ for page in list(reader.pages)[:4]:
                          r"built|created|implemented|deployed|maintained|developed|led|managed|automated|"
                          r"reduced|delivered|improved|optimized|migrated|trained|20[0-9]{2})\b",line):
                 lines.append(line)
-        if lines:result.update(cv_source="Owner-selected Vault PDF" if source=="vault" else "Earlier owner upload in Q chat. Vault file identity unverified.",
+        if lines:result.update(extraction_check="available",
                                matching_evidence=" ".join(lines)[:2800])
     except (ValueError,OSError,subprocess.SubprocessError):
         pass

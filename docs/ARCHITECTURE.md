@@ -87,3 +87,9 @@ Run `python3 -B test/q_threads.py --hermes` in the Hermes environment to exercis
 Q reopens a candidate acknowledgement through the selected mailbox before closing a tracked application. It checks the message ID, sender, recipient when supplied, timestamp and content. It leaves ambiguous or truncated records unresolved. A positive preview cannot override a refusal in the reopened message.
 
 For counted submissions, the mailbox and listing must match a recorded attempt. Form receipts also have to identify the approved role. A matched delayed email closes that attempt and cancels any further browser receipt check in the same transaction. A read-only request to monitor existing receipts can still observe externally submitted applications.
+
+### Short recaps
+
+For an explicit short comparison of earlier findings, the private gateway can ask its configured model to summarize a few relevant past answers without tools. It skips this route for mixed instructions, live checks, sensitive topics and quoted edits. A two-item comparison must have distinct supporting terms from two records. Missing support or a declined answer returns control to the regular agent. The gateway can prepare the configured profile's client on an owner turn without issuing a model request.
+
+The application worker gets separate checks for the requested PDF, readable matching evidence and ledger coverage. Local employer history and connected mailbox coverage remain separate.

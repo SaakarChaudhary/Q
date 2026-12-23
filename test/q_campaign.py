@@ -53,6 +53,23 @@ def exercise(tmp):
         except ValueError:pass
         else:raise AssertionError("CV source or filename silently changed")
     print("PASS Named upload, updated authorization and Vault-only instructions stay distinct")
+    import subprocess
+    upload=h/"profiles/q/cache/documents/Case_Resume.pdf"
+    upload.parent.mkdir(parents=True,exist_ok=True)
+    upload.write_bytes(fixture)
+    with w.db():pass
+    with patch.object(w.campaign,"current_cv",return_value=dict(file=str(upload))),patch.object(
+            subprocess,"run",return_value=Obj(stdout=b"Data Engineer 2024 to present\nExpertise in SQL\n")) as pdf:
+        context=w.campaign.application_context(w,"uploaded","Use Case_Resume.pdf for applications")
+        assert context["document_check"]=="matched" and context["ledger_check"]=="complete"
+        assert context["cv_source"]=="uploaded" and "Data Engineer" in context["matching_evidence"]
+        assert str(upload) not in str(context) and str(fixture) not in str(context)
+        pdf.side_effect=OSError()
+        context=w.campaign.application_context(w,"uploaded","Use Case_Resume.pdf for applications")
+        assert context["document_check"]=="matched" and context["extraction_check"]=="unavailable"
+        stale=w.campaign.application_context(w,"uploaded","Use Previous_Resume.pdf for applications")
+        assert stale["document_check"]=="unavailable" and not stale.get("matching_evidence")
+    print("PASS Worker evidence distinguishes a verified upload from text extraction, prior ledger coverage and missing files")
     tenant='https://acme.wd3.myworkdayjobs.com'
     mail=Mock()
     def notice(name,body):

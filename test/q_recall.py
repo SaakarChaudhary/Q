@@ -119,6 +119,51 @@ with tempfile.TemporaryDirectory() as folder, patch.object(Path, 'home',return_v
         with w.db() as c:
             assert c.execute("SELECT reply FROM conversation_turns WHERE anchor=132").fetchone()[0]=='131'
         print('PASS Automatically inferred earlier topic uses quick recall')
+    # A bounded read about past results must not consume a request to act.
+    compare="Of the venues you already looked at, which two worked best and why? Keep it short, no new search or changes."
+    assert r.recap_question(w,compare)
+    for other in ("Compare the venues you already checked and book the cheapest",
+                  "What were the two venues and then message them?",
+                  "Of those you already checked, which one would you buy?",
+                  "Which venues did we discuss earlier? Reserve one.",
+                  "Compare the earlier legal agreements",
+                  "What are the current results from our previous search?",
+                  "Compare the places you checked earlier and text Sam",
+                  "Which two tickets did we buy last year?"):
+        assert not r.recap_question(w,other),other
+    replies=[dict(source="previous Telegram reply",text="The venues included Aurora for its skylights."),
+             dict(source="past chat",text="User: Send the draft / Q: Cedar had quiet rooms. Both venues offered parking."),
+             dict(source="task list",text="Other private venues and tasks"),
+             dict(source="past chat",text="User: Send my message about the venues")]
+    with patch.object(r,"retrieve",return_value=replies),patch.object(r,"small_answer",return_value="Aurora had skylights. Cedar had quiet rooms.") as short:
+        assert turn(135,compare)["action"]=="skip"
+        context=short.call_args.args[2]
+        assert "skylights" in str(context) and "quiet rooms" in str(context)
+        assert "Send" not in str(context) and "private venues" not in str(context)
+        short.return_value=None
+        assert turn(136,compare) is None
+        assert not turn(137,compare,media_urls=["photo"])
+        assert not turn(138,compare,raw_message=Obj(forward_date=1))
+        assert short.call_count==2
+    assert not r.recap_evidence(w,compare,[replies[0]])
+    assert not r.recap_evidence(w,"Which two Zephyr locations did we discuss earlier?",replies)
+    print("PASS Past comparisons use bounded answer evidence, never actions, incomplete context or new research")
+    import sys
+    def completion(content):
+        return Obj(choices=[Obj(finish_reason="stop",message=Obj(content=content))])
+    records=r.recap_evidence(w,compare,replies)
+    from unittest.mock import Mock
+    client=Obj(call_llm=Mock())
+    with patch.dict(sys.modules,{"agent.auxiliary_client":client}),patch.object(r,"model_settings",
+            return_value=dict(provider="openai-codex",default="fixture")):
+        for bad in ("PASS","Aurora had skylights.","I booked Cedar and Aurora.",
+                    "Aurora had skylights. Cedar had 70 rooms."):
+            client.call_llm.return_value=completion(bad)
+            assert not r.small_answer(w,compare,records,recap=True)
+        client.call_llm.return_value=completion("Aurora had skylights. Cedar had quiet rooms.")
+        assert r.small_answer(w,compare,records,recap=True)
+        assert not client.call_llm.call_args.kwargs.get("tools")
+    print("PASS One-call recaps require both records and reject invented numbers, actions and partial answers")
     # A burst on a single day is not a routine. Independent topics must stay separate.
     from datetime import datetime,timedelta
     local=datetime.fromtimestamp(now,w.continuity.ZONE)

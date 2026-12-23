@@ -345,7 +345,17 @@ async def dispatch_turn(event,gateway,**kwargs):
                 loop.call_later(remaining+.1,loop.run_in_executor,None,wake_events)
     # Populate related context only after identity, native replies and approval
     # handling. The model here cannot invoke tools or commit work.
-    if decision is None and getattr(event,"_q_recall",False):
+    if decision is None and getattr(event,"_q_recap",False):
+        chat,mid=str(event.source.chat_id),str(event.message_id)
+        try:
+            records=await asyncio.wait_for(asyncio.to_thread(memory.retrieve,work,chat,mid,event.text),.45)
+            evidence=memory.recap_evidence(work,event.text,records)
+            if evidence:
+                answer=await asyncio.wait_for(asyncio.to_thread(memory.small_answer,work,event.text,evidence,recap=True),4.5)
+                if answer:decision={"_quick":"status","text":answer}
+        except Exception as exc:
+            memory.LOG.info("Q recap deferred (%s)",type(exc).__name__)
+    elif decision is None and getattr(event,"_q_recall",False):
         chat,mid=str(event.source.chat_id),str(event.message_id)
         text=event.text
         try:
@@ -365,6 +375,7 @@ async def dispatch_turn(event,gateway,**kwargs):
     kind=decision["_quick"]
     if timing and kind=="status":
         route="combined" if getattr(event,"_q_parts",None) else "memory" if getattr(event,"_q_recall",False) else "direct"
+        if getattr(event,"_q_recap",False):route="recap"
         timing[0][2]=route+"_busy" if getattr(event,"_busy_observed",False) else route
     result=None
     def failed_delivery():
@@ -425,6 +436,7 @@ def incoming(event,gateway,**kwargs):
     install_busy_reactions(gateway,str(src.chat_id))
     install_text_approvals(gateway,src)
     install_dialogue(gateway,src)
+    memory.warm_client(work)
     reply=str(event.reply_to_message_id or "") if event.reply_to_is_own_message else ""
     raw=getattr(event,"raw_message",None)
     if any(getattr(raw,k,None) for k in ("forward_origin","forward_date","via_bot")):
@@ -577,6 +589,11 @@ def incoming(event,gateway,**kwargs):
                 and not adaptive.greeting(event.text) and not work.operations.EMAIL_REPLY.fullmatch(event.text)):
             route=c.execute("SELECT task,reply FROM conversation_turns WHERE chat=? AND anchor=?",
                             (owner,int(event.message_id))).fetchone()
+            if (route and not getattr(raw,"quote",None) and memory.recap_question(work,event.text)
+                    and (not route["reply"] or work.conversation.binding(c,owner,route["reply"]) is None)):
+                try:event._q_recap=True
+                except AttributeError:pass
+                return
             if parts and route and not route["task"] and not getattr(raw,"quote",None):
                 try:event._q_parts=parts
                 except AttributeError:pass
