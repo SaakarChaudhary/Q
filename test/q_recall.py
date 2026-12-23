@@ -187,3 +187,32 @@ with tempfile.TemporaryDirectory() as folder, patch.object(Path, 'home',return_v
     assert r.past_deadline('What was that Cobalt deadline?',same)=='The deadline was 14 May.'
     assert r.past_deadline('What was that Cobalt deadline?',same+[dict(source='previous Telegram reply',text='Cobalt needs feedback by May 15.')]) is None
     print("PASS Equivalent date orderings agree, distinct dates require clarification")
+
+    # A slow semantic read must not force every later question through cold
+    # startup again. Only one reader may consume responses on a given pipe.
+    from threading import Event
+    import time
+    model_dir=q/'recall-encoder'
+    model_dir.mkdir()
+    (model_dir/'model.onnx').touch()
+    resume=Event()
+    started=Event()
+    def wait(*_):
+        started.set()
+        resume.wait(3)
+        return ([object()],[],[])
+    from unittest.mock import MagicMock
+    process=MagicMock()
+    process.poll.return_value=None
+    process.stdout.readline.return_value='[0.82]\n'
+    with patch.object(r.subprocess,'Popen',return_value=process) as launch,patch.object(r.select,'select',side_effect=wait):
+        assert r.similarities(w,'old',['record'])==[0.0]
+        assert started.wait(1)
+        assert r.similarities(w,'other',['record'])==[0.0]
+        assert launch.call_count==1 and not process.kill.called
+        resume.set()
+        assert r._enc_lock.acquire(timeout=2)
+        r._enc_lock.release()
+        assert r.similarities(w,'new',['record'])==[0.82]
+        assert launch.call_count==1
+    print('PASS Slow semantic loads fall back immediately and retain a single warm worker')

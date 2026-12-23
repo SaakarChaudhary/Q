@@ -107,11 +107,9 @@ _encoder=None
 _enc_lock=Lock()
 
 
-def similarities(w, query, docs, warm=False):
+def _score(folder,query,docs,output):
+    """Drain each response before admitting another query, even after caller timeout."""
     global _encoder
-    folder=w.home('q')/'recall-encoder'
-    empty=[0.0]*len(docs)
-    if not (folder/'model.onnx').is_file() or not _enc_lock.acquire(False):return empty
     try:
         if not _encoder or _encoder.poll() is not None:
             _encoder=subprocess.Popen(['/usr/bin/python3','-I','-B',__file__,str(folder)],
@@ -119,19 +117,35 @@ def similarities(w, query, docs, warm=False):
                 env={'OMP_NUM_THREADS':'1','OPENBLAS_NUM_THREADS':'1','TOKENIZERS_PARALLELISM':'false'})
         _encoder.stdin.write(json.dumps([query,*docs])+'\n')
         _encoder.stdin.flush()
-        if not select.select([_encoder.stdout],[],[],10 if warm else 0.35)[0]:
+        if not select.select([_encoder.stdout],[],[],45)[0]:
             raise TimeoutError
         scores=json.loads(_encoder.stdout.readline())
-        return scores if len(scores)==len(docs) else empty
+        if isinstance(scores,list) and len(scores)==len(docs):output.append(scores)
     except (OSError,ValueError,TimeoutError):
         if _encoder:
             _encoder.kill()
             _encoder.wait()
             _encoder=None
         LOG.warning('Q recall using lexical search')
-        return empty
     finally:
         _enc_lock.release()
+
+
+def similarities(w,query,docs,warm=False):
+    folder=w.home('q')/'recall-encoder'
+    empty=[0.0]*len(docs)
+    if not (folder/'model.onnx').is_file() or not _enc_lock.acquire(False):return empty
+    output=[]
+    if warm:
+        _score(folder,query,docs,output)
+    else:
+        pending=Thread(target=_score,args=(folder,query,docs,output),name='q-local-rank',daemon=True)
+        try:pending.start()
+        except RuntimeError:
+            _enc_lock.release()
+            return empty
+        pending.join(.10)
+    return output[0] if output else empty
 
 
 def history(w,chat,anchor,*,indexed=False):
@@ -324,7 +338,13 @@ def refresh(w):
     packs={k:sorted((d for d in docs if k in index[d]),key=lambda d:-d[1])[:4]
            for k in topics if len(k)>=4}
     high=max(ids,default=0)
-    if version!=signature(w) or owner!=w.owner():return
+    if owner!=w.owner():return
+    if version!=signature(w):
+        # A concurrent arrival invalidates the snapshot, not its embeddings.
+        # Warm them once, then take a fresh snapshot without serving stale rows.
+        request_refresh()
+        similarities(w,'context',[d[2] for d in docs+active],True)
+        return
     prepared=dict(owner=owner,at=now,version=version,high=high,archive=docs,index=index,
                   likely=likely,transitions=transitions,active=active,packs=packs,questions=anticipate(turns,likely,index))
     _ready=prepared
