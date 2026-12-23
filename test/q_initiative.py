@@ -68,7 +68,9 @@ def exercise(home):
     assert len(works())==2
     assert plugin.policy("clarify",{})["action"]=="block"
     assert not plugin.policy("terminal",dict(command="date '+%Y-%m-%dT%H:%M:%S%:z %Z'",timeout=10))
-    for command in ("date -s tomorrow","date; whoami","date +%s && echo more","date $(whoami)"):
+    for fmt in ("--iso-8601=seconds","--iso-8601","-Iseconds","--rfc-3339=seconds"):
+        assert not plugin.policy("terminal",dict(command="date "+fmt))
+    for command in ("date --iso-8601=seconds -s tomorrow","date --rfc-3339=seconds; id","date -s tomorrow","date; whoami","date +%s && echo more","date $(whoami)"):
         assert plugin.policy("terminal",dict(command=command))["action"]=="approve"
     assert plugin.policy("terminal",dict(command="date"),cron=True)["action"]=="block"
     print("PASS Simple clock reads need no prompt. Compound commands and clock changes remain gated")

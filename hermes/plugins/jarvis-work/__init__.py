@@ -891,7 +891,7 @@ def policy(tool_name,args,cron=False):
     if name=="terminal" and not cron and set(args)<={"command","timeout"}:
         # Reading the clock is routine. Leave date-setting flags, shell expansions
         # and compound commands on the normal approval path.
-        if re.fullmatch(r"""(?:/usr/bin/|/bin/)?date(?: -u)?(?: (?:'\+[%a-zA-Z0-9 :./_-]+'|"\+[%a-zA-Z0-9 :./_-]+"|\+[%a-zA-Z0-9:./_-]+))?""",str(args.get("command",""))):
+        if re.fullmatch(r"""(?:/usr/bin/|/bin/)?date(?: -u)?(?: (?:--iso-8601(?:=(?:date|hours|minutes|seconds|ns))?|-I(?:date|hours|minutes|seconds|ns)?|--rfc-3339=(?:date|seconds|ns)|'\+[%a-zA-Z0-9 :./_-]+'|"\+[%a-zA-Z0-9 :./_-]+"|\+[%a-zA-Z0-9:./_-]+))?""",str(args.get("command",""))):
             return
     if name=="browser_exec" and re.search(r"(?i)page_info|document[.]|querySelector|innerText|new_tab",str(args.get("code",""))):
         return {"action":"block","message":"For public page inspection use web_extract or jarvis_work public_page with the exact URL. For a private page use site_read. Never run arbitrary browser code to inspect a form."}
