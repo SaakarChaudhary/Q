@@ -348,11 +348,12 @@ async def dispatch_turn(event,gateway,**kwargs):
     if decision is None and getattr(event,"_q_recap",False):
         chat,mid=str(event.source.chat_id),str(event.message_id)
         try:
-            records=await asyncio.wait_for(asyncio.to_thread(memory.retrieve,work,chat,mid,event.text),.45)
-            evidence=memory.recap_evidence(work,event.text,records)
+            evidence=await asyncio.wait_for(asyncio.to_thread(memory.recap_sources,work,chat,mid,event.text),.55)
+            memory.LOG.info("Q recap sources=%d retrieval_ms=%d",len(evidence),round((time.monotonic()-start)*1000))
             if evidence:
                 answer=await asyncio.wait_for(asyncio.to_thread(memory.small_answer,work,event.text,evidence,recap=True),4.5)
                 if answer:decision={"_quick":"status","text":answer}
+                memory.LOG.info("Q recap returned=%s elapsed_ms=%d",bool(answer),round((time.monotonic()-start)*1000))
         except Exception as exc:
             memory.LOG.info("Q recap deferred (%s)",type(exc).__name__)
     elif decision is None and getattr(event,"_q_recall",False):

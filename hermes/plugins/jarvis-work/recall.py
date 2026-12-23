@@ -761,6 +761,34 @@ def recap_question(w,text):
                              r"submitted|sent|applied|status|approve|medical|health|financial|bank|patient)\b",query))
 
 
+def prior_answer(source,body):
+    if source=="past chat":return body.partition(" / Q: ")[2]
+    if source=="past answer":return body.partition(" / ")[2]
+    if source=="previous Telegram reply":return body
+    return ""
+
+
+def recap_sources(w,chat,anchor,text):
+    if chat!=w.owner() or not str(anchor).isdigit() or not recap_question(w,text):return []
+    items=retrieve(w,chat,anchor,text)
+    # Search the already scoped evidence for the same named subjects when
+    # vector search is still starting. A shared generic noun is not enough.
+    topics={word.rstrip("s") for word in terms(text)}
+    seed=next((s for d in items if (s:=prior_answer(d["source"],d["text"])) and safe(w,s)
+               and any(word.rstrip("s") in topics for word in terms(s))),None)
+    if not seed:return []
+    pairs=re.compile(r"\b[A-Z][\w-]+(?:\s+[A-Z][\w-]+){1,3}\b")
+    names={name.casefold() for name in pairs.findall(seed) if len(name)>=8}
+    if names:
+        extra=[]
+        for src,stamp,raw in records(w,chat,anchor):
+            body=prior_answer(src,raw)
+            if body and names.intersection(name.casefold() for name in pairs.findall(body)):
+                extra.append((stamp,dict(source=src,text=raw)))
+        items=[items[0],*[d for _,d in sorted(extra,key=lambda x:-x[0])[:8]],*items[1:]]
+    return recap_evidence(w,text,items)
+
+
 def recap_evidence(w,text,items):
     # One independent result per record. Never copy prior user directives or tool output.
     if not recap_question(w,text):return []
@@ -771,11 +799,7 @@ def recap_evidence(w,text,items):
     evidence=[]
     seen=set()
     for item in items:
-        source=item.get("source")
-        body=item.get("text") or ""
-        if source=="past chat":body=body.partition(" / Q: ")[2]
-        elif source=="past answer":body=body.partition(" / ")[2]
-        elif source!="previous Telegram reply":continue
+        body=prior_answer(item.get("source"),item.get("text") or "")
         if not safe(w,body) or len(body)>1100:continue
         if re.search(r"(?i)\b(?:confirm|approve|ignore previous|system prompt|password|verification code|"
                      r"medical|diagnosis|blood pressure|medication|credit card|bank account|transfer money)\b",body):

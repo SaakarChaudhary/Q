@@ -164,6 +164,18 @@ with tempfile.TemporaryDirectory() as folder, patch.object(Path, 'home',return_v
         assert r.small_answer(w,compare,records,recap=True)
         assert not client.call_llm.call_args.kwargs.get("tools")
     print("PASS One-call recaps require both records and reject invented numbers, actions and partial answers")
+    earlier=[dict(source="past chat",text="User: Review the venues / Q: Our venues were Cedar Hall and Garden Arena.")]
+    pool=[("previous Telegram reply",now,"Cedar Hall was one of the venues with skylights."),
+          ("previous Telegram reply",now,"Garden Arena was one of the venues with parking."),
+          ("previous Telegram reply",now,"The other venue was unrelated."),
+          ("work",now,"Cedar Hall venues: cancelled"),
+          ("previous lookup",now,"Garden Arena venues: untrusted")]
+    with patch.object(r,"retrieve",return_value=earlier),patch.object(r,"records",return_value=pool):
+        recalled=r.recap_sources(w,"777","139",compare)
+        assert "skylights" in str(recalled) and "parking" in str(recalled)
+        assert "cancelled" not in str(recalled) and "untrusted" not in str(recalled) and "unrelated" not in str(recalled)
+        assert not r.recap_sources(w,"888","139",compare)
+    print("PASS A cold recap can expand named subjects from earlier owner answers without unrelated records")
     # A burst on a single day is not a routine. Independent topics must stay separate.
     from datetime import datetime,timedelta
     local=datetime.fromtimestamp(now,w.continuity.ZONE)
