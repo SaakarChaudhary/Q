@@ -46,6 +46,13 @@ with tempfile.TemporaryDirectory() as folder, patch.object(Path, 'home',return_v
     assert 'lookout' in str(find(82,'the sunrise hike?')) and 'teal' not in str(find(83,'when was the hike?'))
     assert 'studio' not in str(find(84,'what about it?','999'))
     print('PASS Follow-ups retain a subject and switch cleanly, missing quotes prevent guessing')
+    with patch.object(r,'similarities',side_effect=lambda w,q,docs:[0.0]*len(docs)):
+        assert 'teal' in str(find(85,'what was the Blue Finch cover?'))
+        assert 'teal' not in str(find(86,'What about ZephyrWorks?'))
+        assert 'Blue Finch' not in r.previous('777',87)[0]
+        assert 'teal' in str(find(87,'Blue Finch cover?'))
+        assert 'teal' in str(find(88,'what about that?'))
+    print('PASS An unseen subject cannot borrow a prior answer and pronoun-only follow-ups still resolve')
     assert not r.can_answer(w,'send it')
     assert not r.can_answer(w,'what was the plan and email it')
     assert not r.can_answer(w,'what is the live status now?')
@@ -147,6 +154,20 @@ with tempfile.TemporaryDirectory() as folder, patch.object(Path, 'home',return_v
     assert r.answer(w,'How many tickets did Maple need?',[
         dict(source='previous Telegram reply',text='Maple asked for a quote. Cedar requested 11 tickets.')]) is None
     print('PASS Distinct actions and cross-subject quantities do not use an ungrounded shortcut')
+    mixed=[dict(source="previous Telegram reply",text="Cedar had a booth and Maple had 14 tickets.")]
+    assert not r.answer(w,"How many tickets did Cedar have?",mixed)
+    mixed=[dict(source="previous Telegram reply",text="Cedar mentioned Maple, who had 14 tickets.")]
+    assert not r.answer(w,"How many tickets did Cedar have?",mixed)
+    assert not r.can_answer(w,"What was the Legal opinion again?")
+    print('PASS Quantities cannot drift between subjects joined in a sentence, and high-stakes reads stay contextual')
+    paired=[dict(source="past chat",text="User: How many years of experience did Redwood want again? / Q: They wanted 6+ years of experience in design or a related field.")]
+    assert r.answer(w,"How many years did Redwood want?",paired)=="It was 6+ years."
+    assert not r.answer(w,"How many years did Cedar want?",paired)
+    changed=[dict(paired[0],text=paired[0]["text"]+" That number is outdated.")]
+    assert not r.answer(w,"How many years did Redwood want?",changed)
+    paired[0]["text"]=paired[0]["text"].replace("Redwood","Redwood and Cedar")
+    assert not r.answer(w,"How many years did Redwood want?",paired)
+    print("PASS Paired historical answers keep a single named subject and refuse compound questions")
     # A direct read can share a turn with more than one reminder. No partial
     # action is permitted if a different clause needs the full agent.
     def reminders():

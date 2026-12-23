@@ -249,8 +249,28 @@ NAMED=re.compile(r"(?:(?:any (?:news|updates?) (?:on|about)|(?:what(?:'s| is) (?
                  r"(?P<subject>[\w' -]{2,100}?)(?: going| doing| yet)?[?!. ]*",re.I)
 
 
+APPLICATION_PROGRESS=re.compile(
+    r"(?:(?:any (?:news|updates?) on|how(?:'s| are| is)|where are we (?:at )?(?:with|on)|"
+    r"(?:what(?:'s| is) the )?status (?:of|on)) (?:my |the |those )?(?:(\d{1,3}) )?"
+    r"(?:job search|job applications|applications)(?: going)?|"
+    r"how many (?:jobs (?:have you applied|did you apply) to|(?:job )?applications "
+    r"(?:went through|have gone through|have you submitted|did you submit|are confirmed))(?: so far)?)"
+    r"[?.! ]*",re.I)
+
+
 def named_status(w,c,chat,mid,text):
-    match=NAMED.fullmatch(text.strip().replace("’","'"))
+    query=text.strip().replace("’","'")
+    batch=APPLICATION_PROGRESS.fullmatch(query)
+    if batch:
+        target=int(batch[1]) if batch[1] else None
+        rows=c.execute("""SELECT w.id FROM work w JOIN goals g ON g.task=w.id
+            WHERE w.chat=? AND w.origin='q' AND g.metric='applications'
+              AND w.status IN ('waiting','running','blocked') AND w.expires>?
+              AND (? IS NULL OR g.target=?) LIMIT 2""",(chat,time.time(),target,target)).fetchall()
+        if len(rows)!=1:return
+        pointer(c,chat,mid,rows[0][0])
+        return task_status(c,chat,rows[0][0])
+    match=NAMED.fullmatch(query)
     if not match:return
     subject=match["subject"].casefold().strip()
     if re.search(r"\b(and|or|but|then|also|stop|send|cancel|apply|pause|resume|change|remind)\b",subject):return
@@ -284,7 +304,24 @@ def task_status(c,chat,task):
     row=c.execute("""SELECT title,status,revision,kind,expires FROM work
         WHERE id=? AND chat=? AND origin='q' AND status!='cancelled'""",(task,chat)).fetchone()
     if not row:return
-    goal=c.execute("SELECT target,unit FROM goals WHERE task=?",(task,)).fetchone()
+    goal=c.execute("SELECT target,unit,metric FROM goals WHERE task=?",(task,)).fetchone()
+    if goal and goal["metric"]=="applications":
+        counts=dict(c.execute("""SELECT stage,count(*) FROM goal_items WHERE task=?
+                   AND (stage!='confirmed' OR length(receipt)>0) GROUP BY stage""",(task,)))
+        verified=counts.get("confirmed",0)
+        open_count=sum(counts.get(k,0) for k in ("submitted","sending","uncertain"))
+        pending=c.execute("""SELECT count(*) FROM approvals WHERE task=? AND revision=?
+            AND state='pending' AND expires>?""",(task,row["revision"],time.time())).fetchone()[0]
+        parts=[f"{verified} of {goal['target']} applications confirmed."]
+        if open_count:parts.append(f"I’m waiting for confirmation on {open_count} more.")
+        if pending:parts.append(f"{pending} awaiting your approval.")
+        if row["status"]=="running":parts.append("I’m checking matches now.")
+        elif row["status"]=="waiting":
+            due=c.execute("SELECT due FROM work WHERE id=?",(task,)).fetchone()[0]
+            if due and due>time.time():
+                when=datetime.fromtimestamp(due,ZoneInfo("Asia/Kolkata")).strftime("%d %b at %H:%M IST")
+                parts.append(f"Next check on {when}.")
+        return " ".join(parts)
     if goal:
         n=c.execute("SELECT count(*) FROM goal_items WHERE task=? AND stage='confirmed'",(task,)).fetchone()[0]
         line=f"{n} of {goal[0]} {goal[1]} confirmed."

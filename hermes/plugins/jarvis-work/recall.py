@@ -58,7 +58,7 @@ _COMPOUND=re.compile(r"(?i)[;\n&]|[?!._]\s+\S|\b(?:and|then|also|plus|afterwards
 
 def can_answer(w, text):
     return bool(safe(w,text) and len(text)<175 and not _WRITE.search(text) and not _COMPOUND.search(text.strip())
-                and not w.adaptive._DEEP.search(text) and not w.adaptive._DETAIL.search(text)
+                and not w.adaptive._DEEP.search(text.casefold()) and not w.adaptive._DETAIL.search(text.casefold())
                 and re.match(r"(?i)^(?:(?:what|which|where|when|who|how)\b.*?\b(?:was|were|did|had|previously|again)\b|"
                              r"(?:what|how) about\b|and\b|do you remember\b)",text.strip()))
 
@@ -451,11 +451,21 @@ def retrieve(w,chat,anchor,text,reply=''):
     index=ready['index'] if ready else {}
     sets=[index.get(d) or terms(d[2]) for d in docs]
     freq=Counter(v for words in sets for v in words)
-    if follow and prior and (not any(freq[k] for k in keys) or
-                             keys & terms(prior) or
-                             (not keys - set().union(*(terms(item['text']) for item in related)) and related)):
-        query=prior+' / '+query
-        keys.update(terms(prior))
+    # A new name after "what about" is a topic switch even when the index
+    # has no hits. Pronouns and details from the last answer can inherit it.
+    if follow and prior:
+        known=terms(prior)
+        for item in related:known.update(terms(item["text"]))
+        explicit=re.match(r"(?i)^(?:what about|how about|and|also)\s+(.+)",query)
+        fresh=keys-known
+        if explicit and fresh and not any(freq[k] for k in fresh):
+            named={v.casefold() for v in re.findall(r"\b[A-Z][\w-]{2,}",explicit[1])}
+            if not (keys & known) or named & fresh:
+                remember(chat,anchor,text,[])
+                return []
+        if not fresh or (not explicit and keys & terms(prior)):
+            query=prior+' / '+query
+            keys.update(terms(prior))
     if not keys and not follow:
         remember(chat,anchor,text,[])
         return []
@@ -691,12 +701,31 @@ def answer(w,text,items):
             if row['source'] not in ('past chat','previous Telegram reply'):continue
             passage=row['text']
             if row['source']=='past chat' and ' / Q: ' not in passage:continue
+            if row['source']=='past chat':
+                question,_,response=passage.partition(" / Q: ")
+                question=question.removeprefix("User: ").strip()
+                # For a paired quantitative question and pronoun-led reply,
+                # match the entire subject and unit, not an incidental word.
+                def subject(q):
+                    return re.fullmatch(r"how many ([a-z]+)(?: of experience)? did ([\w' -]+?) "
+                                        r"(?:want|ask for|need|require)(?: again)?[?.! ]*",q.strip().casefold())
+                earlier,asked=subject(question),subject(text)
+                fact=re.match(r"(?i)^(?:they|it) (?:wanted|needed|asked for|required) "
+                              r"(\d+(?:\.\d+)?\+?) ([a-z]+)(?: of experience\b|[.!]|$)",response.strip())
+                if (asked and earlier and fact and asked.groups()==earlier.groups()
+                        and asked[1]==fact[2].casefold() and not _COMPOUND.search(question)
+                        and not re.search(r"(?i)\bor\b",question)
+                        and not re.search(r"(?i)\b(?:but|instead|not|actually|revised|except|correction|outdated)\b",response)
+                        and len(re.findall(r"\d",response))==len(re.findall(r"\d",fact[1]))):
+                    answers.add(fact[1]+" "+fact[2])
             prior=set()
             for sentence in re.split(r'(?<=[.!?])\s+|[;\n]',passage.split(' / Q: ')[-1]):
                 words=terms(sentence)
                 # Don't cross contrasting clauses or carry a number over
                 # from a second named subject in the same passage.
-                if re.search(r"(?i)\b(while|whereas|but|versus|instead|except)\b",sentence):
+                if re.search(r"(?i)\b(?:and|or|who|whose|which|although|while|whereas|but|versus|instead|except)\b|,\s+(?:[a-z]+\s+)?(?:had|has|needed|wants?|required|requested)\b",sentence):
+                    # Do not project quantities from a second clause or use
+                    # that clause as the subject for the next sentence.
                     prior=set()
                     continue
                 linked=bool(re.match(r'(?i)^(?:there (?:were|was)|it (?:requires|needed|has)|they (?:wanted|needed))\b',sentence))

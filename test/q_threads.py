@@ -340,3 +340,22 @@ with tempfile.TemporaryDirectory() as tmp,patch.object(Path,'home',return_value=
     assert not c.execute("SELECT 1 FROM approvals WHERE task=?",(task,)).fetchone()
     assert not c.execute("SELECT 1 FROM job_registrations WHERE task=?",(task,)).fetchone()
    print("PASS A single linked request persists before the reaction and repeats bind to its hold with no new authority")
+
+  def counted(label,count):
+   return w.create("q",dict(source_id=label,title=label,instructions="Find relevant openings",
+                    target=count,metric="applications",unit="verified submissions to distinct employers"),"777","850")["id"]
+  active=counted("Career opportunities",5)
+  with w.db() as c:
+   c.execute("UPDATE work SET due=? WHERE id=?",(stamp+600,active))
+   for i,stage in enumerate(("confirmed","uncertain","submitted","candidate")):
+    c.execute("INSERT INTO goal_items VALUES(?,?,?,?,?,?,?,?)",
+              (active,str(i),"Org "+str(i),"https://example.org/"+str(i),stage,"receipt" if i==0 else None,"",stamp))
+  reply=receive(940,None,"How many jobs have you applied to so far?")
+  assert reply and "1 of 5" in reply["text"] and "2" in reply["text"] and view(940)[0]==active,reply
+  assert not receive(941,None,"How many jobs have you applied to and email the list")
+  other=counted("Another search",7)
+  assert not receive(942,None,"How are my job applications going?")
+  assert "1 of 5" in receive(943,None,"Any update on my 5 applications?")["text"]
+  assert not receive(944,None,"Any update on my 4 applications?")
+  assert view(943)[0]==active
+  print("PASS A unique job goal reports only verified receipts, keeps unresolved sends separate and respects the requested count")
