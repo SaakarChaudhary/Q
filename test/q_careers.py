@@ -95,3 +95,9 @@ assert not site.workday_asset(tenant,{},asset)
 assert not site.workday_asset(tenant,{'public':True,'post':tenant+'/submit'},asset)
 assert not site.workday_asset('https://sample.example',{'public':True},asset)
 print('PASS Only anonymous public Workday pages may load allowlisted presentation assets')
+vendor='https://www.myworkday.com/wday/asset/uic-shared-vendors/'
+for name in ('shared-vendors.min.js','2.390.0/shared-vendors.min.js'):
+    assert site.workday_asset(tenant,{'public':True},dict(asset,url=vendor+name))=='https://www.myworkday.com'
+assert not site.workday_asset(tenant,{'public':True},dict(asset,url=vendor+'2.390.0/other.js'))
+assert not site.workday_asset(tenant,{'public':True},dict(asset,url=vendor+'shared-vendors.min.js?state=private'))
+print('PASS Workday vendor scripts retain exact path, version and query constraints')

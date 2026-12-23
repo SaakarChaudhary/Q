@@ -224,8 +224,9 @@ def request(site,req,body):
     try:
         client.request(req["method"],(u.path or "/")+("?"+u.query if u.query else ""),body or None,headers)
         res=client.getresponse()
-        data=res.read(2_000_001)
-        if len(data)>2_000_000:
+        limit=4_000_000 if req.get("static_workday") and name.endswith(".myworkdaycdn.com") else 2_000_000
+        data=res.read(limit+1)
+        if len(data)>limit:
             raise ValueError("Response exceeds limit")
         return dict(status=res.status,headers={k.lower():v for k,v in res.getheaders()
                   if k.lower() in ("location","content-type","set-cookie","content-security-policy","content-encoding")},
@@ -251,7 +252,9 @@ def workday_asset(site,spec,req):
     if (not site.endswith('.myworkdayjobs.com') or spec.get('public') is not True
             or spec.get('post') or spec.get('receipt_only') or req.get("method")!="GET"
             or req.get("body") or req.get('resource') not in ('script','stylesheet')):return
-    match=re.fullmatch(r"(https://(?:www|wd[0-9]+)\.myworkdaycdn\.com)/wday/asset/(?:[a-zA-Z0-9_-]+/)+[a-zA-Z0-9_.-]+\.(?:js|css)",req["url"])
+    if re.fullmatch(r"https://www\.myworkday\.com/wday/asset/uic-shared-vendors/(?:[0-9]+(?:\.[0-9]+){1,4}/)?shared-vendors\.min\.js",req["url"]):
+        return "https://www.myworkday.com"
+    match=re.fullmatch(r"(https://(?:www|wd[0-9]+)\.myworkdaycdn\.com)/wday/asset/(?:[a-zA-Z0-9_-]+(?:[.][a-zA-Z0-9_-]+)*/)+[a-zA-Z0-9_.-]+\.(?:js|css)",req["url"])
     if match:return match[1]
 
 
@@ -335,7 +338,15 @@ def run(root,spec,transport=request,*,before_post=None,resolve_fields=None):
                         cdn=workday_asset(site,spec,req)
                         if cdn:
                             try:
-                                asset=transport(cdn,dict(url=url,method="GET",headers={}),b"")
+                                asset=transport(cdn,dict(url=url,method="GET",headers={},static_workday=True),b"")
+                                if asset["status"] in (301,302,303,307,308):
+                                    from urllib.parse import urljoin
+                                    target=urljoin(url,asset["headers"].get("location",""))
+                                    if (target==url or workday_asset(site,spec,dict(req,url=target))!=cdn
+                                            or urlsplit(target).path.rsplit("/",1)[-1]!=urlsplit(url).path.rsplit("/",1)[-1]):
+                                        response=exchange(dict(deny=True))
+                                        continue
+                                    asset=transport(cdn,dict(url=target,method="GET",headers={},static_workday=True),b"")
                                 mime=asset["headers"].get("content-type","").split(";")[0].lower()
                                 if asset["status"]==200 and mime in ("text/css","text/javascript","application/javascript"):
                                     response=exchange(dict(asset,headers={"content-type":mime}))

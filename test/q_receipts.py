@@ -110,6 +110,8 @@ with tempfile.TemporaryDirectory() as td:
         assert req['method']=='GET' and not body
         if host!=origin:
             assert host=='https://www.myworkdaycdn.com' and not req['headers']
+            if "/2026.50.40/" not in req["url"]:
+                return dict(status=307,headers={"location":"/wday/asset/candidate-experience-jobs/2026.50.40/cx-jobs.min.js"},body="")
             return dict(status=200,headers={'content-type':'application/javascript'},
                         body=base64.b64encode(b"document.body.innerHTML='<h1>Engineer R12345</h1><button>Apply</button>'").decode())
         content='<body><script src="https://www.myworkdaycdn.com/wday/asset/candidate-experience-jobs/cx-jobs.min.js"></script></body>'
