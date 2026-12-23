@@ -229,3 +229,15 @@ def routine(folder):
 
 with tempfile.TemporaryDirectory() as d,patch.object(Path,'home',return_value=Path(d)):
     routine(Path(d))
+
+def structured_mail():
+    connected=load('mail',PLUGIN/'connected.py')
+    campaign=load('mailclass',PLUGIN/'campaign.py')
+    msg=dict(subject='Your application',preview=dict(subject='Your application',body='We received your application.'),
+             messageText='<style>'+('x'*2000)+'</style>')
+    assert campaign.response_kind(msg)=='acknowledgement'
+    small=connected.compact(msg)[0]
+    assert campaign.response_kind(small)=='acknowledgement' and isinstance(small['preview'],str)
+    assert campaign.response_kind(dict(msg,messageText='Submission failed.'))!='acknowledgement'
+    print('PASS Structured and reopened mail agree, and contradictory mail never counts')
+structured_mail()

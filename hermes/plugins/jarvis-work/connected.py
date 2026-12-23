@@ -106,7 +106,11 @@ def compact(data):
             yield [part["filename"],part.get("mimeType"),part["body"].get("size")]
         for child in part.get("parts") or []:
             yield from files(child)
-    return [dict({k:(m.get(k) or "")[:1400] for k in keys},
+    def snippet(m):
+        preview=m.get("preview")
+        if isinstance(preview,dict):preview=preview.get("body")
+        return preview[:700] if isinstance(preview,str) else ""
+    return [dict({k:(m.get(k) or "")[:1400] for k in keys},preview=snippet(m),
                  attachments=list(files(m.get("payload") or {}))[:20]) for m in rows[-5:]]
 
 

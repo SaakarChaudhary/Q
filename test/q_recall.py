@@ -164,3 +164,21 @@ with tempfile.TemporaryDirectory() as folder, patch.object(Path, 'home',return_v
         assert turn(203,'What was the Blue Finch colour? Also remind me in 5 minutes to sketch.')['action']=='skip'
     assert len(reminders())==3 and 'Teal.' in sent.await_args.args[1]
     print('PASS Multiple reads and reminders commit once. Unsupported clauses leave the entire request untouched')
+    deadlines=[dict(source='previous Telegram reply',text='Juniper needs confirmation by 14 May.')]
+    assert '14 May' in r.answer(w,'What was the deadline for Juniper?',deadlines)
+    assert not r.answer(w,'What was the deadline for Juniper?',deadlines+[dict(source='previous Telegram reply',text='Juniper needs confirmation by 17 May.')])
+    assert not r.answer(w,'What was the deadline for Juniper?',[dict(source='previous Telegram reply',text='Juniper requested a quote. Aspen needs confirmation by 15 March.')])
+    print('PASS Prior dates require one subject, one date and no conflicting record')
+    assert w.continuity.reminder_spec(w,'remind me in a minute to review',None,10)==(70,'review')
+    assert w.continuity.reminder_spec(w,'remind me in an hour to check',None,10)==(3610,'check')
+    assert w.continuity.reminder_spec(w,'remind me in half an hour to check',None,10)==(1810,'check')
+    assert not w.continuity.reminder_spec(w,'remind me in a little while to check',None,10)
+    print('PASS Relative deadlines use the same parser in simple and compound requests')
+    sequence=[(str(i),(stamp,text,'')) for i,(stamp,text) in enumerate([
+        (ago(2),'What about the workshop?'),(ago(2)+120,'Where is the projector?'),
+        (ago(1),'Workshop details?'),(ago(1)+120,'Projector pickup?'),
+        (now-30,'Which workshop?')])]
+    assert r.followup_weights(w,sequence,now)=={'projector':2}
+    assert not r.followup_weights(w,sequence[:-2]+sequence[-1:],now)
+    assert not r.followup_weights(w,sequence,now+3600)
+    print('PASS Repeated cross-topic sequences anticipate related questions only while the topic is recent')

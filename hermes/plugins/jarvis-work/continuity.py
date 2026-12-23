@@ -341,7 +341,7 @@ def replies(w):
                         if not direct or address!=x["recipient"] or x["confirmed"]:continue
                         # Require delivery to the chosen inbox; never count an unrelated acknowledgement.
                         if not re.search(r"(?i)received your application|application (?:has been |was )?received",
-                                         m.get("preview","")+" "+topic):continue
+                                         w.campaign.preview_text(m)+" "+topic):continue
                     with w.db() as c:
                         if not c.execute("""SELECT 1 FROM work WHERE id=? AND revision=? AND status!='cancelled'""",
                                          (x["task"],x["revision"])).fetchone():continue
@@ -369,7 +369,7 @@ def replies(w):
 
 
 SMALL_NUMBERS="zero one two three four five six seven eight nine ten eleven twelve".split()
-REMIND=re.compile(r"(?i)(?:please )?remind me in (\d{1,4}|[a-z]+) (mins?|minutes?|hrs?|hours?|days?) (?:to |about )(.{1,280})")
+REMIND=re.compile(r"(?i)(?:please )?remind me in (\d{1,4}|[a-z]+|half an|a couple of) (mins?|minutes?|hrs?|hours?|days?) (?:to |about )(.{1,280})")
 STATUS=re.compile(r"(?i)(?:what(?:'s| is) (?:still )?(?:running|pending)|what are you (?:working on|tracking)|(?:show |list )?(?:my |all )?(?:active |open |pending )?(?:tasks|goals)|task status)[?.! ]*")
 
 
@@ -501,8 +501,11 @@ def reminder_spec(w,text,received,now):
     count,unit,body=match.groups()
     if w.SECRET.search(body) or re.search(r"(?i)\b(every|daily|weekly|monthly|recurring|password|otp|pin)\b|https?://",body):return None
     n=int(count) if count.isdecimal() else SMALL_NUMBERS.index(count.lower()) if count.lower() in SMALL_NUMBERS else 0
-    if not n:return None
     unit=unit.lower()
+    if count.lower() in ('a','an') and not unit.endswith('s'):n=1
+    if count.lower()=='a couple of' and unit.endswith('s'):n=2
+    if count.lower()=='half an' and unit=='hour':n,unit=30,'minutes'
+    if not n:return None
     delay=n*(60 if unit.startswith("m") else 86400 if unit.startswith("d") else 3600)
     if delay>31*86400:return None
     start=int(received.timestamp()) if isinstance(received,datetime) and received.tzinfo else now

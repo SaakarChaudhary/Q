@@ -261,6 +261,23 @@ def routines(w,turns,now):
                   key=lambda x:(-x[1],x[0]))[:12]
 
 
+def followup_weights(w,turns,now):
+    """Learn likely next subjects only from repeated owner question sequences."""
+    recent=sorted((stamp,ask) for _,(stamp,ask,_) in turns if 0<=now-stamp<42*86400)
+    if not recent or now-recent[-1][0]>1800:return {}
+    def subjects(ask):
+        return {v for v in terms(ask) if len(v)>=4 and v in ask.casefold() and v.isalpha()}
+    here=subjects(recent[-1][1])
+    if not here:return {}
+    support={}
+    for (start,before),(end,after) in zip(recent,recent[1:]):
+        if not 0<end-start<=900 or not after.strip().endswith('?'):continue
+        if not (here & subjects(before)):continue
+        for term in subjects(after)-here:
+            support.setdefault(term,set()).add(datetime.fromtimestamp(end,w.continuity.ZONE).date())
+    return {term:len(days) for term,days in support.items() if len(days)>=2}
+
+
 def anticipate(turns,likely,index):
     """Warm concrete prior questions that recur at this local time, across different days."""
     weights=dict(likely)
@@ -295,7 +312,10 @@ def refresh(w):
     ids=[int(mid) for mid,_ in turns]
     docs=archive(w,owner,limit,turns,ids)
     active=live(w,owner)
-    likely=routines(w,turns,now)
+    weights=Counter(dict(routines(w,turns,now)))
+    transitions=followup_weights(w,turns,now)
+    weights.update(transitions)
+    likely=weights.most_common(12)
     # Prepare the evidence for repeated subjects and unfinished work ahead of time.
     # Only use live rows after re-reading the current revision on a real request.
     topics={k for k,_ in likely}
@@ -306,7 +326,7 @@ def refresh(w):
     high=max(ids,default=0)
     if version!=signature(w) or owner!=w.owner():return
     prepared=dict(owner=owner,at=now,version=version,high=high,archive=docs,index=index,
-                  likely=likely,active=active,packs=packs,questions=anticipate(turns,likely,index))
+                  likely=likely,transitions=transitions,active=active,packs=packs,questions=anticipate(turns,likely,index))
     _ready=prepared
     similarities(w,'context',[d[2] for d in docs+active],True)
     return prepared
@@ -540,9 +560,35 @@ def excerpt(text,items):
     if len(hits)==1:return 'From earlier — “'+hits.pop()+'”'
 
 
+_DATE=re.compile(r"(?i)\b(?:[0-3]?\d(?:st|nd|rd|th)?\s+)?(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)(?:\s+\d{1,2}(?!\d))?(?:,? \d{4})?\b")
+_DUE=re.compile(r"(?i)\b(?:due|deadline|before|by|no later than|until|expires?)\b")
+
+
+def past_deadline(text,items):
+    if not _DUE.search(text):return
+    subjects=terms(text)-terms('due deadline before until expires expiry date time')
+    subjects={k for k in subjects if k in text.casefold()}
+    if not subjects:return
+    matches=set()
+    for item in items:
+        if item['source'] not in ('past chat','previous Telegram reply','past answer'):continue
+        body=item['text']
+        if item['source']=='past chat' and ' / Q: ' not in body:continue
+        for line in re.split(r'[.!?;\n]',body.split(' / Q: ')[-1]):
+            if not subjects<=terms(line) or not _DUE.search(line):continue
+            if re.search(r'(?i)\b(?:not|cancelled|changed|extended|updated|while|but|instead|no longer|or|and|if)\b',line):return
+            dates=list(_DATE.finditer(line))
+            if len(dates)!=1 or not re.search(r'\d',dates[0][0]):return
+            if re.search(r'(?i)\b(?:at|[0-9]{1,2}:[0-9]{2}|[0-9]+ ?[ap]m)\b',line):return
+            matches.add(dates[0][0])
+    if len(matches)==1:return "The deadline was "+matches.pop()+"."
+
+
 def answer(w,text,items):
     """One small read-only request to Q's configured provider. A miss defers to Hermes."""
     if not items or not can_answer(w,text):return
+    if _DUE.search(text):
+        return past_deadline(text,items)
     # A close paraphrase of a recently answered historical question can
     # use its own paired reply. Never replay an answer to a mutable query.
     if (re.search(r"(?i)\b(?:was|were|did)\b",text) and not re.match(r"(?i)^how (many|much|long)",text)

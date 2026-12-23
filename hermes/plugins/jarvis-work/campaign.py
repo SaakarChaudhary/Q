@@ -1068,9 +1068,16 @@ def acknowledgement(text):
                for line in re.split(r"[\n.!]+",text))
 
 
+def preview_text(message):
+    preview=message.get("preview")
+    if isinstance(preview,dict):preview=preview.get("body")
+    return preview if isinstance(preview,str) else ""
+
+
 def response_kind(message):
     """Classify an inbound lead for review. Never use these hints as application proof."""
-    text=" ".join(str(message.get(k) or "") for k in ("subject","preview")).casefold()
+    text="\n".join((str(message.get("subject") or ""),preview_text(message),
+                    str(message.get("messageText") or "")[:1400])).casefold()
     if re.search(r"not moving forward|regret to inform|not (?:been )?selected|other candidates|not proceeding",text):
         return "rejection"
     if re.search(r"undeliverable|delivery status notification|delivery failed",text):
