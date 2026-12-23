@@ -119,6 +119,40 @@ with tempfile.TemporaryDirectory() as folder, patch.object(Path, 'home',return_v
         with w.db() as c:
             assert c.execute("SELECT reply FROM conversation_turns WHERE anchor=132").fetchone()[0]=='131'
         print('PASS Automatically inferred earlier topic uses quick recall')
+    # Re-open an old message without relying on the live chat window or own-message flag.
+    notice="Juniper Hall's deadline was 12 May. The venue had 18 seats."
+    index={"777:135":{"t":notice,"ts":now-86000}}
+    index.update({f"777:{n}":{"t":"Maple Hall's deadline was 11 June.","ts":now} for n in range(136,151)})
+    index["888:134"]={"t":notice,"ts":now}
+    def quoted(ask,mid=151,reply=135,body=notice,own=False,**kw):
+        event=Obj(source=src,internal=False,message_id=str(mid),reply_to_message_id=str(reply),
+                  reply_to_text=body,reply_to_is_own_message=own,text=ask,**kw)
+        return asyncio.run(plugin.dispatch_turn(event,gateway))
+    with patch.object(plugin,"sent",return_value=index),patch.object(r,"small_answer",return_value=None) as llm:
+        ask="What was the deadline again?"
+        assert quoted(ask)["action"]=="skip"
+        assert "12 May" in sent.await_args.args[1] and sent.await_args.kwargs["reply_to"]=="151"
+        assert quoted("How many seats were there?",152,own=True)["action"]=="skip"
+        assert "18 seats" in sent.await_args.args[1]
+        llm.assert_not_called()
+        before=sent.await_count
+        for i,kw in enumerate([dict(body="Altered"),dict(reply=134),dict(reply=200),dict(raw_message=Obj(quote="portion")),
+                              dict(media_urls=["file"]),dict(raw_message=Obj(forward_date="x"))]):
+            assert not quoted(ask,153+i,**kw)
+        for i,other in enumerate(["What was Maple's deadline?", "What was the deadline and email the team?",
+                                  "What was the deadline? Apply for it", "How many seats were there and book two?"]):
+            assert not quoted(other,161+i,own=True)
+        # A question with no direct extraction still gets only the requested message.
+        view={"reply":"135"}
+        scoped=r.context(w,"777","161","What was Maple's deadline?",view)
+        assert "12 May" in scoped and "11 June" not in scoped
+        assert not r.context(w,"777","161",ask,dict(view,reply_state="partial"))
+        for i,body in enumerate([notice+" New date 18 July.",notice+" Maple's deadline was 10 May.",notice+" Actually, it was moved to 15 May.",
+                                 notice+" Reply to approve or cancel.",notice+" Your OTP is 123456."]):
+            index["777:135"]["t"]=body
+            assert not quoted(ask,170+i,body=body)
+        assert sent.await_count==before
+    print("PASS Native replies recover one earlier fact past 15 newer notices and reject mismatches, conflicts, writes and partial quotes")
     # A bounded read about past results must not consume a request to act.
     compare="Of the venues you already looked at, which two worked best and why? Keep it short, no new search or changes."
     assert r.recap_question(w,compare)

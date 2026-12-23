@@ -641,11 +641,44 @@ def _matching_dates(day,month,years):
         except ValueError:continue
 
 
-def past_deadline(text,items):
+def can_quote(w,body):
+    if not safe(w,body) or len(body)>2400:return False
+    return not re.search(r"(?i)\b(?:approve|approval|allow once|send this|payment|bank|medical|"
+                 r"moved|cancelled|updated|correction|actually|revised|extended|changed|instead|superseded)\b",body)
+
+
+def quoted_fact(w,question,body):
+    """Extract only historical facts from a single verified Telegram message."""
+    if not can_answer(w,question) or not can_quote(w,body):return
+    if re.search(r"(?i)\b(?:or|but|unless|submit|confirm|sign|pay|contact|reply|execute|retry|"
+                 r"book|forward|continue|resume|message|purchase|register|publish|remind|renew)\b",question):return
+    item=dict(source="previous Telegram reply",text=body)
+    if _DUE.search(question):
+        if any(not _DUE.search(line) and _DATE.search(line) for line in re.split(r"[.!?;\n]",body)):return
+        # Only a native reply can omit the subject. A different named subject
+        # must still match the same clause in the quoted text.
+        generic=re.fullmatch(r"(?i)\s*(?:what|when) (?:was|were) (?:(?:the|that|this|its|it) )?"
+                             r"(?:deadline|due(?: date)?)(?: again)?[ ?!.]*",question)
+        return past_deadline(question,[item],anchored=bool(generic))
+    unit=re.fullmatch(r"(?i)\s*how many ([a-z]{3,}) (?:were there|was that|did (?:it|they) have)(?: again)?[ ?!.]*",question)
+    if unit:
+        # Do not select between totals, alternatives, ranges or changes.
+        lines=[line for line in re.split(r"(?<=[.!?])\s+|[;\n]",body)
+               if re.search(r"\b"+unit[1]+r"\b",line,re.I)]
+        if len(lines)!=1 or re.search(r"(?i)\b(?:or|not|but|if|about|almost|over|under|up to|at least|at most|roughly|around|approximately|no|more|less|than|nearly)\b",lines[0]):return
+        m=re.fullmatch(r"(?i)[^\d~<>+\-–—]*?(\d{1,3}(?:,\d{3})*|\d+)\s+("+unit[1]+r")[.! ]*",lines[0])
+        if m:return f"{m[1]} {m[2]}."
+        return
+    if re.match(r"(?i)^how (many|much|long)\b",question):return answer(w,question,[item])
+    return excerpt(question,[item])
+
+
+def past_deadline(text,items,*,anchored=False):
     if not _DUE.search(text):return
     subjects=terms(text)-terms('due deadline before until expires expiry date time')
     subjects={k for k in subjects if k in text.casefold()}
-    if not subjects:return
+    if anchored:subjects=set()
+    elif not subjects:return
     matches=set()
     for item in items:
         if item['source'] not in ('past chat','previous Telegram reply','past answer'):continue

@@ -376,6 +376,7 @@ async def dispatch_turn(event,gateway,**kwargs):
     kind=decision["_quick"]
     if timing and kind=="status":
         route="combined" if getattr(event,"_q_parts",None) else "memory" if getattr(event,"_q_recall",False) else "direct"
+        if decision.get("quoted"):route="quoted"
         if getattr(event,"_q_recap",False):route="recap"
         timing[0][2]=route+"_busy" if getattr(event,"_busy_observed",False) else route
     result=None
@@ -538,6 +539,24 @@ def incoming(event,gateway,**kwargs):
             if re.fullmatch(r"(?i)\s*(?:stop|pause|cancel) (?:my )?job (?:search|applications)[.!]?\s*",event.text or ""):
                 work.campaign.deactivate(c)
                 return {"action":"rewrite","text":"Saved job searches paused. Acknowledge briefly. No new dispatches."}
+        if (origin=="q" and plain and event.reply_to_message_id and not getattr(raw,"quote",None)
+                and memory.can_answer(work,event.text)):
+            # A missing own-message flag is common for Telegram replies. Require
+            # an exact private sent record and keep task-bound decisions separate.
+            mid=str(event.reply_to_message_id)
+            if (mid.isdigit() and str(event.message_id).isdigit() and int(mid)<int(event.message_id)
+                    and work.conversation.binding(c,owner,mid) is None):
+                index=sent(origin)
+                record=index.get(f"{owner}:{mid}") if isinstance(index,dict) else None
+                body=record.get("t") if isinstance(record,dict) else None
+                if body==getattr(event,"reply_to_text",None) and memory.can_quote(work,body):
+                    # The full agent and the next follow-up get the same scoped evidence
+                    # even when no short answer can be extracted from this message.
+                    memory.remember(owner,event.message_id,event.text,[dict(source="previous Telegram reply",text=body)])
+                    fact=memory.quoted_fact(work,event.text,body)
+                    if fact:
+                        return {"_quick":"status","text":fact,"quoted":True}
+                return  # Never substitute a different topic for an unresolved native reply.
         if reply and origin=="q" and plain:
             body=(event.text or "").strip()
             if work.conversation.STATUS.fullmatch(body):
