@@ -38,6 +38,10 @@ evidence: source names, observed facts and dates, up to 800 characters.
     prompt+=work.execution.GUIDE+"\n"+work.planner.prompt()+work.outcomes.prompt()
     context["now"]=datetime.now(ZoneInfo("Asia/Kolkata")).isoformat()
     context["recurring"]=bool(row["cadence"])
+    if row["cadence"] and not row["expires"]:
+        prompt+=("This is an ongoing read-only routine. Complete this occurrence now. "
+                 "Use done for a complete verified report. The scheduler owns future occurrences. "
+                 "Do not create a new schedule. Keep any reusable method in lesson, without personal data.\n")
     context["details"]=row.get("details",{})
     gap=context["details"].get("outcome",{}).get("prior_check")
     if gap:

@@ -41,14 +41,9 @@ def normal(text):
 def same_request(c,row,args,goal,title,cadence,expires,mode,stop):
     if row["cadence"]!=cadence or row["mode"]!=mode or normal(row["stop"])!=normal(stop):
         return False
-    if not cadence and time.time()-row["changed"]>900:
-        return False
-    if args.get("at") and row["due"]!=int(dt.datetime.fromisoformat(args["at"].replace("Z","+00:00")).timestamp()):
-        return False
-    if row["expires"]!=expires or normal(row["goal"])!=normal(goal) or normal(row["title"])!=normal(title):
-        return False
-    plan=c.execute("SELECT links FROM plans WHERE task=?",(row["id"],)).fetchone()
-    return not plan or json.loads(plan[0])==args.get("links",[])
+    if not row["automatic_deadline"] and row["expires"]!=expires:return False
+    # Preserve punctuation, identifiers and case in constraints and destinations.
+    return row["goal"]==goal and row["title"]==title
 
 
 def attach(c,task,a,now,chat):

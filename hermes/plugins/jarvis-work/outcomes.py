@@ -262,14 +262,14 @@ def check(w,row,result,judge):
 
 def hold(row,reason):
     decision_count=int(bool(row["details"]["outcome"]["prior_check"]))
-    retry=decision_count<1 and (row["expires"] or 0)>time.time()+120
+    retry=decision_count<1 and (not row["expires"] or row["expires"]>time.time()+120)
     return dict(state="blocked",temporary=retry,summary=reason,evidence="Outcome not confirmed.",
         signal="review",plan=dict(step="continue" if retry else "ask",reason=reason,notify=not retry),
         _gap=reason)
 
 
 def record(c,row,result,status,now):
-    ok=status=="completed"
+    ok=status=="completed" or (status=='waiting' and bool(result.get('_checks')) and not row['expires'] and bool(row['cadence']))
     if ok and result.get("_file"):
         f=result["_file"]
         c.execute("INSERT OR REPLACE INTO files VALUES(?,?,?,?,?,?)",(row["id"],row["revision"],row["due"],f["digest"],f["format"],f["count"]))

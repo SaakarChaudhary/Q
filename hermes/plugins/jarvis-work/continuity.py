@@ -47,6 +47,8 @@ def target(url):
 
 def schema(c):
     """Called under BEGIN IMMEDIATE. Existing installs keep all legacy receipts."""
+    c.execute("""CREATE TABLE IF NOT EXISTS agenda_cache(
+        slot INTEGER PRIMARY KEY CHECK(slot=1), owner TEXT, stamp INTEGER, summary TEXT)""")
     c.execute("""CREATE TABLE IF NOT EXISTS action_identity(
         fingerprint TEXT PRIMARY KEY, approval TEXT NOT NULL, stamp INTEGER NOT NULL)""")
     c.execute("CREATE INDEX IF NOT EXISTS identity_by_action ON action_identity(approval)")
@@ -371,6 +373,118 @@ REMIND=re.compile(r"(?i)(?:please )?remind me in (\d{1,4}|[a-z]+) (mins?|minutes
 STATUS=re.compile(r"(?i)(?:what(?:'s| is) (?:still )?(?:running|pending)|what are you (?:working on|tracking)|(?:show |list )?(?:my |all )?(?:active |open |pending )?(?:tasks|goals)|task status)[?.! ]*")
 
 
+AGENDA=re.compile(
+    r"(?:(?:hey |yo )?(?:q )?(?:please )?)"
+    r"(?:what(?:'?s| is) (?:still )?(?:on my (?:plate|agenda|schedule|list)|pending|left for me|due)|"
+    r"what (?:do i have|have i got) (?:on my plate|on today|today|left today|pending)|"
+    r"(?:show (?:me )?|give me )?(?:my |today'?s )?(?:agenda|to[- ]?do list|pending tasks)|"
+    r"what (?:needs my attention|do i need to do)(?: today)?)"
+    r"(?: (?:today|right now|now|for today|please))?[?.! ]*")
+
+
+def _label(w,value):
+    s=" ".join(str(value or "").split())
+    if not s or w.SECRET.search(s) or re.search(r"(?i)https?://|@|\d{6,}|\b(?:otp|passcode|password|verification code)\b",s):
+        return "Private item"
+    return re.sub(r"[\[\]*_~<>|"+chr(96)+r"]","",s)[:90]
+
+
+def save_agenda(w,now,status,calendars,items):
+    """Keep a single owner-bound snapshot. No mail bodies, event links or participants."""
+    events=set()
+    due=[]
+    for calendar in calendars:
+        for event in calendar:
+            if event.get("status")=="cancelled":continue
+            try:
+                def when(bound):
+                    if bound.get("dateTime"):
+                        dt=datetime.fromisoformat(bound["dateTime"].replace("Z","+00:00"))
+                        if dt.tzinfo is None:raise ValueError
+                        return dt
+                    return datetime.fromisoformat(bound["date"]).replace(tzinfo=ZONE)
+                start,end=when(event["start"]),when(event["end"])
+                if end<=now or end<=start:continue
+                events.add((int(start.timestamp()),int(end.timestamp()),"date" in event["start"],
+                            _label(w,event.get("summary"))))
+            except (KeyError,ValueError,TypeError,AttributeError):
+                continue
+    for item in items:
+        if item.get("completed"):continue
+        date=item.get("dueDate") or item.get("due")
+        if not date:
+            match=re.search(r"📅\s*(\d{4}-\d\d-\d\d)",item.get("raw",""))
+            date=match[1] if match else ""
+        if isinstance(date,str) and re.fullmatch(r"\d{4}-\d\d-\d\d",date):
+            due.append((date,_label(w,item.get("title"))))
+    calendar_checks=[v for k,v in status.items() if k.startswith("calendar")]
+    data=dict(events=sorted(events)[:100],due=sorted(due,reverse=True)[:100],
+              calendar=bool(calendar_checks) and all(x=="ok" for x in calendar_checks),
+              tasks=status.get("tasks")=="ok")
+    with w.db() as c:
+        c.execute("""INSERT INTO agenda_cache VALUES(1,?,?,?) ON CONFLICT(slot) DO UPDATE SET
+          owner=excluded.owner,stamp=excluded.stamp,summary=excluded.summary
+          WHERE excluded.stamp>=agenda_cache.stamp""",
+          (w.key(w.owner()),int(now.timestamp()),json.dumps(data,ensure_ascii=False)))
+
+
+def agenda_reply(w,chat,text):
+    """Answer small owner reads from the current ledger plus the latest scheduled scan."""
+    if not isinstance(text,str) or len(text)>120:return
+    query=" ".join(text.lower().replace("’","'").replace(","," ").split())
+    if not AGENDA.fullmatch(query):return
+    now=int(time.time())
+    today=datetime.fromtimestamp(now,ZONE).date().isoformat()
+    with w.db(readonly=True) as c:
+        cache=c.execute("SELECT stamp,summary FROM agenda_cache WHERE slot=1 AND owner=?",
+                        (w.key(chat),)).fetchone()
+        open_tasks=[x for x in overview(c,chat) if x["status"]!="completed"]
+        approvals=c.execute("""SELECT count(*) FROM approvals
+            WHERE origin='q' AND state='pending' AND expires>?""",(now,)).fetchone()[0]
+        questions=c.execute("""SELECT count(*) FROM goal_questions g JOIN work w
+            ON w.id=g.task AND w.revision=g.revision JOIN goal_items i ON i.task=w.id AND i.identity=g.identity
+            WHERE w.chat=? AND w.origin='q' AND w.status IN ('running','waiting')
+              AND g.answer IS NULL AND i.stage='question' AND w.expires>?""",(chat,now)).fetchone()[0]
+    lines=[]
+    if approvals:lines.append(f"{approvals} approval{'s' if approvals!=1 else ''} waiting for you.")
+    if questions:lines.append(f"{questions} open question{'s' if questions!=1 else ''} for you.")
+    recent=cache and 0<=now-cache["stamp"]<=5400
+    if recent:
+        data=json.loads(cache["summary"])
+        events=[]
+        for start,end,all_day,title in data["events"]:
+            dt=datetime.fromtimestamp(start,ZONE)
+            if end<=now or dt.date().isoformat()>today:continue
+            when="All day" if all_day else "Now" if start<=now else dt.strftime("%I:%M %p").lstrip("0")
+            events.append(when+" · "+title)
+        lines.extend(events[:3])
+        if len(events)>3:lines.append(f"Plus {len(events)-3} more calendar items.")
+        due=[name for day,name in data["due"] if day==today]
+        past=[name for day,name in data["due"] if day<today]
+        if due:lines.append("Due today · "+", ".join(due[:3])+(f" and {len(due)-3} more" if len(due)>3 else ""))
+        if past:
+            if not lines and not open_tasks and data["calendar"] and data["tasks"]:
+                lines.append("No upcoming meetings or new deadlines showing for today.")
+            lines.append(f"{len(past)} older task{'s' if len(past)!=1 else ''} still marked overdue.")
+    for item in open_tasks[:3]:
+        progress=item.get("progress")
+        state=item.get("action") or item["status"]
+        if progress:state+=f" · {progress['confirmed']} of {progress['target']} {progress['unit']}"
+        lines.append(_label(w,item["title"])+" · "+state)
+    if len(open_tasks)>3:lines.append(f"Plus {len(open_tasks)-3} more open in Q.")
+    if not recent:
+        if not lines:lines.append("I have no open tasks or approvals in Q.")
+        lines.append("I don’t have a recent calendar or task-list check.")
+    else:
+        if not lines:
+            lines.append("Nothing due or upcoming in the records I checked." if data["calendar"] and data["tasks"]
+                         else "I have no open tasks or approvals in Q.")
+        missing=[name for name in ("calendar","tasks") if not data[name]]
+        stamp=datetime.fromtimestamp(cache["stamp"],ZONE).strftime("%I:%M %p IST").lstrip("0")
+        lines.append("Calendar and tasks checked at "+stamp+(". Incomplete check for "+" and ".join(missing)+"." if missing else "."))
+    return "\n".join(lines)
+
+
 def clock_reply(text):
     """Only unambiguous local clock reads. Leave other places and mixed requests alone."""
     if not isinstance(text,str):return
@@ -379,6 +493,42 @@ def clock_reply(text):
         return datetime.fromtimestamp(time.time(),ZONE).strftime("It’s %I:%M %p IST.").replace("It’s 0","It’s ")
     if re.fullmatch(r"what(?:'s| is) (?:the date(?: today)?|today's date)|what (?:day|date) is (?:it|today)",query):
         return datetime.fromtimestamp(time.time(),ZONE).strftime("It’s %A, %d %B %Y in India.")
+
+
+def reminder_spec(w,text,received,now):
+    match=REMIND.fullmatch(text)
+    if not match:return
+    count,unit,body=match.groups()
+    if w.SECRET.search(body) or re.search(r"(?i)\b(every|daily|weekly|monthly|recurring|password|otp|pin)\b|https?://",body):return None
+    n=int(count) if count.isdecimal() else SMALL_NUMBERS.index(count.lower()) if count.lower() in SMALL_NUMBERS else 0
+    if not n:return None
+    unit=unit.lower()
+    delay=n*(60 if unit.startswith("m") else 86400 if unit.startswith("d") else 3600)
+    if delay>31*86400:return None
+    start=int(received.timestamp()) if isinstance(received,datetime) and received.tzinfo else now
+    due=min(start,now)+delay
+    if re.search(r"(?i)(?:[?;]|\b(?:and then|also|remind me|then|afterwards)\b|\band (?:send|tell|create|email|call|message|check|schedule|ask|book)\b)",body):return
+    return due,body
+
+
+def clauses(text):
+    if not isinstance(text,str) or len(text)>500:return []
+    parts=re.split(r"(?i)(?:[?.!]\s+|[,;]\s*|\s+(?:and(?: then)?|then|also)\s+|\n+)(?:also |and |then )?",text.strip())
+    return [p.strip() for p in parts] if 2<=len(parts)<=4 and all(p.strip() for p in parts) else []
+
+
+def save_reminders(w,chat,mid,plans):
+    """Commit the whole set only after every clause has been resolved."""
+    now=int(time.time())
+    with w.db() as c:
+        c.execute("CREATE TABLE IF NOT EXISTS quick_requests(chat TEXT,mid TEXT,stamp INTEGER,PRIMARY KEY(chat,mid))")
+        if not c.execute("INSERT OR IGNORE INTO quick_requests VALUES(?,?,?)",(chat,str(mid),now)).rowcount:return False
+        for index,(due,body) in enumerate(plans):
+            source="reminder:"+str(mid)+":"+str(index)
+            c.execute("""INSERT INTO work(id,origin,source,worker,kind,goal,title,due,status,chat,anchor,changed)
+                VALUES(?,'q',?,'q','reminder',?,?,?,'waiting',?,?,?)""",
+                (digest("reminder",chat,source),source,body,body,due,chat,mid,now))
+    return True
 
 
 def direct(w,chat,mid,text,received=None):
@@ -391,15 +541,9 @@ def direct(w,chat,mid,text,received=None):
     cancel=re.fullmatch(r"(?i)(?:stop|cancel|remove) (?:my |the )?(?:last |latest )?reminder[.!]?",text)
     if not (match or status or cancel):return False
     if match:
-        count,unit,body=match.groups()
-        if w.SECRET.search(body) or re.search(r"(?i)\b(every|daily|weekly|monthly|recurring|password|otp|pin)\b|https?://",body):return False
-        n=int(count) if count.isdecimal() else SMALL_NUMBERS.index(count.lower()) if count.lower() in SMALL_NUMBERS else 0
-        if not n:return False
-        unit=unit.lower()
-        delay=n*(60 if unit.startswith("m") else 86400 if unit.startswith("d") else 3600)
-        if delay>31*86400:return False
-        start=int(received.timestamp()) if isinstance(received,datetime) and received.tzinfo else now
-        due=min(start,now)+delay
+        parsed=reminder_spec(w,text,received,now)
+        if not parsed:return False
+        due,body=parsed
     with w.db() as c:
         c.execute("CREATE TABLE IF NOT EXISTS quick_requests(chat TEXT,mid TEXT,stamp INTEGER,PRIMARY KEY(chat,mid))")
         if not c.execute("INSERT OR IGNORE INTO quick_requests VALUES(?,?,?)",(chat,str(mid),now)).rowcount:return True

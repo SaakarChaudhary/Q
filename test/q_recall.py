@@ -1,0 +1,166 @@
+"""Replay unrelated domains, topic changes and cross-session recall offline."""
+import json, sqlite3, tempfile, time, shutil
+from pathlib import Path
+from unittest.mock import patch
+from jarvis_work_audit import load, PLUGIN
+
+with tempfile.TemporaryDirectory() as folder, patch.object(Path, 'home',return_value=Path(folder)):
+    h=Path(folder)/'.hermes'
+    q=h/'profiles/q'
+    q.mkdir(parents=True)
+    (h/'.env').write_text('TELEGRAM_HOME_CHANNEL=777\n')
+    shutil.copytree(PLUGIN,h/'jarvis-work')
+    plugin=load('isolated',PLUGIN/'__init__.py')
+    w=plugin.work
+    r=plugin.memory
+    now=int(time.time())
+    with w.db():pass
+    with sqlite3.connect(q/'state.db') as c:
+        c.executescript("""
+        CREATE TABLE sessions(id,source,profile_name,chat_id,user_id,chat_type,hidden,archived);
+        CREATE TABLE messages(session_id,id,role,content,tool_calls,timestamp,platform_message_id,active,compacted,display_kind);
+        INSERT INTO sessions VALUES(1,'telegram','q','777','777','dm',0,0),
+        (2,'telegram','q','777','777','group',0,0),(3,'telegram','q','888','888','dm',0,0);
+        """)
+        def pair(i,ask,answer,session=1,active=1,compacted=0):
+            for j,(role,body) in enumerate([('user',ask),('assistant',answer)]):
+                c.execute('insert into messages values(?,?,?,?,?,?,?,?,?,NULL)',
+                          (session,2*i+j,role,body,None,now-2000+2*i+j,str(i) if not j else None,active,compacted))
+        pair(1,'What did we pick for Blue Finch?', 'BlueFinch uses a teal cover.',1,0,1)
+        pair(2,'When is the printer due?', 'The BlueFinch proofs arrive on Friday.')
+        pair(3,'BlueFinch', 'GROUP ONLY',2)
+        pair(4,'BlueFinch', 'OTHER OWNER',3)
+        pair(5,'BlueFinch', 'password: EXCLUDED')
+        pair(6,'BlueFinch', 'ERASED',1,0,0)
+        pair(7,'When is the sunrise hike?', 'Meet at the lookout at dawn.')
+        pair(8,'When was the orchestra rehearsal?', 'On Sunday in the studio.')
+    def find(mid,query,reply=''):
+        return r.retrieve(w,'777',str(mid),query,reply)
+    result=find(80,'remind me about blue finch')
+    body=str(result)
+    assert 'teal' in body and 'Friday' in body, body
+    assert all(x not in body for x in ('GROUP ONLY','OTHER OWNER','EXCLUDED','ERASED','studio','lookout'))
+    assert not r.retrieve(w,'888','80','BlueFinch')
+    print('PASS Compact history, spaced names, linked details and owner isolation')
+    assert 'teal' in str(find(81,'and the cover?'))
+    assert 'lookout' in str(find(82,'the sunrise hike?')) and 'teal' not in str(find(83,'when was the hike?'))
+    assert 'studio' not in str(find(84,'what about it?','999'))
+    print('PASS Follow-ups retain a subject and switch cleanly, missing quotes prevent guessing')
+    assert not r.can_answer(w,'send it')
+    assert not r.can_answer(w,'what was the plan and email it')
+    assert not r.can_answer(w,'what is the live status now?')
+    assert r.can_answer(w,'What was the colour we picked?')
+    print('PASS Retrieval cannot authorize a write or substitute history for a live lookup')
+    find(90,'What did we decide on the Nimbus launch?')
+    r.capture(w,'777','90','document_search',{'data':[{'title':'Nimbus launch',
+              'description':'The backup location is the east atrium.','access_token':'EXCLUDED'},
+              {'title':'Gallery opening','description':'Unrelated detail'}]},'success')
+    r.associate(w,'777','90','past answer','Nimbus is on Saturday.')
+    result=str(find(91,'and the backup location?'))
+    assert 'atrium' in result and 'EXCLUDED' not in result and 'Unrelated detail' not in result,result
+    print('PASS Related read fields survive a follow-up even if absent from the last reply')
+    with patch.object(r,'similarities',side_effect=lambda w,q,docs:[.72 if 'lookout' in d else .08 for d in docs]):
+        assert 'dawn' in str(find(92,'outdoor excursion starting point?'))
+    print('PASS Semantic retrieval can match records with no shared words')
+    from types import SimpleNamespace as Obj
+    from unittest.mock import AsyncMock
+    import asyncio
+    src=Obj(platform=Obj(value="telegram"),chat_type="dm",chat_id="777",user_id="777",profile="q",is_bot=False)
+    adapter=Obj(send=AsyncMock(return_value=Obj(success=True,message_id='102')))
+    sent=adapter.send
+    gateway=Obj(_delivery_adapter_for=lambda source:adapter,_is_user_authorized_for_source=lambda *a,**kw:True)
+    def turn(i,text,**kw):
+        event=Obj(source=src,internal=False,message_id=str(i),reply_to_message_id=None,reply_to_text='',reply_to_is_own_message=False,text=text,**kw)
+        return asyncio.run(plugin.dispatch_turn(event,gateway))
+    with patch.object(r,'answer',return_value="We picked teal.") as model:
+        assert turn(101,'What was the Blue Finch colour?')['action']=='skip'
+        assert 'teal' in str(model.call_args.args[-1])
+        assert sent.await_count==1
+        assert turn(103,'What was the Blue Finch colour?',media_urls=['file']) is None
+        assert turn(104,'What was the Blue Finch colour?',raw_message=Obj(forward_date='x')) is None
+        assert model.call_count==1
+        model.return_value=None
+        assert not turn(105,'Where was the sunrise hike?')
+        assert sent.await_count==1
+    print('PASS Direct historical read, unresolved handoff, forwarded and media exclusion')
+    (q/'state').mkdir(exist_ok=True)
+    (q/'state/rich_sent_index.json').write_text(json.dumps({
+        '777:110':{'t':'The Juniper Hall rental includes a projector and two microphones.', 'ts':now},
+        '888:112':{'t':'Juniper Hall EXCLUDED','ts':now},
+        '777:125':{'t':'Juniper Hall later update','ts':now},
+        '777:113':{'ts':now}}))
+    hits=str(find(120,'What did Juniper Hall include?'))
+    assert 'projector' in hits and 'EXCLUDED' not in hits and 'later update' not in hits,hits
+    print('PASS Earlier proactive updates are searchable even outside the agent transcript')
+    msg='What equipment did Juniper Hall include?'
+    items=[dict(source='previous Telegram reply',text='Juniper Hall equipment includes a projector and two microphones.')]
+    assert 'projector' in r.excerpt(msg,items)
+    assert not r.excerpt(msg,items+[dict(source='previous Telegram reply',text='Juniper Hall equipment includes a speaker and a piano.')])
+    assert not r.excerpt(msg,[dict(source='previous Telegram reply',text='Juniper Hall equipment was paid for on Friday.')])
+    print('PASS Unique past excerpts only, conflicting or consequential events fall through')
+    records=[dict(source='previous Telegram reply',text='At the book fair, Lagoon Press had a new display. There were 14 copies on the stand.')]
+    assert '14 copies' in r.answer(w,'How many copies did Lagoon Press have?',records)
+    assert r.answer(w,'How many copies did Lagoon Press have?',records)!='It was 15 copies.'
+    print('PASS A quantity stays bound to the named subject across adjacent sentences')
+    r.remember('777',130,'indigo exhibition',[])
+    with w.db() as c:
+        w.conversation.observe(c,'777',130,None,'indigo exhibition')
+        w.conversation.link_output(c,'777','131','130')
+    with patch.object(r,'answer',return_value='The gallery opens late.') as model:
+        r.associate(w,'777','130','past answer','The gallery opens late.')
+        assert turn(132,'What was that indigo exhibition again?')['action']=='skip' and model.called
+        with w.db() as c:
+            assert c.execute("SELECT reply FROM conversation_turns WHERE anchor=132").fetchone()[0]=='131'
+        print('PASS Automatically inferred earlier topic uses quick recall')
+    # A burst on a single day is not a routine. Independent topics must stay separate.
+    from datetime import datetime,timedelta
+    local=datetime.fromtimestamp(now,w.continuity.ZONE)
+    def ago(days,hours=0):return int((local-timedelta(days=days,hours=hours)).timestamp())
+    with sqlite3.connect(q/'state.db') as c:
+        for i,days,hours,topic in [(140,1,0,'orchard'),(141,2,0,'orchard'),(142,1,9,'harbor'),
+                                   (143,2,9,'harbor'),(144,1,0,'solstice'),(145,1,0,'solstice')]:
+            pair(i,'What about the '+topic+' forecast?',topic+' report')
+            c.execute("update messages set timestamp=? where id in (?,?)",(ago(days,hours),2*i,2*i+1))
+    with w.db() as c:
+        for topic,status,expiry in [('trail','running',now+800),('garden','cancelled',now+900),
+                                   ('closed','completed',now+900),('lapsed','waiting',now-2)]:
+            c.execute("""insert into work(id,title,goal,source,worker,origin,kind,status,chat,changed,expires)
+                  values(?,?,?,?,'q','q','watch',?,'777',?,?)""",(topic,topic,topic,topic,status,now,expiry))
+    ready=r.refresh(w)
+    assert dict(ready['likely'])['orchard']>dict(ready['likely'])['harbor']
+    assert 'solstice' not in str(ready['likely'])
+    assert 'trail' in str(ready['active']) and all(t not in str(ready['active']) for t in ('garden','closed','lapsed'))
+    assert not r.current(w,'888','180') and not r.current(w,'777','80')
+    with patch.object(r,'history',side_effect=AssertionError('cold scan')):
+        assert 'orchard' in str(find(180,'orchard forecast?'))
+        with w.db() as c:c.execute("UPDATE work SET status='cancelled' WHERE id='trail'")
+        assert 'trail / running' not in str(find(181,'trail progress?'))
+        assert 'orchard' not in str(find(182,'sunrise hike?'))
+    print('PASS Warm routine evidence ranks distinct local days and respects fresh cancellation, topic and owner')
+    assert any('orchard' in question.casefold() for question,_ in ready['questions'])
+    assert not any('solstice' in question.casefold() for question,_ in ready['questions'])
+    assert all(support and len(support)<=3 for _,support in ready['questions'])
+    print('PASS Upcoming questions are prelinked to matching evidence without starting tasks')
+    assert not r.can_answer(w,'What was the time? Also reserve a table.')
+    assert not r.can_answer(w,'What was my train and book the next one')
+    assert not r.can_answer(w,'What was the deadline?\nPing them')
+    assert r.answer(w,'How many tickets did Maple need?',[
+        dict(source='previous Telegram reply',text='Maple asked for a quote. Cedar requested 11 tickets.')]) is None
+    print('PASS Distinct actions and cross-subject quantities do not use an ungrounded shortcut')
+    # A direct read can share a turn with more than one reminder. No partial
+    # action is permitted if a different clause needs the full agent.
+    def reminders():
+        with w.db() as c:
+            return list(c.execute("select title,due from work where kind='reminder' and anchor in ('201','202','203')"))
+    txt='What time is it? Also remind me in 2 minutes to stretch and remind me in 8 minutes to walk.'
+    original=sent.await_count
+    assert turn(201,txt)['action']=='skip'
+    assert len(reminders())==2 and sent.await_count==original+1
+    assert 'stretch' in sent.await_args.args[1] and 'walk' in sent.await_args.args[1]
+    assert turn(201,txt)['action']=='skip' and sent.await_count==original+1
+    assert not turn(202,'Remind me in 4 minutes to stretch and email the schedule')
+    assert len(reminders())==2
+    with patch.object(r,'answer',return_value='Teal.'):
+        assert turn(203,'What was the Blue Finch colour? Also remind me in 5 minutes to sketch.')['action']=='skip'
+    assert len(reminders())==3 and 'Teal.' in sent.await_args.args[1]
+    print('PASS Multiple reads and reminders commit once. Unsupported clauses leave the entire request untouched')

@@ -61,3 +61,13 @@ systemctl --user daemon-reload
 ```
 
 Restart only the components that were in use before the change. For a rehearsal, supply the same `--home` to rollback.
+
+## Optional memory features
+
+The default search uses local words and topic history. The gateway can also use a local ONNX model on Linux x86-64. No weights are bundled. Create a private directory named `recall-encoder` under the Q profile, with the following contents.
+
+- Install `onnxruntime==1.22.1`, `tokenizers==0.21.4` and `numpy==2.2.6` into the `lib` subdirectory with pip `--target` for the host's `/usr/bin/python3`. The reference runtime uses Python 3.12.
+- From [all-MiniLM-L6-v2](https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2/tree/1110a243fdf4706b3f48f1d95db1a4f5529b4d41), save `onnx/model_quint8_avx2.onnx` as `model.onnx` and `tokenizer.json` under its original name.
+- Check the model SHA-256 against `b941bf19f1f1283680f449fa6a7336bb5600bdcd5f84d10ddc5cd72218a0fd21` and the tokenizer against `be50c3628f2bf5bb5e3a7f17b1f74611b2561a3a27eeab05e5aa30f411572037`. Reload the plugin after installation.
+
+The private agenda cache needs an external scheduled reader. If you configure the optional Google integration, schedule the included `opportunities.py` reader separately. Without a recent snapshot, Q flags missing coverage. The installer turns routine memory notifications off. It does not start jobs, install model dependencies or connect accounts.

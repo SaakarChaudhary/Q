@@ -21,6 +21,8 @@ def module(path):
 
 work=module(BASE/"jarvis-work/work.py")
 adaptive=work.adaptive
+memory=work.component("recall")
+memory.LOG=memory.logging.getLogger(__name__)
 
 
 def identity():
@@ -204,6 +206,7 @@ def install_dialogue(gateway,src):
             try:
                 with work.db() as c:
                     work.conversation.link_output(c,chat,result.message_id,reply_to)
+                memory.associate(work,chat,reply_to,"past answer",content)
             except Exception:
                 # A successful send must never be retried for an indexing failure.
                 pass
@@ -214,6 +217,7 @@ def install_dialogue(gateway,src):
 
 def wake_work():
     import subprocess
+    if not (Path.home()/".config/systemd/user/jarvis-work.service").exists():return
     try:
         subprocess.run(["systemctl","--user","start","--no-block","jarvis-work.service"],
                        timeout=2,capture_output=True)
@@ -221,12 +225,72 @@ def wake_work():
         pass  # The periodic worker will also claim the due task.
 
 
+async def resolve_parts(event,parts):
+    """Handle independent local reads and reminders. Never partially consume a request."""
+    import asyncio
+    chat,mid=str(event.source.chat_id),str(event.message_id)
+    answers=[]
+    plans=[]
+    now=int(time.time())
+    for part in parts:
+        reminder=work.continuity.reminder_spec(work,part,getattr(event,"timestamp",None),now)
+        if reminder:
+            due,body=reminder
+            plans.append(reminder)
+            when=work.continuity.datetime.fromtimestamp(due,work.continuity.ZONE).strftime("%d %b at %H:%M")
+            answers.append("I’ll remind you on "+when+" to "+body.rstrip(".")+".")
+            continue
+        answer=work.continuity.clock_reply(part) or work.continuity.agenda_reply(work,chat,part)
+        if not answer and memory.can_answer(work,part):
+            items=await asyncio.to_thread(memory.retrieve,work,chat,mid,part)
+            answer=await asyncio.to_thread(memory.answer,work,part,items)
+        if not answer:return
+        answers.append(answer)
+    return dict(_quick="status",text="\n".join(answers),plans=plans)
+
+
 async def dispatch_turn(event,gateway,**kwargs):
     """Handle short, already-resolved interactions without another model turn."""
     import asyncio
+    start=time.monotonic()
     decision=incoming(event,gateway,**kwargs)
+    if decision is None and getattr(event,"_q_parts",None):
+        try:
+            decision=await asyncio.wait_for(resolve_parts(event,event._q_parts),1.1)
+        except Exception:
+            return  # No reminders committed. Hermes still owns the whole turn.
+        if not decision:return
+        if decision["plans"] and not work.continuity.save_reminders(
+                work,str(event.source.chat_id),str(event.message_id),decision["plans"]):
+            return {"action":"skip","reason":"Already scheduled"}
+    # Populate related context only after identity, native replies and approval
+    # handling. The model here cannot invoke tools or commit work.
+    if decision is None and getattr(event,"_q_recall",False):
+        chat,mid=str(event.source.chat_id),str(event.message_id)
+        text=event.text
+        try:
+            summary=await asyncio.to_thread(memory.source_summary,work,chat,text)
+            if summary:
+                memory.remember(chat,mid,text,[])
+                decision={"_quick":"status","text":summary}
+            else:
+                items=await asyncio.wait_for(asyncio.to_thread(memory.retrieve,work,chat,mid,text),.45)
+                memory.LOG.info("Q recall records=%d retrieval_ms=%d",len(items),round((time.monotonic()-start)*1000))
+                if items and memory.can_answer(work,text):
+                    answer=await asyncio.wait_for(asyncio.to_thread(memory.answer,work,text,items),1.65)
+                    if answer:decision={"_quick":"status","text":answer}
+        except Exception as exc:
+            memory.LOG.info("Q recall deferred (%s)",type(exc).__name__)
     if not decision or not decision.get("_quick"):return decision
     kind=decision["_quick"]
+    result=None
+    def failed_delivery():
+        if not decision.get("plans"):return
+        with work.db() as c:
+            work.operations.notice(work,c,"q",decision["text"],int(time.time()))
+        wake_events()
+        return {"action":"skip","reason":"Saved reminders, queued confirmation"}
+
     if kind=="resume":
         await asyncio.to_thread(wake_work)
     try:
@@ -234,16 +298,27 @@ async def dispatch_turn(event,gateway,**kwargs):
         chat=str(event.source.chat_id)
         mid=str(event.message_id)
         if kind=="status":
-            if not callable(getattr(adapter,"send",None)):return
+            if not callable(getattr(adapter,"send",None)):return failed_delivery()
             result=await asyncio.wait_for(adapter.send(chat,decision["text"],reply_to=mid),timeout=8)
             if getattr(result,"success",None) is False and getattr(result,"retryable",False):
-                return  # Let the normal answer path handle a definite failure.
+                return failed_delivery()
         else:
             emoji="❤" if kind=="thanks" else "👍"
             await asyncio.wait_for(adapter._set_reaction(chat,mid,emoji),timeout=1.5)
+    except ConnectionRefusedError:
+        if kind=="status":return failed_delivery()
     except Exception:
+        if kind=="status":
+            memory.LOG.warning("Q quick delivery uncertain; no automatic resend")
         # A missed reaction must not roll back an answer or cause a second write.
-        if kind=="status" and not hasattr(gateway,"_delivery_adapter_for"):return
+        if kind=="status" and not hasattr(gateway,"_delivery_adapter_for"):return failed_delivery()
+    if kind=="status" and getattr(result,"success",False):
+        memory.request_refresh()
+        import logging
+        stamp=getattr(event,"timestamp",None)
+        elapsed=time.time()-stamp.timestamp() if getattr(stamp,"tzinfo",None) else None
+        logging.getLogger(__name__).info("Q immediate reply: handler_ms=%d message_age_ms=%d",
+            round((time.monotonic()-start)*1000),round(elapsed*1000) if elapsed is not None else -1)
     return {"action":"skip","reason":"Handled in the private Telegram conversation"}
 
 
@@ -274,9 +349,15 @@ def incoming(event,gateway,**kwargs):
     if plain and work.conversation.THANKS.fullmatch(event.text or ""):
         return {"_quick":"thanks","action":"skip","reason":"Acknowledged"}
     if plain and not event.reply_to_message_id:
-        answer=work.continuity.clock_reply(event.text)
+        if re.fullmatch(r"(?i)\s*(?:yo+|hey+|hi+|hello+)(?:[, ]+q)?[!. ]*",event.text or ""):
+            return {"_quick":"status","text":"Yo! What’s up?" if event.text.strip().lower().startswith("yo") else "Hey! How’s it going?"}
+        answer=work.continuity.clock_reply(event.text) or work.continuity.agenda_reply(work,owner,event.text)
         if answer:return {"_quick":"status","text":answer}
-    if (not event.reply_to_message_id and plain and
+    parts=work.continuity.clauses(event.text) if plain and not event.reply_to_message_id else []
+    if (not parts and plain and not event.reply_to_message_id and str(event.message_id).isdigit()
+            and work.continuity.REMIND.fullmatch((event.text or "").strip())):
+        parts=[event.text.strip()]
+    if (not parts and not event.reply_to_message_id and plain and
             work.continuity.direct(work,str(src.chat_id),event.message_id,event.text,getattr(event,"timestamp",None))):
         wake_events()
         return {"action":"skip","reason":"Handled from current private work records"}
@@ -375,6 +456,21 @@ def incoming(event,gateway,**kwargs):
                     return {"action":"rewrite","text":"I approved the pending group delivery. Verify it in jarvis_work and acknowledge briefly. Do not send an extra update now."}
 
 
+        if (plain and origin=="q" and not event.reply_to_message_id and str(event.message_id).isdigit()
+                and memory.safe(work,event.text) and not event.text.startswith("/")
+                and not adaptive.greeting(event.text) and not work.operations.EMAIL_REPLY.fullmatch(event.text)):
+            route=c.execute("SELECT task,reply FROM conversation_turns WHERE chat=? AND anchor=?",
+                            (owner,int(event.message_id))).fetchone()
+            if parts and route and not route["task"] and not getattr(raw,"quote",None):
+                try:event._q_parts=parts
+                except AttributeError:pass
+            if route and not route["task"] and (not route["reply"] or
+                    (memory.can_answer(work,event.text) and
+                     work.conversation.binding(c,owner,route["reply"]) is None)):
+                try:event._q_recall=True
+                except AttributeError:pass
+
+
 def recall(origin,chat,anchor,args):
     with work.db() as c:
         try:
@@ -441,7 +537,7 @@ def handle(a,**kwargs):
         if action=="start_goal":
             action="create"
             a=dict(a,action=action)
-            a.setdefault("source_id","goal")
+
         if action=="google_accounts":
             result=work.connected.google_accounts()
         elif action=="agenda":
@@ -475,11 +571,16 @@ def handle(a,**kwargs):
             result=whatsapp(a,chat,anchor)
         else:
             if action=="create":
-                a=dict(a,source_id=f"telegram:{anchor}:"+work.clean(a.get("source_id","primary"),100))
+                label=a.get("source_id") or "task-"+work.key(json.dumps(a,sort_keys=True,ensure_ascii=False))[:20]
+                a=dict(a,source_id=f"telegram:{anchor}:"+work.clean(label,100))
             result=work.manage(origin,chat,anchor,a)
         if action in ("create","get","edit","goal_status") and isinstance(result,dict) and result.get("id"):
             with work.db() as c:
                 work.conversation.pointer(c,chat,anchor,result["id"])
+            if action=="create" and result.get("dispatch")=="queued" and not result.get("duplicate"):
+                memory.request_refresh()
+                if result.get("due") and work.timestamp(result["due"])<=time.time():
+                    wake_work()
         elif isinstance(result,dict) and result.get("task") and result.get("show_exactly"):
             with work.db() as c:
                 work.conversation.pointer(c,chat,anchor,result["task"])
@@ -587,10 +688,15 @@ def before_turn(**kwargs):
                     if quote not in message:view["quoted_reference_only"]=quote[:1600]
             if view["reply"] or view["work"] or view["preferences"] or view["priorities"]:
                 result["context"]+="\n"+work.conversation.GUIDANCE+"\n"+json.dumps(view,ensure_ascii=False)
+            result["context"]+="\n"+work.execution.COMMITMENT
             if adaptive.choose(message)[0] in ("medium","high"):
                 result["context"]+="\n"+work.execution.GUIDE
     except (ValueError,sqlite3.Error,OSError,ImportError):
         return result
+    try:
+        result["context"]+=memory.context(work,chat,anchor,message,view)
+    except Exception as exc:
+        memory.LOG.info("Q context unavailable (%s)",type(exc).__name__)
     words=set(re.findall(r"[\w-]{4,}",message.casefold()))
     def relevant(r):
         title=set(re.findall(r"[\w-]{4,}",r["title"].casefold()))
@@ -615,13 +721,19 @@ def recovery_hint(*,tool_name,args,result,status="",**kwargs):
             if home==work.home("q") and uses_local_search(home):
                 from plugins.web.searxng.provider import SearXNGWebSearchProvider
                 return work.execution.fallback_search(args,result,SearXNGWebSearchProvider().search)
-        if identity()[0]=="q":
+        origin,chat,anchor=identity()
+        if origin=="q":
+            try:memory.capture(work,chat,anchor,tool_name,result,status)
+            except Exception:pass
             return work.execution.feedback(tool_name,args or {},result,status)
     except (ValueError,ImportError,OSError):
         return
 
 
 def register(ctx):
+    # Only the long-running gateway keeps an encoder warm, never cron/CLI invocations.
+    import sys
+    if "gateway.run" in sys.modules:memory.warm(work)
     string={"type":"string"}
     props={k:string for k in ("id","title","source_id","instructions","stop","at","expires","scope",
                                "group_name","chat_id","message","operation_id")}
@@ -637,7 +749,7 @@ def register(ctx):
                  steps={"type":"array","items":{"type":"string","enum":sorted(work.outcomes.STEPS)}})
     props.update({k:{"type":"array","items":string} for k in ("roles","locations","required","exclude","domains","verification_senders")})
     props.update({k:string for k in ("skills","notice_period","availability","travel","relocation","work_mode")})
-    props.update(track_reply={"type":"boolean","description":"Track replies for this task for 30 days."})
+    props.update(until_stopped={"type":"boolean","description":"Explicit ongoing read-only routine with minutes and optional first at. Runs until the owner stops it. No write proposals or count."},track_reply={"type":"boolean","description":"Track replies for this task for 30 days."})
     props.update(min_lpa={"type":"number","description":"Lower annual INR salary in lakhs. Pair with max_lpa."},
                  max_lpa={"type":"number","description":"Upper annual INR salary in lakhs. Require employer salary evidence."})
     props.update(discover_employers={"type":"boolean","description":"Offer approval once for career sites linked from matching employers’ official websites."},

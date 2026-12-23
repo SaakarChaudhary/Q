@@ -12,3 +12,5 @@ Q Goals is an independent extension. It does not include the Hermes Agent source
 | Document libraries | Optional office exports | [Pinned dependency list](hermes/plugins/jarvis-work/office-requirements.txt) |
 
 Telegram, Composio, Google and model providers are external services. Their accounts, fees and terms are separate. Names of third-party platforms in adapters indicate compatibility targets and do not imply endorsement.
+
+Optional local semantic search uses [ONNX Runtime](https://github.com/microsoft/onnxruntime), [Hugging Face Tokenizers](https://github.com/huggingface/tokenizers), [NumPy](https://numpy.org/) and [all-MiniLM-L6-v2](https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2). Install these separately.

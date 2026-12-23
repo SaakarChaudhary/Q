@@ -7,9 +7,9 @@ import sys
 import tempfile
 
 base=Path(__file__).resolve().parents[1]
-runtime=("continuity","conversation","execution","voice","cron_guard","careers_reader","adaptive","batches","campaign","shortlist","work","goals","runner","operations","planner",
+runtime=("continuity","conversation","execution","voice","cron_guard","careers_reader","recall","adaptive","batches","campaign","shortlist","work","goals","runner","operations","planner",
          "site","page_worker","coord","opportunities","connected","google_super","resume","outcomes")
-fixtures=("q_storage","q_threads","q_continuity","q_mail_retries","q_recovery","q_voice","q_cron_guard","q_careers","q_parallel","q_batches","q_campaign","q_adaptive","q_initiative")
+fixtures=("q_audit_edges","q_recall","q_storage","q_threads","q_continuity","q_mail_retries","q_recovery","q_voice","q_cron_guard","q_careers","q_parallel","q_batches","q_campaign","q_adaptive","q_initiative")
 
 
 def exercise(installed):

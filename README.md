@@ -20,6 +20,12 @@ After reload: same goal, no duplicate
 Stopped. No messages sent.
 ```
 
+## Working memory and recurring requests
+
+Q searches the private owner’s past exchanges, earlier updates, open goals and recent agenda entries. Local history retrieval works without a model download. An optional local encoder adds semantic matching. Repeated questions can prepare relevant context ahead of time. Fresh checks, approval state and receipts take precedence over recalled information.
+
+An ongoing read-only task can run until cancelled. The worker keeps the original schedule after a temporary outage, checks for duplicate goals and carries recovery history across restarts. Separate requests can share one message. Explicit deadlines and approvals continue to apply.
+
 ## What it does
 
 - **Return to an old conversation.** Reply to a previous update while other work is open. Each incoming message keeps its own task reference and revision. When the original message cannot be identified, Q may need clarification.

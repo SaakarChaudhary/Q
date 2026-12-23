@@ -14,6 +14,7 @@ def exercise(root):
     (h/".env").write_text("TELEGRAM_HOME_CHANNEL=777\n")
     shutil.copytree(PLUGIN,h/"jarvis-work")
     plugin=load("fixture",PLUGIN/"__init__.py")
+    plugin.wake_work=Mock()
     plugin.identity=lambda:("q","777","91")
     w=plugin.work
     now=int(time.time())
@@ -151,3 +152,80 @@ def exercise(root):
 
 with tempfile.TemporaryDirectory() as d,patch.object(Path,"home",return_value=Path(d)),patch("socket.socket.connect",side_effect=AssertionError),patch("subprocess.Popen",side_effect=AssertionError):
     exercise(Path(d))
+
+def parallel_requests(root):
+    h=root/'.hermes'
+    (h/'profiles/q').mkdir(parents=True)
+    (h/'profiles/q/config.yaml').touch()
+    (h/'.env').write_text('TELEGRAM_HOME_CHANNEL=777\n')
+    shutil.copytree(PLUGIN,h/'jarvis-work')
+    plug=load('parallel_tasks',PLUGIN/'__init__.py')
+    plug.identity=lambda:('q','777','90')
+    def request(title):return json.loads(plug.handle(dict(action='start_goal',title=title,instructions=title)))
+    with patch.object(plug,'wake_work') as wake:
+        a=request('Compare two venues')
+        b=request('Research a train route')
+        assert a['id']!=b['id'] and request('Compare two venues')['duplicate']
+        assert wake.call_count==2
+    print('PASS Separate goals in one Telegram turn start immediately, replays reuse the original')
+
+with tempfile.TemporaryDirectory() as folder,patch.object(Path,'home',return_value=Path(folder)):
+    parallel_requests(Path(folder))
+
+def routine(folder):
+    home=folder/'.hermes'
+    (home/'profiles/q').mkdir(parents=True)
+    (home/'profiles/q/config.yaml').touch()
+    (home/'.env').write_text('TELEGRAM_HOME_CHANNEL=777\n')
+    shutil.copytree(PLUGIN,home/'jarvis-work')
+    w=load('first',PLUGIN/'__init__.py').work
+    settings=dict(title='Weekly inventory outlook',instructions='Compare demand to available inventory',
+                  source_id='weekly',minutes=10080,until_stopped=True,mode='each')
+    started=w.create('q',settings,'777','12')
+    key=started['id']
+    assert w.create('q',dict(settings,source_id='repeat'),'777','13')['duplicate']
+    for extra in (dict(allow_proposals=['send']),dict(minutes=0),dict(format='pdf')):
+        try:w.create('q',dict(settings,**extra),'777','12')
+        except ValueError:pass
+        else:raise AssertionError('wrong scope for recurring routine')
+    job=w.claim(key)
+    done=dict(state='done',signal='match',summary='Inventory covered',evidence='Verified against supplier record')
+    failure=dict(state='blocked',signal='temporary',temporary=True,summary='Source offline',evidence='No data')
+    w.finish(job,failure)
+    with w.db() as c:
+        due=c.execute("select due from work where id=?",(key,)).fetchone()[0]
+        assert due<=time.time()+31
+    with patch('time.time',return_value=due+1):
+        attempt=w.claim(key)
+        w.finish(attempt,done.copy())
+    w.close_db()
+    w=load('second',PLUGIN/'__init__.py').work
+    with w.db() as c:
+        item=c.execute("select * from work where id=?",(key,)).fetchone()
+        assert item['status']=='waiting' and not item['expires'] and item['due']==job['due']+604800
+        c.execute("update work set due=? where id=?",(int(time.time())-20,key))
+    job=w.claim(key)
+    w.manage('q','777','14',dict(action='stop',id=key,revision=job['revision']))
+    w.finish(job,done.copy())
+    assert key not in w.due_work()
+    with w.db() as c:
+        assert c.execute('select status from work where id=?',(key,)).fetchone()[0]=='cancelled'
+    print('PASS Open-ended routine keeps weekly cadence through reload, deduplicates, respects cancellation')
+    key=w.create('q',dict(title='Plan weekend',instructions='Compare trail closures',source_id='research'),'777','15')['id']
+    for i,method in enumerate(['web','notes','mail']):
+        with w.db() as c:c.execute("update work set due=? where id=?",(int(time.time())-100+i,key))
+        job=w.claim(key)
+        assert job
+        if i:assert len(job['details']['planning']['recovery']['already_tried'])==i
+        w.finish(job,dict(state='blocked',signal='gap',summary='Missing source',evidence='One record',
+                          plan=dict(step='ask',blocker='missing_source',failed_route=method)))
+        w.close_db()
+        w=load('again',PLUGIN/'__init__.py').work
+    with w.db() as c:c.execute("update work set due=? where id=?",(int(time.time())-10,key))
+    job=w.claim(key)
+    w.finish(job,done.copy())
+    assert w.manage('q','777','15',dict(action='get',id=key))['status']=='completed'
+    print('PASS Three different failed reads survive restarts before another route succeeds')
+
+with tempfile.TemporaryDirectory() as d,patch.object(Path,'home',return_value=Path(d)):
+    routine(Path(d))

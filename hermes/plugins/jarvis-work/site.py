@@ -246,6 +246,15 @@ def public_origin(url):
     return origin(url)
 
 
+def workday_asset(site,spec,req):
+    """Only anonymous GETs for Workday's public renderer. No form or private state."""
+    if (not site.endswith('.myworkdayjobs.com') or spec.get('public') is not True
+            or spec.get('post') or spec.get('receipt_only') or req.get("method")!="GET"
+            or req.get("body") or req.get('resource') not in ('script','stylesheet')):return
+    match=re.fullmatch(r"(https://(?:www|wd[0-9]+)\.myworkdaycdn\.com)/wday/asset/(?:[a-zA-Z0-9_-]+/)+[a-zA-Z0-9_.-]+\.(?:js|css)",req["url"])
+    if match:return match[1]
+
+
 def run(root,spec,transport=request,*,before_post=None,resolve_fields=None):
     # Only the campaign host can supply a resolver. A page never chooses values.
     if spec.get("receipt_only") and (spec.get("post") or spec["url"]!=spec.get("verify_url")):
@@ -323,6 +332,17 @@ def run(root,spec,transport=request,*,before_post=None,resolve_fields=None):
                             break
                         req=response["request"]
                         url=req["url"]
+                        cdn=workday_asset(site,spec,req)
+                        if cdn:
+                            try:
+                                asset=transport(cdn,dict(url=url,method="GET",headers={}),b"")
+                                mime=asset["headers"].get("content-type","").split(";")[0].lower()
+                                if asset["status"]==200 and mime in ("text/css","text/javascript","application/javascript"):
+                                    response=exchange(dict(asset,headers={"content-type":mime}))
+                                else:response=exchange(dict(deny=True))
+                            except (OSError,ValueError,http.client.HTTPException):
+                                response=exchange(dict(deny=True))
+                            continue
                         if not url.startswith(site+"/") or "\\" in url or re.search(r"[\x00-\x20]",url):
                             response=exchange(dict(deny=True))
                             continue

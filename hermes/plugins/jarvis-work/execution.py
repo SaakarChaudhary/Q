@@ -26,9 +26,15 @@ RECOVER={
     "route_failed":"Choose an unused supported way to achieve the same result. Keep the original target and constraints.",
     "incomplete":"Reconcile the missing evidence with original records. Narrow partial queries and check individual results.",
 }
+COMMITMENT="""Finish direct requests now. For requested work that continues beyond this turn, use jarvis_work start_goal
+before promising follow-up, one goal per distinct result. Check for an existing goal or schedule first.
+For open-ended recurring reads use until_stopped=true, minutes, first at, and mode each for a regular report.
+For calendar-based routines use the native scheduler where available. Verify saved state and next run before claiming setup.
+Keep the goal through setbacks. Try other authorized methods, verify the result and resume from evidence after interruptions.
+Do not turn predictions or recalled requests into new tasks. Keep routine learning and internal retries silent."""
 GUIDE="""Keep the desired result separate from the route. Check current task state, files and receipts before doing work.
 Choose a supported path, verify its result, and try another permitted path if it fails. A failed tool only rules out
-that attempt. Keep successful work. If the owner specified a particular method, respect it. Don't ask the owner to
+that attempt. Keep successful work. Record the failed route in plan.failed_route using the exact available read or preview name. If the owner specified a particular method, respect it. Don't ask the owner to
 supply information already available or to operate your tools. Never change the recipient, grant authority or repeat
 a possibly completed action. Ask only for a private fact, consent or decision you cannot resolve. State a real
 capability gap plainly. No claim of success without evidence for the requested outcome."""
@@ -111,9 +117,15 @@ def apply_recovery(planning):
     planning["recovery"]=recovery
     if not recovery:
         return
-    failed=recovery.get("failed_route")
-    if failed and failed in planning["routes"] and len(planning["routes"])>1:
-        del planning["routes"][failed]
+    attempted=[]
+    for step in planning["history"]:
+        marker=step["review"] or ""
+        if not marker.startswith("recovery"):break
+        method=marker.partition(":")[2]
+        if method and method not in attempted:attempted.append(method)
+    recovery["already_tried"]=attempted
+    for method in attempted:
+        planning["routes"].pop(method,None)
 
 
 def host_actions(row,fields):
@@ -149,7 +161,7 @@ def alternative(row,result):
 
 
 def recover(c,row,result,decision,now):
-    """One durable recovery pass for an avoidable handoff. Never replay a write."""
+    """Persist alternative approaches. Never replay a write."""
     if (decision["step"]=="continue" and not row["cadence"] and not result.get("_gap")
             and not result.get("temporary") and not result.get("_prepared")):
         # A continuation represents available work. Real time dependencies use wait.
@@ -178,16 +190,31 @@ def recover(c,row,result,decision,now):
         if "?" in result.get("summary","") or not isinstance(plan,dict) or plan.get("step")!="ask":
             return decision
         why="incomplete"
-    last=c.execute("""SELECT step,review FROM decisions WHERE task=? AND rev=?
-        ORDER BY stamp DESC,rowid DESC LIMIT 1""",(row["id"],row["revision"])).fetchone()
-    if last and (last["review"] or "").startswith("recovery"):
-        return decision
+    # Consecutive failures have a finite exploration budget. A real advance
+    # resets it. A repeated failed route cannot turn into an infinite loop.
+    recent=c.execute("""SELECT review FROM decisions WHERE task=? AND rev=?
+        ORDER BY stamp DESC,rowid DESC LIMIT 4""",(row["id"],row["revision"])).fetchall()
+    attempted=[]
+    for entry in recent:
+        if not (entry[0] or "").startswith("recovery"):break
+        attempted.append(entry[0].partition(":")[2])
+    if len(attempted)>=4:return decision
+    delay=(30,90,300,900)[len(attempted)]
+    if row["expires"] and now+delay>=row["expires"]:return decision
     failed=plan.get("failed_route")
     if not failed and isinstance(plan.get("proposal"),dict):
         failed=plan["proposal"].get("action")
-    marker="recovery:"+failed if isinstance(failed,str) and failed in PREVIEWS else "recovery"
+    known=isinstance(failed,str) and failed in (*PREVIEWS,*READS)
+    if attempted and (not known or (failed in attempted and failed not in READS)):return decision
+    strategy=RECOVER[why]
+    if failed in READS and failed in attempted:
+        unused=[source for source in READS if source not in attempted]
+        if not unused:return decision
+        strategy+=" Do not repeat "+failed+". Check applicable unused sources within scope: "+", ".join(unused)+"."
+
+    marker="recovery:"+failed if known else "recovery"
     result.update(state="blocked",temporary=True)
-    return dict(step="continue",strategy=RECOVER[why],reason=why,wake=now+30,
+    return dict(step="continue",strategy=strategy,reason=why,wake=now+delay,
                 review=marker,notify=False)
 
 
@@ -214,7 +241,7 @@ def resume_answer(w,c,chat,reply,body):
         JOIN decisions a ON a.task=w.id AND a.rev=w.revision AND a.slot=d.slot
         WHERE d.target=? AND w.chat=? AND w.origin='q' AND d.receipt=?
         AND d.status='accepted' AND d.channel='telegram' AND w.status='blocked'
-        AND w.expires>? AND a.review='owner_decision' AND a.step='ask'
+        AND (w.expires IS NULL OR w.expires>?) AND a.review='owner_decision' AND a.step='ask'
         AND NOT EXISTS(SELECT 1 FROM goals g WHERE g.task=w.id)
         AND NOT EXISTS(SELECT 1 FROM approvals x WHERE x.task=w.id)
         AND NOT EXISTS(SELECT 1 FROM site_pauses s WHERE s.task=w.id AND s.resumed IS NULL)

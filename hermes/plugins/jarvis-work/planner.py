@@ -94,7 +94,7 @@ def clean(w,value,n):
 def normalize(result):
     # Some providers flatten the plan. Process both encodings under the same rules.
     if "plan" not in result and "step" in result:
-        result["plan"]={k:result[k] for k in ("step","strategy","reason","wake_at","notify","proposal","blocker") if k in result}
+        result["plan"]={k:result[k] for k in ("step","strategy","reason","wake_at","notify","proposal","blocker","failed_route") if k in result}
 
 
 def decide(w,c,row,result,now):
@@ -139,7 +139,7 @@ def decide(w,c,row,result,now):
 
 def wake(row,decision,now,stagnant,explicit=False):
     """Cadences and deadlines are authoritative. A fallback covers malformed plans and outages."""
-    deadline=row["expires"] or now+86400
+    deadline=row["expires"]
     if explicit:
         period=row["cadence"]*60
         due=row["due"]+period*((now-row["due"])//period+1)
@@ -148,10 +148,10 @@ def wake(row,decision,now,stagnant,explicit=False):
     elif decision.get("wake"):
         due=decision["wake"]
     else:
-        remaining=max(1,deadline-now)
+        remaining=max(1,(deadline or now+86400)-now)
         delay=math.sqrt(remaining)*max(1,stagnant+1)*2
         due=now+max(120,min(7200,int(delay)))
-    return min(deadline,due)
+    return min(deadline,due) if deadline else due
 
 
 def record(c,row,decision,now,due,notify,progress):

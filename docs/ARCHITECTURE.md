@@ -19,3 +19,9 @@ The release suite uses disposable state. The optional browser checks intercept r
 ## Limits
 
 Only the private q profile is supported. The standalone worker has no private Postgres or mobile dependency. Hooks for external messaging, managed sign-in and dedicated vault enrollment require services that are outside this project. The site-specific public careers reader is read-only. It cannot submit an application. Workday challenges and workflows requiring multiple independent writes may need direct human action.
+
+## Local retrieval
+
+For an authorized Telegram DM the plugin ranks eligible private exchanges, prior deliveries, local work and recent agenda metadata. It examines up to 800 session rows, 240 exchanges and 300 previous deliveries. The gateway precomputes subject weights and evidence for up to eight recurring questions. It checks the source version before using a cached index. RAM holds short-lived associations for up to 15 minutes plus the cleanup interval. The original message stores have their own retention policies. Answer generation can send selected evidence to the configured model provider. Predicted topics never authorize actions. Use a dedicated private runtime.
+
+A goal records whether its deadline was automatic. Moving it recalculates a default window. An explicit deadline remains binding. Request identity separates scheduled time from the next retry. The release check includes regression cases for changed instructions, duplicate requests, chat delivery errors, unrelated subjects and resumption.

@@ -62,7 +62,8 @@ def install(home,owner):
         if "jarvis-work" not in names:names.append("jarvis-work")
     cfg.setdefault("mcp_servers",{})["work-source"]=dict(
         command=sys.executable,args=[str(target/"sources.py")],enabled=True)
-    cfg.setdefault("display",{}).update(busy_input_mode="queue",busy_text_mode="queue")
+    cfg.setdefault("display",{}).update(busy_input_mode="queue",busy_text_mode="queue",memory_notifications="off")
+    cfg.setdefault("skills",{}).setdefault("creation_nudge_interval",8)
     soul=read(q/"SOUL.md").split("<!-- Q GOALS -->",1)[0].rstrip()
     changes={q/"config.yaml":yaml.safe_dump(cfg,allow_unicode=True,sort_keys=False),
              q/"SOUL.md":soul+"\n\n<!-- Q GOALS -->\n"+(PLUGIN/"behavior.md").read_text(),

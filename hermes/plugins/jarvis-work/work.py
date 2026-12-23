@@ -166,6 +166,8 @@ def _init_schema(con):
       audience TEXT, scope TEXT, approved INTEGER DEFAULT 0, consumed INTEGER DEFAULT 0,
       UNIQUE(origin,source,worker,kind));
     CREATE INDEX IF NOT EXISTS due_work ON work(status,due);
+    CREATE TABLE IF NOT EXISTS request_policy(
+      task TEXT PRIMARY KEY, automatic_deadline INTEGER NOT NULL, scheduled_at INTEGER, scope TEXT);
     CREATE TABLE IF NOT EXISTS results(
       task TEXT, slot INTEGER, revision INTEGER, body TEXT, evidence TEXT,
       created INTEGER, PRIMARY KEY(task,slot,revision));
@@ -233,23 +235,35 @@ def create(origin, args, chat=None, anchor=None, *, selection=None):
     if quantity:
         args=dict(args,stop=args.get("stop") or f"{quantity[0]} {quantity[2]} verified")
         cadence=cadence or 15
+    ongoing=args.get("until_stopped") is True
+    if ongoing:
+        if (cadence<1 or quantity or args.get("expires") or args.get("stop") or
+                any(args.get(k) for k in ("steps","routes","allow_proposals","format","parallel"))):
+            raise ValueError("Choose a positive interval for an ongoing read-only routine without a separate end condition.")
+        args=dict(args,stop="Until the owner stops this routine")
     stop=clean(args.get("stop"),500) if cadence else None
     expires=timestamp(args["expires"]) if args.get("expires") else None
     if not expires and (quantity or not cadence):
         expires=goals.deadline(goal,now,due)
     mode=args.get("mode","change")
-    if (expires and expires<=max(due,now)) or cadence<0 or (cadence and (not expires or expires<=max(now,due))) or mode not in ("change","each"):
+    if (expires and expires<=max(due,now)) or cadence<0 or (cadence and not ongoing and (not expires or expires<=max(now,due))) or mode not in ("change","each"):
         raise ValueError("Use a positive interval, stop condition and expiry beyond the first check")
     with db() as c:
         previous=c.execute("SELECT * FROM work WHERE origin=? AND source=? AND worker=? AND kind=?",
                            (origin,source,worker,kind)).fetchone()
-        if not previous and not source.startswith("mobile:"):
-            for candidate in c.execute("""SELECT * FROM work WHERE chat=? AND kind='watch'
-                    AND status IN ('waiting','running','blocked')""",(chat,)):
-                existing=goals.get(c,candidate["id"]) if quantity else None
-                if quantity and existing and tuple(existing[k] for k in ("target","metric","unit"))==quantity[:3] and candidate["goal"]==goal and candidate["title"]==title and not args.get("expires") and candidate["cadence"]==cadence:
-                    previous=candidate
-                    break
+        # Store declared timing separately from the current wake or retry time.
+        scheduled=due if args.get("at") else None
+        automatic=not args.get("expires") and expires is not None
+        scope=key({k:args[k] for k in ("allow_proposals","steps","routes","criteria","format","expected_rows",
+                  "review","parallel","family","links","target","unit","metric") if args.get(k) is not None})
+        if not previous and not source.startswith("mobile:") and not selection:
+            for candidate in c.execute("""SELECT w.*,p.automatic_deadline,p.scheduled_at,p.scope AS request_scope
+                    FROM work w JOIN request_policy p ON p.task=w.id
+                    WHERE w.chat=? AND w.origin=? AND w.worker=? AND w.kind='watch'
+                    AND w.status IN ('waiting','running','blocked') AND (w.expires IS NULL OR w.expires>?)""",
+                    (chat,origin,worker,now)):
+                if candidate["request_scope"]!=scope or candidate["scheduled_at"]!=scheduled:continue
+                if bool(candidate["automatic_deadline"])!=automatic:continue
                 if coord.same_request(c,candidate,args,goal,title,cadence,expires,mode,stop):
                     previous=candidate
                     break
@@ -259,6 +273,7 @@ def create(origin, args, chat=None, anchor=None, *, selection=None):
         c.execute("""INSERT INTO work(id,origin,source,worker,kind,goal,title,due,cadence,mode,stop,expires,chat,anchor,changed)
             VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (task,origin,source,worker,kind,goal,title,due,cadence,mode,stop,expires,chat,anchor,now))
+        c.execute("INSERT INTO request_policy VALUES(?,?,?,?)",(task,int(automatic),scheduled,None if selection else scope))
         coord.attach(c,task,args,now,chat)
         planner.start(c,task,args,now)
         if quantity:
@@ -330,7 +345,20 @@ def manage(origin,chat,anchor,a):
             mode=a.get("mode",row["mode"])
             goal=clean(a.get("instructions",row["goal"]),4000)
             stop=clean(a.get("stop",row["stop"]),500) if cadence else None
-            if cadence<0 or mode not in ("each","change") or (cadence and (not expires or expires<=max(due,now))):
+            policy=c.execute("SELECT * FROM request_policy WHERE task=?",(task,)).fetchone()
+            # Legacy deadlines have unknown provenance. Never silently move one.
+            if policy and policy["automatic_deadline"] and not a.get("expires") and a.get("at"):
+                expires=goals.deadline(goal,now,due)
+            if policy:
+                c.execute("""UPDATE request_policy SET automatic_deadline=?, scheduled_at=?,
+                    scope=CASE WHEN ? THEN NULL ELSE scope END WHERE task=?""",
+                    (0 if a.get("expires") else policy["automatic_deadline"],
+                     due if a.get("at") else policy["scheduled_at"],
+                     int(bool(set(a)&{"target","routes","criteria","allow_proposals"})),task))
+            ongoing=bool(row["cadence"] and row["expires"] is None)
+            if ongoing and (not cadence or "routes" in a or ("stop" in a and not expires)):
+                raise ValueError("Keep an interval and read-only scope or stop this routine.")
+            if cadence<0 or mode not in ("each","change") or (cadence and not expires and not ongoing) or (expires and expires<=max(due,now)):
                 raise ValueError("Check interval, mode, stop and expiry")
             g=goals.get(c,task)
             if g:
@@ -408,6 +436,11 @@ def finish(job, result, *, proofs=()):
         result=coord.validate(result,row)
         if result["state"]=="blocked" and decision.get("step") in ("wait","continue"):
             result["temporary"]=True
+        # One finished report does not close the recurring request. A stop
+        # revokes its claim, so late completions cannot schedule the next run.
+        if row["cadence"] and row["expires"] is None and result["state"]=="done":
+            result=dict(result,state="watch")
+            decision.update(step="wait",notify=True)
         state=result["state"]
         blocked=state=="blocked"
         retry=blocked and result.get("temporary") is True and decision.get("step")!="ask"
@@ -428,6 +461,15 @@ def finish(job, result, *, proofs=()):
             status="waiting"
             due=planner.wake(row,decision,now,row["failures"],bool(row["cadence"]))
         slot=row["due"]
+        if row["cadence"] and row["expires"] is None and due:
+            # Recovery checks and a reply to a question may run off-schedule.
+            # The original time for this revision stays the recurring anchor.
+            first=c.execute("SELECT min(slot) FROM decisions WHERE task=? AND rev=?",
+                            (row["id"],row["revision"])).fetchone()[0] or row["due"]
+            period=row["cadence"]*60
+            due=first+period*((now-first)//period+1)
+            if retry and row["failures"]<4:
+                due=min(due,now+(30,90,300,900)[row["failures"]])
         if row["expires"] and (now>=row["expires"] or (due and due>=row["expires"])):
             if now>=row["expires"]:
                 status="blocked"
@@ -448,7 +490,7 @@ def finish(job, result, *, proofs=()):
         planner.record(c,row,decision,now,due,notify,signal!=row["prior"] and not blocked)
         coord.checkpoint(c,row,result,status,now)
         outcomes.record(c,row,result,status,now)
-        if done and status=="completed" and result.get("_checks"):
+        if (done or (row["cadence"] and state=="watch")) and result.get("_checks"):
             outcomes.learn(globals_adapter(),c,row,result,now)
         if retry or row["kind"]=="review":
             return

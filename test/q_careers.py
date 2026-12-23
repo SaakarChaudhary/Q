@@ -82,3 +82,16 @@ with tempfile.TemporaryDirectory() as tmp,patch.object(Path,"home",return_value=
     with patch.object(plugin,"identity",side_effect=ValueError):
         assert "P-000123" not in context("Demo")
     print("PASS Verified external application and screening surface without an active search, only for the private owner")
+
+site=load('public_site',PLUGIN/'site.py')
+tenant='https://sample.wd5.myworkdayjobs.com'
+asset=dict(url='https://wd5.myworkdaycdn.com/wday/asset/candidate-experience-jobs/cx-jobs.min.js',
+           resource='script',method='GET',body='')
+assert site.workday_asset(tenant,{'public':True},asset)=='https://wd5.myworkdaycdn.com'
+for case in [dict(asset,method='POST'),dict(asset,resource='xhr'),dict(asset,url=asset['url']+'?private=123'),
+             dict(asset,url=asset['url'].replace('.com/','.com.example/')),dict(asset,body='payload')]:
+    assert not site.workday_asset(tenant,{'public':True},case)
+assert not site.workday_asset(tenant,{},asset)
+assert not site.workday_asset(tenant,{'public':True,'post':tenant+'/submit'},asset)
+assert not site.workday_asset('https://sample.example',{'public':True},asset)
+print('PASS Only anonymous public Workday pages may load allowlisted presentation assets')

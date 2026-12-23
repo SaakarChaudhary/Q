@@ -42,7 +42,7 @@ def resume_connected(w):
     with w.db() as c:
         waiting=c.execute("""SELECT DISTINCT p.site,p.generation FROM site_pauses p JOIN work w
            ON p.task=w.id AND p.revision=w.revision WHERE p.resumed IS NULL AND w.status='blocked'
-           AND p.reason='login' AND w.expires>?""",(now,)).fetchall()
+           AND p.reason='login' AND (w.expires IS NULL OR w.expires>?)""",(now,)).fetchall()
     for pending in waiting:
         if w.site.generation(w.ROOT,pending["site"])<=pending["generation"]:
             w.site.connect(w.ROOT,pending["site"],force=True)

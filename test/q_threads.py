@@ -166,3 +166,34 @@ with tempfile.TemporaryDirectory() as tmp,patch.object(Path,'home',return_value=
  assert not plugin.adaptive.adapt(request=request,**dict(params,turn_id="elsewhere"))
  assert not plugin.adaptive.selected_edit("session","305","shorten and send it","Draft")
  print("PASS Selected edit preserves instructions and the quoted pair, excludes the newer topic and disables tools")
+
+ # A local agenda should never wait for a tool loop or mistake missing sources for a free day.
+ from datetime import datetime,timedelta
+ stamp=1800000000
+ local=datetime.fromtimestamp(stamp,w.continuity.ZONE)
+ ask="Whats on my plate"
+ with patch("time.time",return_value=stamp):
+  with w.db() as c:
+   c.execute("UPDATE work SET status='completed'")
+  assert "recent" in receive(410,None,ask)["text"]
+  event=dict(summary="Supplier call",start={"dateTime":(local+timedelta(minutes=10)).isoformat()},
+             end={"dateTime":(local+timedelta(hours=1)).isoformat()})
+  tasks=[dict(title="Send notes",due=local.date().isoformat()),
+         dict(title="Finished",completed=True,due=local.date().isoformat()),
+         dict(title="password: fake",due=local.date().isoformat())]
+  ok=dict(calendar0="ok",tasks="ok")
+  w.continuity.save_agenda(w,local,ok,[[event],[event,dict(event,status="cancelled")]],tasks)
+  for i,query in enumerate([ask,"What's on my plate?", "what’s on my plate today","my agenda","What do I have today?"]):
+   ans=receive(411+i,None,query)
+   assert ans["_quick"]=="status" and ans["text"].count("Supplier call")==1
+   assert "Send notes" in ans["text"] and "fake" not in ans["text"] and "Finished" not in ans["text"]
+  assert not receive(416,115,ask)
+  for request in ["Whats on my plate and email me the list", "what's on my plate next Friday?"]:
+   assert not w.continuity.agenda_reply(w,"777",request)
+  assert "Supplier call" not in w.continuity.agenda_reply(w,"other",ask)
+  with patch("time.time",return_value=stamp+5401):
+   assert "Supplier call" not in receive(417,None,ask)["text"]
+  w.continuity.save_agenda(w,local,dict(tasks="ok",calendar0="unavailable"),[],[])
+  assert "Incomplete" in receive(418,None,ask)["text"]
+  assert "Send notes" not in receive(419,None,ask)["text"]
+  print("PASS Agenda checks handle plain and curly apostrophes, freshness, coverage, source isolation and superseded tasks")

@@ -359,7 +359,7 @@ def main(spec):
             if req.resource_type in ("media","image","font") or req.method not in ("GET","POST"):
                 r.abort()
                 return
-            print(json.dumps({"request":dict(url=req.url,method=req.method,headers=req.all_headers(),
+            print(json.dumps({"request":dict(url=req.url,method=req.method,resource=req.resource_type,headers=req.all_headers(),
                   body=base64.b64encode(req.post_data_buffer or b"").decode())}),flush=True)
             response=json.loads(sys.stdin.readline())
             if response.get("deny"):
@@ -434,7 +434,30 @@ def main(spec):
             workflow=workflow_info(page,site)
             if (workflow and workflow["platform"]=="workday" and not summary and
                     not found and not workflow["actions"] and not workflow["fields"]):
-                raise Pause("manual")
+                # A public listing may expose the complete posting as JSON-LD even
+                # when the interactive shell is unavailable. Never infer a form.
+                posting=None
+                if spec.get("public") and "/job/" in spec["url"] and not spec["url"].endswith("/apply"):
+                    posting=page.evaluate("""()=> {
+                        const jobs=[];
+                        for (const el of document.querySelectorAll('script[type="application/ld+json"]')) {
+                            try {
+                                const job=JSON.parse(el.textContent);
+                                if(job['@type']!=='JobPosting'||!job.title||!job.description)continue;
+                                const id=String(job.identifier?.value||'');
+                                const suffix=location.pathname.split('/').pop().toLowerCase();
+                                const key='_'+id.toLowerCase();
+                                const offset=suffix.lastIndexOf(key);
+                                if(!id || offset<0 || !/^(?:-[0-9]+)?$/.test(suffix.slice(offset+key.length)))continue;
+                                const template=document.createElement('template');
+                                template.innerHTML=String(job.description);
+                                jobs.push({title:String(job.title).slice(0,180),text:(id+' '+job.title+' '+template.content.textContent).slice(0,4200)});
+                            } catch {}
+                        }
+                        return jobs.length===1?jobs[0]:null;
+                    }""")
+                if not posting:raise Pause("manual")
+                result.update(posting,read_only=True,listing_only=True)
             if workflow:result["workflow"]=workflow
             if spec.get("public") or spec.get("job_listing"):
                 result["links"]=page.locator("a[href]").evaluate_all("""links=>links.filter(a=>(a.origin===location.origin || a.protocol==="mailto:")

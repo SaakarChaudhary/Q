@@ -92,6 +92,7 @@ def collect(w):
         status["commitments"]="ok"
     except Exception:
         status["tasks"]=status["commitments"]="unavailable"
+    w.continuity.save_agenda(w,now,status,calendars,items)
     records=detect(w,now,calendars,items,commitments,priorities)
     try:
         replies,status["employer_mail"]=w.campaign.responses(w)

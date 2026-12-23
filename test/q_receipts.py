@@ -102,3 +102,26 @@ with tempfile.TemporaryDirectory() as td:
         else:raise AssertionError("Workday access incorrectly marked usable")
         assert calls==["GET"]
     print("PASS Empty Workday shells and challenge pages cannot count as usable form access")
+
+with tempfile.TemporaryDirectory() as td:
+    import json
+    origin='https://sample.wd1.myworkdayjobs.com'
+    def public_listing(host,req,body):
+        assert req['method']=='GET' and not body
+        if host!=origin:
+            assert host=='https://www.myworkdaycdn.com' and not req['headers']
+            return dict(status=200,headers={'content-type':'application/javascript'},
+                        body=base64.b64encode(b"document.body.innerHTML='<h1>Engineer R12345</h1><button>Apply</button>'").decode())
+        content='<body><script src="https://www.myworkdaycdn.com/wday/asset/candidate-experience-jobs/cx-jobs.min.js"></script></body>'
+        if 'Metadata' in req['url']:
+            data={'@type':'JobPosting','identifier':{'value':'R12345'},'title':'Engineer','description':'<p>Warehouse analytics</p>'}
+            content='<script type="application/ld+json">'+json.dumps(data)+'</script>'
+        return dict(status=200,headers={'content-type':'text/html'},body=base64.b64encode(content.encode()).decode())
+    view=site.run(Path(td),dict(public=True,url=origin+'/job/Engineer_R12345'),public_listing)
+    assert 'Apply' in view['workflow']['actions'] and 'Engineer' in view['text']
+    listing=site.run(Path(td),dict(public=True,url=origin+'/job/Metadata_R12345-1'),public_listing)
+    assert listing['listing_only'] and not listing['forms'] and 'Warehouse analytics' in listing['text']
+    try:site.run(Path(td),dict(public=True,url=origin+'/job/Metadata_R98765'),public_listing)
+    except site.HumanStep:pass
+    else:raise AssertionError('posting from a different requisition')
+    print('PASS Workday assets, matching metadata and wrong requisition refusal')
