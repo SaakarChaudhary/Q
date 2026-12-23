@@ -24,6 +24,9 @@ def schema(c):
       PRIMARY KEY(provider,tenant,url));
     CREATE TABLE IF NOT EXISTS public_role_details(
       url TEXT PRIMARY KEY,checked INTEGER,state TEXT,signals TEXT);
+    CREATE TABLE IF NOT EXISTS board_scans(
+      task TEXT PRIMARY KEY,revision INTEGER,checked INTEGER);
+    CREATE INDEX IF NOT EXISTS board_scan_time ON board_scans(checked);
     """)
 
 
@@ -150,6 +153,11 @@ def refresh(w,now):
                 c.executemany("INSERT OR IGNORE INTO public_roles VALUES(?,?,?,?,?,?,?)",rows)
 
 
+def fresh(state,checked,now):
+    ttl={"denied":86400,"limited":7200,"failed":900,"reading":60}.get(state,TTL)
+    return checked is not None and 0<=now-checked<ttl
+
+
 def role_detail(w,item,now):
     """Inspect a few high-ranked public postings for evidence absent from summary feeds."""
     url=item["url"]
@@ -158,8 +166,11 @@ def role_detail(w,item,now):
     provider,tenant=key
     code=urlsplit(url).path.rsplit("/",1)[-1]
     with w.db() as c:
+        board_state=c.execute("SELECT state,due FROM public_boards WHERE provider=? AND tenant=?",key).fetchone()
+        if board_state and board_state["state"] in ("denied","limited") and board_state["due"]>now:
+            return dict(detail=board_state["state"])
         prior=c.execute("SELECT checked,state,signals FROM public_role_details WHERE url=?",(url,)).fetchone()
-        if prior and now-prior[0] < {"denied":86400,"limited":7200,"failed":900,"reading":60}.get(prior[1],TTL):
+        if prior and fresh(prior[1],prior[0],now):
             return dict(detail=prior[1],**json.loads(prior[2]))
         if provider=="greenhouse" and re.fullmatch("[0-9]{3,16}",code):
             path=f"/v1/boards/{tenant}/jobs/{code}?pay_transparency=true"
@@ -192,6 +203,9 @@ def role_detail(w,item,now):
     except Exception:
         state="failed"
     with w.db() as c:
+        if state in ("limited","denied"):
+            c.execute("UPDATE public_boards SET state=?,due=max(due,?) WHERE provider=? AND tenant=?",
+                      (state,now+(86400 if state=="denied" else 7200),*key))
         c.execute("UPDATE public_role_details SET state=?,signals=? WHERE url=? AND checked=? AND state='reading'",
                   (state,json.dumps(signals),url,now))
     return dict(detail=state,**signals)
@@ -202,15 +216,51 @@ def words(text):
     return {re.sub(r"^(engineer|develop|analy|design|manag|consult)\w*$",r"\1",t) for t in tokens}
 
 
-def search(w,query,*,now=None,inspect=False):
-    """Rank locally. Leads require subsequent eligibility and destination checks."""
-    now=int(time.time()) if now is None else now
-    refresh(w,now)
+def markets(query):
+    """Narrow public reads when the owner supplied explicit geographic alternatives."""
+    marker=query.rfind('{"roles":')
+    if marker>=0:
+        try:
+            locations=json.loads(query[marker:])["locations"]
+            if isinstance(locations,list) and all(isinstance(x,str) for x in locations):
+                return locations
+        except (KeyError,TypeError,ValueError):pass
+    match=re.search(r"(?:^|[.;:]\s*|\bin\s+)([\w '-]{2,48}?)\s+or\s+(?:explicitly\s+)?"
+                    r"(?:fully\s+)?remote\s+(?:from|in|within)\s+([\w '-]{2,45}?)(?=$|[.,;!?]|\s+(?:and|with|pay|for)\b)",
+                    query,re.I)
+    if not match:return []
+    city=re.split(r"\s+in\s+",match[1],flags=re.I)[-1].strip()
+    return [city,"Remote, "+match[2].strip()]
+
+
+def market_matches(allowed,place):
+    if not allowed:return True
+    tokens=" ".join(re.findall(r"\w+",place.casefold()))
+    def contains(name):
+        phrase=" ".join(re.findall(r"\w+",name.casefold()))
+        return bool(phrase) and (" "+phrase+" ") in (" "+tokens+" ")
+    for area in allowed:
+        remote=re.fullmatch(r"(?:fully )?remote(?:[, ]+(?:(?:in|from) )?([^()]+?))?(?: \(fully remote only\))?",area.strip(),re.I)
+        if remote:
+            if (contains("remote") and not contains("hybrid") and not contains("not remote")
+                    and (not remote[1] or contains(remote[1]) or contains("worldwide"))):
+                return True
+        elif contains(area.partition(",")[0]):return True
+    return False
+
+
+def ranked_roles(w,query,now):
     terms=words(query)-set("the and for with role roles jobs apply have from job work are current your one or applications application employer available only resume personal limited time need hiring".split())
+    allowed=markets(query)
     ranked=[]
     with w.db(readonly=True) as c:
         coverage=dict(c.execute("SELECT state,count(*) FROM public_boards GROUP BY state"))
-        for row in c.execute("""SELECT * FROM public_roles WHERE expires>?""",(now,)):
+        held=set(map(tuple,c.execute("SELECT provider,tenant FROM public_boards WHERE state IN ('denied','limited') AND due>?",(now,))))
+        for row in c.execute("""SELECT r.*,d.checked,d.state,d.signals FROM public_roles r
+                LEFT JOIN public_role_details d USING(url) WHERE r.expires>?""",(now,)):
+            if (row["provider"],row["tenant"]) in held or not market_matches(allowed,row["location"]):continue
+            valid=fresh(row["state"],row["checked"],now)
+            if valid and row["state"] in ("closed","mismatch"):continue
             title,where=words(row["title"]),words(row["location"])
             overlap=terms & title
             if not overlap:continue
@@ -223,17 +273,72 @@ def search(w,query,*,now=None,inspect=False):
             if not (title-{"engineer","develop","analyst","senior","lead","manager","associate","specialist","head","principal","staff","ii","iii","intern"}) & terms:
                 score-=3
             if score<=0:continue
-            ranked.append((score,row["url"],row,band))
-        leads=[]
-        for score,url,row,band in sorted(ranked,key=lambda x:(-x[0],x[1])):
-            if w.continuity.seen(c,url) or w.SECRET.search(row["title"]+row["location"]):continue
-            leads.append(dict(board=row["tenant"],provider=row["provider"],url=url,title=row["title"],
-                              location=row["location"],salary=band))
-            if len(leads)>=12:break
-    if inspect and leads:
+            detail=dict(detail=row["state"],**json.loads(row["signals"])) if valid else {}
+            candidate=dict(board=row["tenant"],provider=row["provider"],url=row["url"],
+                           title=row["title"],location=row["location"],salary=band)
+            candidate.update(detail)
+            ranked.append((score,row["checked"] or 0,candidate))
+        shortlist=[]
+        for score,checked,item in sorted(ranked,key=lambda x:(-x[0],x[2]["url"])):
+            if w.continuity.seen(c,item["url"]) or w.SECRET.search(item["title"]+item["location"]):continue
+            shortlist.append((score,checked,item))
+            if len(shortlist)>=160:break
+    return coverage,shortlist
+
+
+def inspect_next(w,ranked,now,cap):
+    # Share the detail cache across goals. Prefer never-read openings over
+    # revisiting the first page. Each tenant gets one slot before its second.
+    candidates=[]
+    per_board={}
+    for score,checked,item in sorted(ranked,key=lambda row:row[1]):
+        if item.get("detail") or item["provider"]=="ashby":continue
+        key=item["provider"],item["board"]
+        turn=per_board.get(key,0)
+        per_board[key]=turn+1
+        candidates.append((turn,checked,-score,item))
+    selected=sorted(candidates,key=lambda x:x[:3])[:cap]
+    if selected:
+        group=[item for _,_,_,item in selected]
         with ThreadPoolExecutor(max_workers=3) as pool:
-            for item,signals in zip(leads,pool.map(lambda lead:role_detail(w,lead,now),leads[:6])):
+            for item,signals in zip(group,pool.map(lambda lead:role_detail(w,lead,now),group)):
                 item.update(signals)
-        leads=[x for x in leads if x.get("detail") not in ("mismatch","closed")]
-        leads.sort(key=lambda x:not bool(x["salary"] or x.get("pay_mentions")))
-    return dict(coverage=coverage,leads=leads,read_only=True,requires_verification=True)
+    return len(selected)
+
+
+def search(w,query,*,now=None,inspect=False):
+    """Rank locally. Leads require subsequent eligibility and destination checks."""
+    now=int(time.time()) if now is None else now
+    refresh(w,now)
+    coverage,ranked=ranked_roles(w,query,now)
+    if inspect:inspect_next(w,ranked,now,6)
+    leads=[item for _,_,item in ranked if item.get("detail") not in ("mismatch","closed")]
+    leads.sort(key=lambda x:(not bool(x["salary"] or x.get("pay_mentions")),
+                             x.get("detail") in ("failed","limited","denied","reading")))
+    return dict(coverage=coverage,leads=leads[:12],read_only=True,requires_verification=True)
+
+
+def prefetch(w,*,now=None):
+    """Idle work only. Do not claim a task, initiate a new search or change its schedule."""
+    now=int(time.time()) if now is None else now
+    with w.db() as c:
+        c.execute("DELETE FROM board_scans WHERE checked<?",(now-86400,))
+        row=c.execute("""SELECT w.id,w.revision,w.title,w.goal FROM work w JOIN goals g ON g.task=w.id
+           JOIN parallel_goals p ON p.task=w.id LEFT JOIN board_scans b ON b.task=w.id
+           WHERE w.origin='q' AND w.worker='q' AND w.chat=? AND w.kind='watch'
+           AND w.status='waiting' AND w.due>? AND w.expires>? AND g.metric='applications'
+           AND g.automatic=1 AND g.passes>0 AND NOT EXISTS(SELECT 1 FROM displayed_lists WHERE task=w.id)
+           AND (b.checked IS NULL OR b.revision!=w.revision OR b.checked<=?)
+           AND EXISTS(SELECT 1 FROM public_roles WHERE expires>?)
+           AND (SELECT count(*) FROM goal_items i WHERE i.task=w.id
+                AND i.stage IN ('confirmed','uncertain','submitted','sending'))<g.target
+           ORDER BY coalesce(b.checked,0),w.due LIMIT 1""",
+           (w.owner(),now+60,now+60,now-90,now)).fetchone()
+        if not row:return 0
+        c.execute("INSERT OR REPLACE INTO board_scans VALUES(?,?,?)",(row["id"],row["revision"],now))
+    _,ranked=ranked_roles(w,row["title"]+" "+row["goal"],now)
+    with w.db(readonly=True) as c:
+        if not c.execute("""SELECT 1 FROM work WHERE id=? AND revision=? AND status='waiting'
+                            AND due>? AND expires>?""",(row["id"],row["revision"],now+60,now+60)).fetchone():
+            return 0
+    return inspect_next(w,ranked,now,4)

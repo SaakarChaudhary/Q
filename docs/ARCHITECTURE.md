@@ -71,3 +71,7 @@ A pass refreshes at most nine due boards with three workers. Q keeps minimal lis
 For installations with local SearXNG and an explicitly configured free Keenable extraction service, eligible empty searches can use Yahoo and Keenable concurrently. The search result is deduplicated and capped. A failed search does not establish the absence of matches.
 
 Provider references cover the [Greenhouse job board](https://docs.greenhouse.io/job-board.html), [Lever public postings](https://github.com/lever/postings-api) and [Ashby public postings](https://developers.ashbyhq.com/docs/public-job-posting-api).
+
+When a parallel application goal is between scheduled passes, the idle worker can prepare public listing details from its existing index. It checks up to four openings per batch and waits at least 90 seconds between batches on a goal. It gives different employers a turn, skips fresh results and prioritizes previously unread postings. A denied or rate-limited board goes on hold. This process excludes fixed shortlists, unstarted searches and completed or cancelled tasks. It cannot approve a submission, change a deadline or contact a recruiter.
+
+Explicit city and remote-country alternatives narrow these public reads. The ranking step surfaces pay evidence found beyond the first results page. A mention of compensation still needs to be verified against all requirements.

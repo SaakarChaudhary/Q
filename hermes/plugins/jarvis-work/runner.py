@@ -410,6 +410,12 @@ if __name__=="__main__":
         pump()
         capacity=work.shortlist.WORKERS
         tasks=work.due_work()[:capacity]
+        if not tasks:
+            try:
+                checked=work.discovery.prefetch(work)
+                if checked:print("Q public postings inspected",checked)
+            except Exception as exc:
+                print("Public listing check deferred",type(exc).__name__,file=sys.stderr)
         with ThreadPoolExecutor(max_workers=capacity) as pool:
             for future in as_completed([pool.submit(run,k,1+(capacity-len(tasks) if i==0 else 0))
                                         for i,k in enumerate(tasks)]):

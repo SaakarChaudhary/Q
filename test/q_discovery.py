@@ -8,7 +8,7 @@ with tempfile.TemporaryDirectory() as d, patch.object(Path,"home",return_value=P
     h=Path(d)/".hermes"
     (h/"profiles/q").mkdir(parents=True)
     (h/"profiles/q/config.yaml").touch()
-    (h/".env").write_text("TELEGRAM_HOME_CHANNEL=777\\n")
+    (h/".env").write_text("TELEGRAM_HOME_CHANNEL=777\n")
     shutil.copytree(PLUGIN,h/"jarvis-work")
     def reload():return load("work",h/"jarvis-work/work.py")
     w=reload()
@@ -98,3 +98,56 @@ with tempfile.TemporaryDirectory() as d, patch.object(Path,"home",return_value=P
     a.side_effect=TimeoutError()
     assert json.loads(w.execution.fallback_search({"query":"public data vacancies"},empty,a,b))["success"]
     print("PASS Empty results trigger independent providers, isolated failures and duplicate filtering without replaying sensitive queries")
+
+    # Exercise a larger catalog than the first page, with a distant pay match.
+    task=w.create("q",dict(source_id="board-rotation",title="Find five",instructions="Data engineers in Example City",
+        target=5,metric="applications",parallel=True,at=w.datetime.fromtimestamp(now+2400,w.timezone.utc).isoformat()),"777","92")["id"]
+    role="https://job-boards.greenhouse.io/team/jobs/"
+    with w.db() as c:
+        for i in range(16):
+            c.execute("INSERT INTO public_roles VALUES(?,?,?,?,?,?,?)",("greenhouse","team",role+str(90000+i),
+                "Data Engineer","Example City","null",now+3400))
+    opened=[]
+    def listing(origin,req,body):
+        assert req["method"]=="GET" and not body and not req["headers"]
+        posting=int(req["url"].split("?")[0].rsplit("/",1)[1])
+        opened.append(posting)
+        data=dict(ghjob,absolute_url=role+str(posting),location={"name":"Example City"},id=posting,
+                  content="Salary ₹16–19 LPA per annum" if posting==90014 else "Apply through this site.")
+        return dict(status=200,headers={"content-type":"application/json"},body=base64.b64encode(json.dumps(data).encode()).decode())
+    mixed="Engineer in Example City or explicitly fully remote from India"
+    with w.db() as c:
+        for i,place in enumerate(("India - Bengaluru","Bengaluru · Hybrid","Remote, Poland","India · Remote","Example City, India","Other Example Cityname")):
+            c.execute("INSERT INTO public_roles VALUES(?,?,?,?,?,?,?)",("greenhouse","team",role+str(91000+i),
+                "Data Engineer",place,"null",now+3400))
+    _,market=w.discovery.ranked_roles(w,mixed,now+90)
+    assert len(market)==18 and {x[2]["location"] for x in market}=={"Example City","India · Remote","Example City, India"}
+    with w.db() as c:c.execute("DELETE FROM public_roles WHERE url LIKE '%/91%'")
+    print("PASS City or remote-from-country filtering excludes unrelated cities, hybrid-only roles elsewhere and foreign remote jobs")
+    with patch.object(w.site,"request",side_effect=listing):
+        first=w.discovery.search(w,"Data engineers in Example City",now=now+100,inspect=True)
+        assert len(opened)==6
+        assert w.discovery.prefetch(w,now=now+150)==0
+        with w.db() as c:
+            c.execute("UPDATE goals SET passes=1 WHERE task=?",(task,))
+        for delay in (200,201,320,440,560):
+            w.discovery.prefetch(w,now=now+delay)
+        assert len(opened)==len(set(opened))==16,opened
+        final=w.discovery.search(w,"Data engineers in Example City",now=now+650,inspect=True)
+        assert len(opened)==16 and final["leads"][0]["url"]==role+"90014"
+        with w.db() as c:
+            assert c.execute("select count(*) from approvals").fetchone()[0]==0
+            assert c.execute("select count(*) from goal_items where task=?",(task,)).fetchone()[0]==0
+            c.execute("UPDATE work SET status='cancelled' WHERE id=?",(task,))
+            c.execute("DELETE FROM public_role_details")
+        w.discovery.prefetch(w,now=now+850)
+        assert len(opened)==16
+    print("PASS The active goal rotates beyond twelve listings, prioritizes newly discovered pay, never approves and stops on cancellation")
+
+    with patch.object(w.site,"request",return_value=dict(status=429)) as limited:
+        lead=final["leads"][0]
+        assert w.discovery.role_detail(w,lead,now+890)["detail"]=="limited"
+        assert w.discovery.role_detail(w,final["leads"][1],now+891)["detail"]=="limited"
+        assert limited.call_count==1
+        assert not w.discovery.search(w,"Data engineer",now=now+892)["leads"]
+    print("PASS One rate limit pauses detail reads on the affected board across openings")
