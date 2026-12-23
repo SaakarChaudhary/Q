@@ -27,6 +27,7 @@ with TemporaryDirectory() as tmp:
     assert (folder / "a.zip").read_bytes() == (folder / "b.zip").read_bytes()
     with zipfile.ZipFile(folder / "a.zip") as archive:
         assert archive.testzip() is None
+        assert archive.read("q-goals/docs/q-goals.svg") == (ROOT/"docs/q-goals.svg").read_bytes()
         for path in archive.namelist():
             assert path.startswith("q-goals/") and ".." not in Path(path).parts
             assert not set(Path(path).parts) & {".env", ".git", ".hermes", "backups", "__pycache__"}

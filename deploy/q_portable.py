@@ -21,7 +21,7 @@ def files():
     yield Path(__file__)
     for name in ("README.md","LICENSE","THIRD_PARTY.md","CONTRIBUTING.md","SECURITY.md",
                  "requirements.txt","requirements-browser.txt",".gitignore",".gitattributes",
-                 "examples/demo.py","test/install_check.py","docs/INSTALL.md","docs/ARCHITECTURE.md",
+                 "examples/demo.py","test/install_check.py","docs/INSTALL.md","docs/ARCHITECTURE.md","docs/q-goals.svg",
                  ".github/workflows/checks.yml"):
         yield ROOT/name
 
