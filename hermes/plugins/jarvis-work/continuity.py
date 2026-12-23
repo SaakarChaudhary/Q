@@ -411,7 +411,8 @@ def _label(w,value):
 
 
 ACTIVITY=re.compile(
-    r"(?:(?P<current>what are you (?:working on|doing|tracking)(?: right now| now)?)|"
+    r"(?:(?P<current>(?:what are you (?:working on|doing|tracking)|what(?:['’]?s| is) (?:still )?(?:open|running|in progress)|"
+    r"(?:show(?: me)?|list) (?:my )?(?:active|open|ongoing) (?:goals|work))(?: right now| now)?)|"
     r"(?:(?:show(?: me)?|list) (?:my )?(?:active |scheduled )?(?P<show>routines|reminders)|"
     r"what (?P<active>routines|reminders) are active|"
     r"how many (?:active |scheduled )?(?P<count>routines|reminders) do i have))[?.! ]*",re.I)
@@ -424,15 +425,39 @@ def work_reply(w,chat,text):
     routines=[]
     reminders=[]
     running=[]
+    tracked=[]
+    attention=[]
+    other=[]
     now=int(time.time())
     with w.db(readonly=True) as c:
-        for row in c.execute("""SELECT title,kind,status,cadence FROM work
-                WHERE origin='q' AND chat=? AND status IN ('running','waiting')
-                AND (expires IS NULL OR expires>?) ORDER BY changed DESC,rowid DESC""",(chat,now)):
+        # The coordinator assigns timed retries even when a goal is one-off.
+        # Only a declared interval or a separate scheduler makes it recurring.
+        for row in c.execute("""SELECT w.id,w.title,w.kind,w.status,w.cadence,g.automatic,
+                    p.reason,EXISTS(SELECT 1 FROM approvals a WHERE a.task=w.id AND a.revision=w.revision
+                        AND a.state='pending' AND a.expires>?) AS approval
+                FROM work w LEFT JOIN goals g ON g.task=w.id
+                LEFT JOIN site_pauses p ON p.rowid=(SELECT s.rowid FROM site_pauses s
+                    WHERE s.task=w.id AND s.revision=w.revision AND s.resumed IS NULL LIMIT 1)
+                WHERE w.origin='q' AND w.worker='q' AND w.chat=? AND w.kind IN ('watch','action','reminder')
+                AND w.status IN ('running','waiting','blocked')
+                AND (w.expires IS NULL OR w.expires>?) ORDER BY w.changed DESC,w.rowid DESC""",(now,chat,now)):
             label=_label(w,row["title"])
-            if row["status"]=="running":running.append(label)
-            if row["kind"]=="reminder":reminders.append(label)
-            elif row["cadence"]:routines.append(label)
+            if row["status"]!="blocked":
+                if row["kind"]=="reminder":reminders.append(label)
+                elif row["cadence"] and not row["automatic"]:routines.append(label)
+            if not query["current"]:continue
+            if row["status"]=="blocked":
+                what={"login":"please sign in through Connect Q","challenge":"please finish verification in Connect Q"}.get(row["reason"],"needs review")
+                attention.append(f"{label} — {what}.")
+            elif row["automatic"] is not None:
+                if len(tracked)<3:
+                    progress=w.conversation.task_status(c,chat,row["id"])
+                    tracked.append(f"{label} — {progress}")
+                else:tracked.append(label)
+            elif row["approval"]:
+                attention.append(f"{label} is waiting for your approval.")
+            elif row["status"]=="running":running.append(label)
+            elif row["kind"]!="reminder" and not row["cadence"]:other.append(label)
         if c.execute("SELECT 1 FROM job_profiles WHERE active=1 AND json_extract(settings,'$.daily')=1").fetchone():
             routines.append("Daily job search")
     unavailable=False
@@ -461,8 +486,21 @@ def work_reply(w,chat,text):
     count=f"{len(items)} {noun}"
     if unavailable:count="I couldn’t check all schedules. I can see "+count
     if query["current"]:
-        active="I’m working on "+", ".join(running[:3])+"." if running else "I don’t see anything running right now."
-        return active+" "+(count if unavailable else "You have "+count+" scheduled")+"."
+        lines=[]
+        if running:lines.append("I’m working on "+", ".join(running[:3])+".")
+        # Show at least one entry from each queue before filling remaining space.
+        queues=(tracked,attention,other)
+        shown=0
+        for i in range(3):
+            for group in queues:
+                if i>=len(group) or shown>=3:continue
+                lines.append("Still open — "+group[i]+"." if group is other else group[i])
+                shown+=1
+        remaining=sum(map(len,queues))-shown+max(0,len(running)-3)
+        if remaining:lines.append(f"Plus {remaining} more.")
+        if not lines:lines.append("I don’t see anything running right now.")
+        lines.append((count if unavailable else "You have "+count+" scheduled")+".")
+        return "\n".join(lines)
     if query["count"] or not items:return count+"."
     return "\n".join([count,*("• "+name for name in items[:10])]+([f"Plus {len(items)-10} more."] if len(items)>10 else []))
 

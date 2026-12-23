@@ -391,6 +391,19 @@ with tempfile.TemporaryDirectory() as tmp,patch.object(Path,'home',return_value=
   reply=receive(940,None,"How many jobs have you applied to so far?")
   assert reply and "1 of 5" in reply["text"] and "2" in reply["text"] and view(940)[0]==active,reply
   assert not receive(941,None,"How many jobs have you applied to and email the list")
+  file.write_text(json.dumps(dict(jobs=jobs)))
+  def how_many():
+   return receive(945,None,"How many active routines do I have?")["text"]
+  # Automatic work gets a retry interval. Only user-scheduled cadence is a routine.
+  assert '4 routines' in how_many(),how_many()
+  assert 'Career opportunities' not in receive(946,None,"Show my routines")["text"]
+  activity=receive(947,None,"What are you tracking right now?")["text"]
+  assert "1 of 5" in activity and "verification" in activity and "Supplier comparison" in activity,activity
+  assert "Career opportunities" in activity and "4 routines" in activity
+  assert "1 of 5" in receive(948,None,"What's still open?")["text"]
+  assert not receive(949,None,"What's still open and cancel it")
+  assert not w.continuity.work_reply(w,"999","What are you tracking right now?")
+  print("PASS Retrying one-off goals stay distinct from recurring schedules, with confirmed progress and separate verification holds")
   other=counted("Another search",7)
   assert not receive(942,None,"How are my job applications going?")
   assert "1 of 5" in receive(943,None,"Any update on my 5 applications?")["text"]
@@ -400,7 +413,7 @@ with tempfile.TemporaryDirectory() as tmp,patch.object(Path,'home',return_value=
 
  # The shared Hermes runtime merges same-sender text before the plugin sees it.
  # Keep normal fragment and legacy adapter behavior, including other profiles.
- adapter=Obj(send=AsyncMock(),_is_queue_text_debounce_candidate=lambda x:True,
+ adapter=Obj(send=AsyncMock(),_is_queue_text_debounce_candidate=lambda x:True,_text_batch_delay_for=lambda x:.18,
              _shared_runtime_owns_input=lambda x:True)
  gateway=Obj(_delivery_adapter_for=lambda _:adapter)
  def busy(text,reply=None,**extra):
@@ -419,8 +432,20 @@ with tempfile.TemporaryDirectory() as tmp,patch.object(Path,'home',return_value=
  other=busy("Different chat?","101")
  other.source=Obj(**dict(vars(src),chat_id='888'))
  assert classify(other)
+ delay=adapter._text_batch_delay_for
+ assert delay(busy("How many active routines do I have?"))==.08
+ assert delay(busy("What was the deadline again?","111"))==.08
+ assert delay(other)==.18 and delay(None)==.18
+ for event in (busy("Add a reminder?"),busy("How many active routines do I have?",media_urls=["x"]),
+               busy("How many active routines do I have?",_photo_claim=object()),busy("and this?"),
+               busy("How many active routines do I have?",edit_revision=1),
+               busy("How many active routines do I have?",_last_chunk_len=4096)):
+  assert delay(event)==.18,event
  plugin.install_dialogue(gateway,src)
+ assert adapter._text_batch_delay_for is delay
  assert adapter._is_queue_text_debounce_candidate is classify
  adapter._shared_runtime_owns_input=lambda x:False
  assert classify(busy("First reply","101"))
+ assert delay(busy("How many active routines do I have?"))==.18
+ print("PASS Owner lookups shorten Telegram batching without changing fragments, media, other chats or legacy routing")
  print("PASS Busy owner questions and replies reach separate admissions, while fragments and other chats retain native behavior")

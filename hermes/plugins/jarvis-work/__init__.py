@@ -203,9 +203,34 @@ def separate_busy_turn(event,owner):
                 or work.conversation.THANKS.fullmatch(text))
 
 
+def brief_lookup(event,owner):
+    """Only shorten the native quiet period for a complete private read."""
+    if event is None or getattr(event,"_photo_claim",None) is not None:return False
+    text=(getattr(event,"text",None) or "").strip()
+    if not text or len(text)>240 or "\n" in text or (getattr(event,"_last_chunk_len",0) or 0)>240:return False
+    if not getattr(event,"source",None) or not separate_busy_turn(event,owner):return False
+    return bool(work.continuity.ACTIVITY.fullmatch(text) or work.continuity.AGENDA.fullmatch(text)
+                or work.conversation.APPLICATION_PROGRESS.fullmatch(text)
+                or work.conversation.STATUS.fullmatch(text)
+                or (text.endswith("?") and memory.can_answer(work,text)))
+
+
 def install_busy_boundaries(adapter,owner):
     native=getattr(adapter,"_is_queue_text_debounce_candidate",None)
     if not callable(native) or not callable(getattr(adapter,"_shared_runtime_owns_input",None)):return
+    delay=getattr(adapter,"_text_batch_delay_for",None)
+    if callable(delay):
+        if getattr(adapter,"_q_brief_lookup",None) is None:
+            def batch_delay(event):
+                normal=delay(event)
+                try:
+                    if adapter._q_brief_lookup(event,owner) and adapter._shared_runtime_owns_input(event):
+                        return min(normal,.08)
+                except (AttributeError,TypeError,ValueError):
+                    pass
+                return normal
+            adapter._text_batch_delay_for=batch_delay
+        adapter._q_brief_lookup=brief_lookup
     # A plugin reload replaces the decision, never wraps an existing wrapper.
     previous=getattr(adapter,"_q_separate_busy_turn",None)
     adapter._q_separate_busy_turn=separate_busy_turn
