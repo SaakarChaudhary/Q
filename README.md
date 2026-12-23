@@ -19,27 +19,21 @@
 
 **Q** is an independent [Hermes Agent](https://github.com/NousResearch/hermes-agent) extension that keeps track of unfinished work in your private Telegram chat. It remembers which message started a task, when to check back, and what evidence would show the work is done.
 
-## Why Q?
+The idea is to see how much Q can take on while keeping the conversation this short.
 
-The inspiration is Q from the James Bond films. He’s usually built the gadget before Bond even knows he’ll need it.
-
-The aim is to make Q as capable as possible while keeping it easy to talk to. Think smart, insightful, and a little dry. If you ask which train to take, Q should spot the three-minute connection, suggest a better route, and skip the lecture on planning ahead.
+> **You** Can I make the 6:10?
+>
+> **Q** If you run. The 6:25 gets you there four minutes later.
 
 ## Fifteen messages later, just reply
 
-Imagine you’re waiting for two suppliers to confirm a delivery date.
+The conversation moves on. The worker restarts. You reply to that train message.
 
-> **You** Compare the two quotes. Which supplier can deliver by Friday?
+> **You** How long did I have to change platforms on the first one?
 >
-> **Q** Cedar can deliver Thursday. Maple hasn’t confirmed a date yet.
+> **Q** Three minutes. Two platforms over.
 
-You switch topics. The worker restarts. Half a day later, you reply to that original comparison.
-
-> **You** What about the second one?
->
-> **Q** Maple still hasn’t confirmed. Want me to draft a follow-up?
-
-That’s an illustrative conversation. The underlying behavior is [tested with overlapping replies](test/q_threads.py), including replies to the first and last of fifteen messages.
+This example illustrates how replies work. The [thread tests](test/q_threads.py) cover replies to the first and last of fifteen messages arriving while Q is busy.
 
 ## Try it offline
 
@@ -113,12 +107,14 @@ python3 -m venv .venv
 
 The installer tests cover reproducible archives, repeated installation, rollback, conflicting owners and symlink handling.
 
-## Build Q with us
+## Contributing
 
-What do you wish Q could do? [Share an idea](https://github.com/SaakarChaudhary/Q/issues/new), bring a friend, or [open a pull request](CONTRIBUTING.md). New integrations and smarter follow-ups are welcome. First time contributing? Adding an example to the docs is a great place to start.
+If you build something for your own setup that others might use, [send a pull request](CONTRIBUTING.md). Still thinking it through? [Share the idea](https://github.com/SaakarChaudhary/Q/issues/new).
 
 Found a case where Q loses the thread or repeats a task? [Open an issue](https://github.com/SaakarChaudhary/Q/issues) with the smallest conversation that reproduces it, using made-up names and data. Please keep real chat logs, tokens and personal files private.
 
 [Contributing](CONTRIBUTING.md) · [Report a vulnerability privately](SECURITY.md) · [Third-party software](THIRD_PARTY.md)
+
+*With a nod to Q Branch.*
 
 **MIT licensed** · Copyright © 2026 [SaakarChaudhary](https://github.com/SaakarChaudhary) · [License text](LICENSE)
