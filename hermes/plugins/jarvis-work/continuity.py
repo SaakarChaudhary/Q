@@ -1,5 +1,5 @@
 """Owner-scoped work history. Message contents are not used as durable identifiers."""
-from datetime import datetime
+from datetime import datetime,timedelta
 from zoneinfo import ZoneInfo
 from urllib.parse import urlsplit, parse_qsl, urlencode
 import hashlib
@@ -389,9 +389,10 @@ def _label(w,value):
     return re.sub(r"[\[\]*_~<>|"+chr(96)+r"]","",s)[:90]
 
 
-def save_agenda(w,now,status,calendars,items):
+def save_agenda(w,now,status,calendars,items,*,until=None):
     """Keep a single owner-bound snapshot. No mail bodies, event links or participants."""
     events=set()
+    malformed=False
     due=[]
     for calendar in calendars:
         for event in calendar:
@@ -408,6 +409,7 @@ def save_agenda(w,now,status,calendars,items):
                 events.add((int(start.timestamp()),int(end.timestamp()),"date" in event["start"],
                             _label(w,event.get("summary"))))
             except (KeyError,ValueError,TypeError,AttributeError):
+                malformed=True
                 continue
     for item in items:
         if item.get("completed"):continue
@@ -419,8 +421,9 @@ def save_agenda(w,now,status,calendars,items):
             due.append((date,_label(w,item.get("title"))))
     calendar_checks=[v for k,v in status.items() if k.startswith("calendar")]
     data=dict(events=sorted(events)[:100],due=sorted(due,reverse=True)[:100],
-              calendar=bool(calendar_checks) and all(x=="ok" for x in calendar_checks),
-              tasks=status.get("tasks")=="ok")
+              calendar=bool(calendar_checks) and not malformed and len(events)<=100 and all(x=="ok" for x in calendar_checks),
+              tasks=status.get("tasks")=="ok" and len(due)<=100,
+              until=int(until.timestamp()) if until else 0)
     with w.db() as c:
         c.execute("""INSERT INTO agenda_cache VALUES(1,?,?,?) ON CONFLICT(slot) DO UPDATE SET
           owner=excluded.owner,stamp=excluded.stamp,summary=excluded.summary
@@ -428,12 +431,101 @@ def save_agenda(w,now,status,calendars,items):
           (w.key(w.owner()),int(now.timestamp()),json.dumps(data,ensure_ascii=False)))
 
 
-def agenda_reply(w,chat,text):
+# Resolve a bounded calendar query only when the whole time range was checked.
+_WINDOW=r"(?:today|tomorrow|day after tomorrow|this week|this weekend|(?:the )?next [2-7] days|monday|tuesday|wednesday|thursday|friday|saturday|sunday)"
+_RANGE=re.compile(
+    r"(?:(?:hey |yo )?(?:q )?(?:please )?)"
+    r"(?P<topic>anything(?: (?:coming up|planned|scheduled|on|due))?|"
+    r"(?:what(?:'s| is) (?:coming up|happening|on|planned|scheduled|due)|what (?:do i have|have i got)(?: on)?)(?: (?:on )?my (?:plate|agenda|schedule|calendar|list))?|"
+    r"(?:show(?: me)? |give me |any |do i have (?:any )?)?(?:my )?(?:meetings|appointments|calendar|agenda|schedule|events|tasks|deadlines|reminders))"
+    r" (?:on |for |in |over )?(?P<period>"+_WINDOW+r")(?: (?P<part>morning|afternoon|evening))?[?.! ]*")
+
+
+def agenda_window(query,now):
+    query=re.sub(r"^what does ("+_WINDOW+r") look like[?.! ]*$",r"my agenda for \1",query)
+    query=re.sub(r"^("+_WINDOW+r")'?s (agenda|schedule|calendar|meetings|events|tasks)[?.! ]*$",r"\2 for \1",query)
+    match=_RANGE.fullmatch(query)
+    if not match:return
+    topic,period,part=match.groups()
+    start=datetime.fromtimestamp(now,ZONE).replace(hour=0,minute=0,second=0,microsecond=0)
+    span=1
+    if period.startswith(('next ','the next ')):span=int(re.search(r'[2-7]',period)[0])
+    elif period.startswith('this '):
+        span=7-start.weekday()
+        if period=='this weekend':
+            start+=timedelta(days=max(0,span-2))
+            span=min(2,span)
+    else:
+        offset={'today':0,'tomorrow':1,'day after tomorrow':2}.get(period)
+        if offset is None:
+            days='monday tuesday wednesday thursday friday saturday sunday'.split()
+            offset=(days.index(period)-start.weekday())%7
+        start+=timedelta(days=offset)
+    if part and span!=1:return
+    low,high={'morning':(5,12),'afternoon':(12,17),'evening':(17,24)}.get(part,(0,24*span))
+    end=start+timedelta(hours=high)
+    start+=timedelta(hours=low)
+    if now>=end.timestamp():return
+    scope='all'
+    if re.search(r'\b(?:calendar|meetings|appointments|events)\b',topic):scope='calendar'
+    if re.search(r'\b(?:tasks|deadlines|due)\b',topic):scope='tasks'
+    if 'reminders' in topic:scope='reminders'
+    return start,end,scope,part
+
+
+def range_reply(w,chat,query,now,related=None):
+    window=agenda_window(query,now)
+    if not window or chat!=w.owner():return
+    start,end,scope,part=window
+    left=max(now,int(start.timestamp()))
+    right=int(end.timestamp())
+    first=start.date()
+    last=(end-timedelta(seconds=1)).date()
+    lines=[]
+    with w.db(readonly=True) as c:
+        cache=c.execute("SELECT stamp,summary FROM agenda_cache WHERE slot=1 AND owner=?",(w.key(chat),)).fetchone()
+        if scope in ('all','reminders'):
+            for due,title in c.execute("""SELECT due,title FROM work WHERE origin='q' AND chat=? AND kind='reminder'
+                    AND status='waiting' AND due>=? AND due<? ORDER BY due LIMIT 32""",(chat,left,right)):
+                lines.append((due,'Reminder · '+_label(w,title)))
+    if scope!='reminders':
+        if not cache or not 0<=now-cache['stamp']<=5400:return
+        data=json.loads(cache['summary'])
+        if scope in ('all','calendar'):
+            if not data['calendar'] or data.get('until',0)<right:return
+            for a,b,day,title in data['events']:
+                if b<=left or a>=right:continue
+                when='All day' if day else 'Ongoing' if a<left else datetime.fromtimestamp(a,ZONE).strftime('%I:%M %p').lstrip('0')
+                lines.append((max(a,left),when+' · '+title))
+        if scope in ('all','tasks'):
+            if not data['tasks']:return
+            if not part:
+                for day,title in data['due']:
+                    if first.isoformat()<=day<=last.isoformat():
+                        lines.append((int(datetime.fromisoformat(day).replace(tzinfo=ZONE).timestamp()),'Due · '+title))
+    label=first.strftime('%a %d %b')
+    if first!=last:label+=' – '+last.strftime('%a %d %b')
+    if part:label+=' '+part
+    result=[]
+    for stamp,entry in sorted(lines)[:8]:
+        prefix=datetime.fromtimestamp(stamp,ZONE).strftime('%a %d · ') if first!=last else ''
+        result.append(prefix+entry)
+    if len(lines)>8:result.append(f'Plus {len(lines)-8} more.')
+    if not result:
+        what={'calendar':'calendar entries','tasks':'dated tasks','reminders':'reminders in Q','all':'scheduled items'}[scope]
+        result.append('No '+what+' showing.')
+    if related and not part and scope in ('all','tasks'):
+        result.extend(related(first,last))
+    stamp='' if scope=='reminders' else ' · checked '+datetime.fromtimestamp(cache['stamp'],ZONE).strftime('%I:%M %p IST').lstrip('0')
+    return label+stamp+'\n'+'\n'.join(result)
+
+
+def agenda_reply(w,chat,text,*,related=None):
     """Answer small owner reads from the current ledger plus the latest scheduled scan."""
     if not isinstance(text,str) or len(text)>120:return
     query=" ".join(text.lower().replace("’","'").replace(","," ").split())
-    if not AGENDA.fullmatch(query):return
     now=int(time.time())
+    if not AGENDA.fullmatch(query):return range_reply(w,chat,query,now,related)
     today=datetime.fromtimestamp(now,ZONE).date().isoformat()
     with w.db(readonly=True) as c:
         cache=c.execute("SELECT stamp,summary FROM agenda_cache WHERE slot=1 AND owner=?",

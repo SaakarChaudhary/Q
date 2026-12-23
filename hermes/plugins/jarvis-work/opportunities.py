@@ -59,6 +59,7 @@ def detect(w,now,calendars,items,commitments,priorities):
 
 def collect(w):
     now=datetime.now(IST)
+    until=(now+timedelta(days=8)).replace(hour=0,minute=0,second=0,microsecond=0)
     status={}
     calendars=[]
     items=[]
@@ -72,7 +73,7 @@ def collect(w):
         for i,acct in enumerate(client.accounts):
             try:
                 account=client.address(acct)
-                data=w.connected.calendar_on(client,acct,account,None,window=(now.isoformat(),(now+timedelta(hours=36)).isoformat()))
+                data=w.connected.calendar_on(client,acct,account,None,window=(now.isoformat(),until.isoformat()))
                 calendars.append(data["events"])
                 status[f"calendar{i}"]="partial" if data["partial"] else "ok"
             except Exception:
@@ -92,7 +93,7 @@ def collect(w):
         status["commitments"]="ok"
     except Exception:
         status["tasks"]=status["commitments"]="unavailable"
-    w.continuity.save_agenda(w,now,status,calendars,items)
+    w.continuity.save_agenda(w,now,status,calendars,items,until=until)
     records=detect(w,now,calendars,items,commitments,priorities)
     try:
         replies,status["employer_mail"]=w.campaign.responses(w)

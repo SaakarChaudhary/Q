@@ -21,6 +21,26 @@ def exercise(tmp):
         with w.db() as c:
             assert w.operations.confirm(w,c,"q",res["show_exactly"],"99","approve")
         w.operations.process(w)
+    tenant='https://acme.wd3.myworkdayjobs.com'
+    mail=Mock()
+    def notice(name,body):
+        return dict(sender=f'{name} <noreply@myworkday.com>',subject='Tasks Await You',
+                    preview=dict(body=body),labelIds=['INBOX'])
+    active=notice('Acme','Please log into your candidate account to view your tasks.')
+    with patch.object(w.connected,'mailbox',return_value=(mail,'linked')):
+        mail.run.return_value=dict(messages=[active])
+        assert w.campaign.workday_account(w,tenant,'owner@example.org')=='prior_account'
+        try:w.campaign.registration_check(w,tenant,'owner@example.org')
+        except w.site.HumanStep as gate:assert gate.kind=='login' and 'second account' in str(gate)
+        else:raise AssertionError('Repeated account creation was not stopped')
+        mail.run.return_value=dict(messages=[notice('Different','Please log into your candidate account.'),
+                dict(active,sender='Acme <other@unrelated.example>'),dict(active,labelIds=['TRASH'])])
+        assert w.campaign.workday_account(w,tenant,'owner@example.org')=='no_match'
+        mail.run.return_value=dict(messages=[notice('Acme','Thank you for applying.')])
+        assert w.campaign.workday_account(w,tenant,'owner@example.org')=='prior_application'
+        mail.run.return_value=dict(messages=[],nextPageToken='more')
+        assert w.campaign.workday_account(w,tenant,'owner@example.org')=='incomplete'
+    print('PASS Workday registration checks distinguish prior account, prior application, different tenant and partial inbox')
     def posting(site,req,body):
         assert req["method"]=="GET" and not body
         name=site[8:].split(".")[0]

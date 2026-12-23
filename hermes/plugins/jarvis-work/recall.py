@@ -584,6 +584,46 @@ _DATE=re.compile(r"(?i)\b(?:[0-3]?\d(?:st|nd|rd|th)?\s+)?(?:jan(?:uary)?|feb(?:r
 _DUE=re.compile(r"(?i)\b(?:due|deadline|before|by|no later than|until|expires?)\b")
 
 
+def deadline_hints(w,chat,anchor,first,last):
+    """Recall dated notices as historical evidence, without asserting they remain open."""
+    if chat!=w.owner() or not str(anchor).isdigit():return []
+    ready=current(w,chat,anchor)
+    docs=ready['archive'] if ready else archive(w,chat,anchor,[])
+    seen=set()
+    results=[]
+    now=time.time()
+    for source,stamp,body in sorted(docs,key=lambda x:-x[1]):
+        if source!='previous Telegram reply' or not 0<=now-stamp<=14*86400:continue
+        if 'Earlier notice' in body or ' · checked ' in body:continue
+        line=re.split(r'[.!?;\n]',body,1)[0].strip()
+        if not 8<len(line)<200 or not safe(w,line):continue
+        words=[k for k in re.findall(r'[\w-]{4,}',line.casefold()) if k not in _IGNORE]
+        if not words:continue
+        if re.search(r"(?i)\b(cancelled|canceled|updated|withdrawn|no longer|completed|confirmed|extended|changed|resolved)\b",line):
+            seen.update(words[:2])
+            continue
+        if words[0] in seen or not re.search(r"(?i)\b(deadline|needs?|due|submit\w*|expire\w*|required|must)\b",line):continue
+        if re.search(r"(?i)\b(if|whether|unless|or|might|not|possibly|would|maybe|could)\b",line):continue
+        dates=list(_DATE.finditer(line))
+        if len(dates)!=1 or not _DUE.search(line[:dates[0].start()]):continue
+        raw=dates[0][0]
+        numbers=re.findall(r'\d+',raw)
+        if not numbers or len(numbers[0])>2:continue
+        month=re.search('[A-Za-z]{3,}',raw)[0][:3].title()
+        years=[int(n) for n in numbers if len(n)==4] or sorted({first.year,last.year})
+        if not any(first<=date<=last for date in _matching_dates(numbers[0],month,years)):continue
+        seen.add(words[0])
+        results.append('Earlier notice · '+line+'.')
+        if len(results)==2:break
+    return results
+
+
+def _matching_dates(day,month,years):
+    for year in years:
+        try:yield datetime.strptime(f'{day} {month} {year}', '%d %b %Y').date()
+        except ValueError:continue
+
+
 def past_deadline(text,items):
     if not _DUE.search(text):return
     subjects=terms(text)-terms('due deadline before until expires expiry date time')

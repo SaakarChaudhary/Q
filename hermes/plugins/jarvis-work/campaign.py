@@ -16,7 +16,7 @@ from html.parser import HTMLParser
 from urllib.parse import urlsplit,urljoin
 
 TICKETS=Path("/var/lib/q-job-requests")
-ACTIONS=["job_profile","job_start","job_answers","job_pause","job_status","job_renew"]
+ACTIONS=["job_access","job_profile","job_start","job_answers","job_pause","job_status","job_renew"]
 
 
 
@@ -375,6 +375,13 @@ def external_receipts(c):
 
 def handle(w,a,anchor):
     action=a["action"]
+    if action=="job_access":
+        site=w.site.origin(a["url"])
+        account=w.clean(a["account"],200)
+        signal=workday_account(w,site,account)
+        status=w.site.vault_request(w.ROOT,site).get("status")
+        return dict(site=site,history=signal,vault=status,read_only=True,
+                    guidance="Prior evidence is not proof of current access. Check the existing account first. No automatic reset, duplicate account or submission.")
     if action=="job_profile":
         return setup(w,a)
     if action=="job_renew":
@@ -805,6 +812,48 @@ def broker(site,action,**data):
         return json.loads(sock.makefile("rb").readline(300000))
 
 
+def workday_account(w,site,account):
+    """Find evidence of existing access. Never return mail contents or infer permission."""
+    from email.utils import parseaddr
+    host=urlsplit(site).hostname
+    tenant=re.fullmatch(r"([a-z0-9-]+)\.wd[0-9]+\.myworkdayjobs\.com",host or "")
+    if not tenant or site!="https://"+host:raise ValueError("Select an exact Workday employer site.")
+    key=tenant[1]
+    tenant_name=re.compile(r"(?i)(?<![\w-])"+re.escape(key)+r"(?![\w-])")
+    result="no_match"
+    try:
+        mail,acct=w.connected.mailbox(account)
+        data=mail.run(acct,"FETCH_EMAILS",user_id="me",max_results=30,include_payload=False,verbose=False,
+                      query='{from:myworkday.com from:myworkdayjobs.com} "'+key+'" -in:spam -in:trash -in:sent -in:drafts')
+        if data.get("nextPageToken") or data.get("next_page_token"):result="incomplete"
+        for msg in data["messages"]:
+            if set(msg.get("labelIds",[])) & {"SPAM","TRASH","SENT","DRAFT"}:continue
+            display,sender=parseaddr(msg.get("sender") or "")
+            domain=sender.casefold().rpartition("@")[-1]
+            if not any(domain==d or domain.endswith("."+d) for d in ("myworkday.com","myworkdayjobs.com")):continue
+            if w.connected.sensitive_notice(msg):continue
+            text=(msg.get("subject") or "")+" "+preview_text(msg)
+            if not tenant_name.search(display+" "+sender+" "+text):continue
+            if re.search(r"(?i)\b(?:log (?:in|into)|sign (?:in|into)) (?:to )?your (?:candidate )?account\b|\byour (?:candidate )?account (?:was|is|has been) (?:created|activated|verified)\b",text):
+                return "prior_account"
+            if response_kind(msg) in ('acknowledgement','interview','screening','rejection'):
+                result="prior_application"
+    except (ValueError,TypeError,OSError,KeyError,AttributeError,RuntimeError):
+        return "incomplete"
+    return result
+
+
+def registration_check(w,site,account):
+    signal=workday_account(w,site,account)
+    if signal=="no_match":return
+    if signal=="incomplete":
+        raise RuntimeError("The account check is incomplete. Keep registration on hold.")
+    reason=w.site.HumanStep(site,"login")
+    detail="an existing candidate account" if signal=="prior_account" else "a prior application"
+    reason.args=("I found evidence of "+detail+" for this employer. Use the existing login in Q Vault or Connect Q. I didn’t create a second account.",)
+    raise reason
+
+
 def enroll(w,candidate,post,profile):
     site=post["site"]
     links=post["links"]
@@ -813,6 +862,11 @@ def enroll(w,candidate,post,profile):
         not (explicit or (profile.get("discover_employers") and post.get("portal_allowed"))) or
         not all(k in links for k in ("login","signup"))):
         return False
+    if site.endswith(".myworkdayjobs.com"):
+        with w.db(readonly=True) as c:
+            current=live(c,candidate["task"],time.time())
+            if not current or json.loads(current["settings"])!=profile:return False
+        registration_check(w,site,profile["account"])
     status=broker(site,"registration_status")
     if not status.get("paired") or status.get("existing") is not False:return False
     now=int(time.time())

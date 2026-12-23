@@ -220,3 +220,42 @@ with tempfile.TemporaryDirectory() as tmp,patch.object(Path,'home',return_value=
    assert not any(x in str(results) for x in ('venues','Working','first','second'))
   print('PASS Reply timing ignores interim, unrelated and duplicate sends across overlapping turns')
  asyncio.run(latency())
+ with patch('time.time',return_value=stamp):
+  def slot(label,days,start,hours):
+   instant=local.replace(hour=start,minute=0,second=0)+timedelta(days=days)
+   return dict(summary=label,start=dict(dateTime=instant.isoformat()),end=dict(dateTime=(instant+timedelta(hours=hours)).isoformat()))
+  days=[slot('Morning standup',1,10,1),slot('After lunch',1,14,1),
+        slot('Late meeting',0,23,2),slot('Outside',2,0,2),slot('Later in week',5,11,1)]
+  deadlines=[dict(title='Ticket due',due=(local+timedelta(days=1)).date().isoformat())]
+  until=(local+timedelta(days=8)).replace(hour=0,minute=0,second=0)
+  w.continuity.save_agenda(w,local,ok,[days],deadlines,until=until)
+  for phrase in ('Anything coming up tomorrow?', 'Show my agenda for tomorrow','What have I got on tomorrow?', 'What does tomorrow look like?'):
+   result=w.continuity.agenda_reply(w,'777',phrase)
+   assert result and all(k in result for k in ('Morning standup','After lunch','Late meeting','Ticket due')), (phrase,result)
+   assert 'Outside' not in result and 'Later in week' not in result
+  morning=w.continuity.agenda_reply(w,'777','What do I have tomorrow morning?')
+  assert morning and 'Morning standup' in morning and 'After lunch' not in morning
+  assert 'Later in week' in w.continuity.agenda_reply(w,'777','What’s on my calendar for the next 7 days?')
+  assert 'Ticket due' not in w.continuity.agenda_reply(w,'777','Any meetings tomorrow?')
+  for phrase in ('Anything coming up tomorrow?','What do I have tomorrow?'):
+   assert not w.continuity.agenda_reply(w,'888',phrase)
+   with patch('time.time',return_value=stamp+5500):
+    assert not w.continuity.agenda_reply(w,'777',phrase)
+  assert not w.continuity.agenda_reply(w,'777','Anything coming up tomorrow and move my call?')
+  w.continuity.save_agenda(w,local,ok,[],[],until=local+timedelta(hours=24))
+  assert not w.continuity.agenda_reply(w,'777','Anything tomorrow?')
+  print('PASS Day and range answers require full coverage, respect boundaries and retain overnight events')
+  index=h/'profiles/q/state/rich_sent_index.json'
+  index.parent.mkdir(exist_ok=True)
+  import json
+  notice_day=(local+timedelta(days=1)).strftime('%d %B')
+  notices={'777:800':dict(ts=stamp-100,t=f'Juniper needs your form by {notice_day}.'),
+           '888:801':dict(ts=stamp-95,t=f'Aspen needs your form by {notice_day}.'),
+           '777:802':dict(ts=stamp-90,t=f'Pine needs your form by {notice_day}.'),
+           '777:803':dict(ts=stamp-70,t='Pine deadline cancelled.')}
+  index.write_text(json.dumps(notices))
+  w.continuity.save_agenda(w,local,ok,[days],deadlines,until=until)
+  reply=receive(820,None,'Anything coming up tomorrow?')['text']
+  assert 'Juniper' in reply and 'Aspen' not in reply and 'Pine' not in reply,reply
+  assert 'Juniper' not in receive(821,None,'Any meetings tomorrow?')['text']
+  print('PASS A future agenda can include prior deadline notices separately from calendar entries')

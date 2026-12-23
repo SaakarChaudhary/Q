@@ -31,3 +31,9 @@ A goal records whether its deadline was automatic. Moving it recalculates a defa
 The reviewer checks a proposed learning rule against the task before it can enter the private method store. A later request in the same task family can reuse it. The worker checks the original successful validation against the exact task revision, occurrence, owner and family. The next reviewer receives the rule and its validation status without copying the original task or its correspondence. Rules never authorize actions.
 
 For supported native Telegram replies, the gateway logs timing measurements through the first successful reply attached to the incoming message. Interim sends, unrelated messages and subsequent chunks do not count. The timing entry contains a route and durations only. Telegram timestamps are rounded to the second, and the send acknowledgement does not establish the time of screen display.
+
+## Calendar coverage and candidate history
+
+The optional calendar collection records its actual end boundary. Date and time-range questions require a recent snapshot covering the full requested interval. Partial or missing sources defer to the agent. Calendar events, due dates and Q reminders are separate. When relevant, a previous dated notice appears as historical context only. Schedules and permissions cannot be created from that evidence.
+
+The read-only job_access operation checks the selected connected mailbox for Workday candidate history associated with a specific tenant. A previous application is a hint, not proof of current login access. A credential missing from the local store does not imply a new account is needed. The check never changes an account, requests a password reset or submits a form. The portable package does not include the private sign-in service.
