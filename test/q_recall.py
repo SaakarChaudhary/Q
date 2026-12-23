@@ -182,3 +182,8 @@ with tempfile.TemporaryDirectory() as folder, patch.object(Path, 'home',return_v
     assert not r.followup_weights(w,sequence[:-2]+sequence[-1:],now)
     assert not r.followup_weights(w,sequence,now+3600)
     print('PASS Repeated cross-topic sequences anticipate related questions only while the topic is recent')
+    same=[dict(source='previous Telegram reply',text='Cobalt needs feedback by 14 May.'),
+          dict(source='past chat',text='User: What about Cobalt? / Q: Cobalt needs feedback by May 14.')]
+    assert r.past_deadline('What was that Cobalt deadline?',same)=='The deadline was 14 May.'
+    assert r.past_deadline('What was that Cobalt deadline?',same+[dict(source='previous Telegram reply',text='Cobalt needs feedback by May 15.')]) is None
+    print("PASS Equivalent date orderings agree, distinct dates require clarification")

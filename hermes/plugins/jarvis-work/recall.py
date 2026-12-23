@@ -580,7 +580,17 @@ def past_deadline(text,items):
             dates=list(_DATE.finditer(line))
             if len(dates)!=1 or not re.search(r'\d',dates[0][0]):return
             if re.search(r'(?i)\b(?:at|[0-9]{1,2}:[0-9]{2}|[0-9]+ ?[ap]m)\b',line):return
-            matches.add(dates[0][0])
+            # The same notice often appears again with month and day reversed.
+            date=dates[0][0]
+            month=re.search(r"[A-Za-z]{3,}",date)[0][:3].title()
+            numbers=re.findall(r"\d+",date)
+            if not numbers or len(numbers[0])>2:return
+            year=next((n for n in numbers if len(n)==4),None)
+            if len(numbers)!=(2 if year else 1):return
+            try:
+                canonical=datetime.strptime(f"{numbers[0]} {month} {year or 2000}", "%d %b %Y")
+            except ValueError:return
+            matches.add(f"{canonical.day} {canonical.strftime('%B')}"+(" "+year if year else ""))
     if len(matches)==1:return "The deadline was "+matches.pop()+"."
 
 
