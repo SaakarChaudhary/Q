@@ -1,7 +1,7 @@
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: light)" srcset="docs/Q-black.gif">
-    <img src="docs/Q-white.gif" width="180" height="180" alt="Q">
+    <source media="(prefers-color-scheme: light)" srcset="docs/Q-upright-black.gif">
+    <img src="docs/Q-upright-white.gif" width="180" height="180" alt="Q">
   </picture>
 </p>
 

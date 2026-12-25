@@ -27,7 +27,7 @@ with TemporaryDirectory() as tmp:
     assert (folder / "a.zip").read_bytes() == (folder / "b.zip").read_bytes()
     with zipfile.ZipFile(folder / "a.zip") as archive:
         assert archive.testzip() is None
-        for logo in ("Q.svg", "Q-white.gif", "Q-black.gif"):
+        for logo in ("Q.svg", "Q-upright-white.gif", "Q-upright-black.gif"):
             assert archive.read("Q/docs/" + logo) == (ROOT/"docs"/logo).read_bytes()
         for path in archive.namelist():
             assert path.startswith("Q/") and ".." not in Path(path).parts
