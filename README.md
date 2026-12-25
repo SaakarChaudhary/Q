@@ -13,9 +13,10 @@
 
 <p align="center">
   <a href="https://formulaworks.in/q">Meet Q</a> ·
+  <a href="#what-can-q-do">Capabilities</a> ·
+  <a href="#connect-your-tools">Connections</a> ·
   <a href="#try-it-offline">Offline demo</a> ·
   <a href="docs/INSTALL.md">Install</a> ·
-  <a href="docs/INSTALL-AI.md">Install with an AI agent</a> ·
   <a href="docs/ARCHITECTURE.md">How it works</a> ·
   <a href="SECURITY.md">Security</a> ·
   <a href="CONTRIBUTING.md">Contribute</a>
@@ -39,23 +40,99 @@ So I built a Quartermaster of my own. I wanted to hand over a job on Monday, cha
 
 ## What can Q do?
 
-**Brief you before the day starts.** Ask what needs your attention. Q can pull together your calendar, outstanding replies and deadlines, then flag the meeting you’ll need to prepare for.
+**Brief you before the day starts.** Ask *“What needs my attention before noon?”* With your calendar and inbox connected, Q can bring together the meeting you need to prepare for, the reply you owe and the deadline that quietly moved to Friday.
 
-**Catch up on email.** Ask what changed since you last replied, who’s waiting on whom, or which question everyone has politely avoided. Q can draft a reply for you to review.
+**Read the correspondence.** Ask what changed in a long email thread, who’s waiting on whom, or which question everyone has politely avoided. Q can draft a reply for review and check later to see whether anyone answered.
 
-**Research a decision.** Give Q the constraints that matter. Ask for a shortlist, the case against its first choice, or a comparison you can open in a spreadsheet. Follow the sources if you’d like to check the work.
+**Research a decision.** Give Q a budget, a deadline and the one thing you refuse to compromise on. Ask for a shortlist with sources, a spreadsheet comparing the options or a one-page brief making the case against the favourite.
 
-**Keep watch.** Pick a page to monitor and tell Q what would make an update worth sending. Ask for a weekly brief or just a message when something changes.
+**Keep watch.** Follow a careers page, track a shortlist of openings or collect reading for the weekend. Choose a regular briefing or ask Q to interrupt you only when something changes.
 
-**Pick up where you left off.** Reply to an earlier Telegram message to change the brief. Q keeps track of the work attached to that conversation, even after a restart. If a send times out, it checks for evidence of delivery before trying again.
+**Take a change of plan in stride.** Reply to Monday’s message on Friday with *“Same brief, but keep it under £150.”* Q can pick up the original task and revise it. Work survives restarts, and when a send times out, Q looks for evidence of delivery before trying again.
+
+## Connect your tools
+
+Telegram is where you brief Q. Your connections determine what it can look up and act on. Start with a private bot and add the services you actually use.
+
+### Composio · Gmail, Calendar and other apps
+
+Q’s built-in Google integration uses **Composio Google Super**. For other apps, such as GitHub, Linear or Slack, you can give Hermes access to your own Composio session through the Model Context Protocol (MCP).
+
+<details>
+<summary>Connect a Composio project</summary>
+
+1. In [Composio](https://dashboard.composio.dev/), create or reuse a project. [Create a session](https://docs.composio.dev/docs/sessions/create-and-reuse) with a stable user ID for the owner. Enable the toolkits you want, including `googlesuper` for Q’s Google features. A scoped key needs session management to configure sessions and session tool execution to use them.
+2. [Authorize the account](https://docs.composio.dev/docs/sessions/connections) for each app through its sign-in link. Enabling a toolkit makes its actions discoverable. Signing in gives those actions access to the account you choose.
+3. For Google, save the session’s MCP URL and project key as `COMPOSIO_MCP_URL` and `COMPOSIO_API_KEY` in `~/.hermes/profiles/q/google.env`. Restrict the file to the service user with `chmod 600 ~/.hermes/profiles/q/google.env`. See [Google setup and agenda refresh](docs/INSTALL-AI.md#gmail-calendar-and-agenda).
+4. For general app access, put the same two variables in the Q profile’s private `.env` and merge this entry into the existing `mcp_servers` section of `~/.hermes/profiles/q/config.yaml`. Preserve the installer’s `work-source` entry.
+
+```yaml
+mcp_servers:
+  composio:
+    url: "${COMPOSIO_MCP_URL}"
+    headers:
+      x-api-key: "${COMPOSIO_API_KEY}"
+```
+
+Run `hermes -p q mcp test composio`, enable the server for Telegram in your profile’s tool settings, then restart the Q gateway. Verify with a read such as *“Which GitHub account is connected?”* If an app is missing, check the session’s enabled toolkits and the account connected under that user ID.
+
+The public preview uses manual session setup. The private build also handles requests such as *“Connect GitHub”* directly in Telegram.
+
+[Composio over MCP](https://docs.composio.dev/docs/sessions-via-mcp) · [Hermes MCP configuration](https://hermesagent.com/docs/user-guide/features/mcp)
+
+</details>
+
+### WhatsApp · Baileys
+
+Hermes can pair with WhatsApp as a linked device through **Baileys**. Q’s task controls stay in your private Telegram chat.
+
+<details>
+<summary>Pair WhatsApp and check the connection</summary>
+
+1. Install Node.js 20 or newer and npm on the Hermes host. Run `hermes -p q gateway setup` and choose **WhatsApp**.
+2. Select the account mode and restrict access to the intended chats. On your phone, open **WhatsApp → Settings → Linked Devices → Link a Device** and scan the QR code. Run `hermes -p q whatsapp` to open pairing again.
+3. Restart the gateway and run `hermes -p q gateway status` to check the adapter.
+
+Pairing sets up the Hermes messaging channel. Searching past conversations from Telegram, watching for a particular reply and forwarding through Q require additional history and sending bridges. Those bridges are part of the private deployment. Pairing alone does not import your chat archive into Q.
+
+[Hermes WhatsApp setup](https://hermesagent.com/docs/user-guide/messaging/whatsapp)
+
+</details>
+
+### Voice calls · VoIP
+
+For phone calls, Hermes offers an optional telephony skill. Twilio can deliver a spoken message. Vapi or Bland can handle a two-way conversation. Each requires a provider account and may incur call charges.
+
+<details>
+<summary>Set up a calling provider</summary>
+
+```sh
+hermes -p q skills install official/productivity/telephony
+```
+
+1. Choose a provider and configure an outbound number you control. For Twilio, save `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN` and `TWILIO_PHONE_NUMBER` in the Q profile’s private `.env`.
+2. For conversational calls, set `PHONE_PROVIDER` to `vapi` or `bland`. Vapi uses `VAPI_API_KEY` and `VAPI_PHONE_NUMBER_ID`. Bland uses `BLAND_API_KEY`.
+3. Start a fresh Hermes session, load the telephony skill and run its `diagnose` check. For a first call, use your own number and confirm the destination and the message before placing it.
+
+Calling runs through the optional Hermes skill. The Q worker does not place calls as part of a routine watch.
+
+[Hermes telephony guide](https://hermesagent.com/docs/user-guide/skills/optional/productivity/productivity-telephony)
+
+</details>
+
+### Documents, web research and recall
+
+- **Documents.** Install the office environment to produce Excel workbooks, Word documents, PowerPoint decks and PDFs. [Set up document tools](docs/INSTALL.md#optional-services)
+- **Browser.** Build the isolated Docker image to work with supported forms and uploads. Try the synthetic sites before using a live account. [Run the browser checks](docs/INSTALL.md#optional-services)
+- **Memory.** Q keeps task history locally. Add the optional on-device encoder to help it recognise a subject when you phrase a question differently. [Configure local recall](docs/INSTALL.md#optional-memory-features)
 
 ## Make Q yours
 
 Q is an open-source extension for [Hermes Agent](https://github.com/NousResearch/hermes-agent). You run it on your own Linux host with systemd user services, choose a model and connect a private Telegram bot.
 
-Start with reminders and local tasks. Connect Google when you want Q to read your inbox or calendar. The sleeper example is fictional. For a watch like that, Q needs access to the listings and your meeting time.
+Reminders and local tasks work with the base installation. The fictional sleeper example above assumes access to the listings and your meeting time.
 
-[Install Q](docs/INSTALL.md) · [Give the setup guide to your AI agent](docs/INSTALL-AI.md) · [Connect Google and other tools](docs/INSTALL.md#optional-services)
+[Install Q](docs/INSTALL.md) · [Give the setup guide to your AI agent](docs/INSTALL-AI.md) · [Choose your connections](#connect-your-tools)
 
 **Privacy and permissions.** Q stores task history locally in SQLite. Your model provider may receive relevant parts of the conversation. Review [how Q handles your data](docs/ARCHITECTURE.md) and [which actions require approval](SECURITY.md) before connecting accounts.
 
