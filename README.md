@@ -1,5 +1,8 @@
 <p align="center">
-  <img src="docs/Q.svg" width="144" height="144" alt="Q">
+  <picture>
+    <source media="(prefers-color-scheme: light)" srcset="docs/Q-black.gif">
+    <img src="docs/Q-white.gif" width="180" height="180" alt="Q">
+  </picture>
 </p>
 
 <p align="center"><strong>Your personal assistant on Telegram.</strong></p>
