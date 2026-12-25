@@ -5,8 +5,6 @@
   </picture>
 </p>
 
-<p align="center"><strong>Your personal assistant on Telegram.</strong></p>
-
 <p align="center">
   <a href="https://github.com/SaakarChaudhary/Q/actions/workflows/checks.yml"><img alt="Offline checks" src="https://github.com/SaakarChaudhary/Q/actions/workflows/checks.yml/badge.svg?branch=main"></a>
   <a href="LICENSE"><img alt="MIT license" src="https://img.shields.io/badge/license-MIT-92e7c9?style=flat"></a>
@@ -27,7 +25,7 @@
 
 I always thought Bond had the better car and Q had the better job.
 
-So I built a Quartermaster of my own. I wanted to hand over a job on Monday, change my mind on Wednesday, and pick it up on Friday without explaining the whole thing again.
+So I built a Quartermaster of my own. I wanted to hand over a job on Monday, change my mind on Wednesday, and have the answer by Friday without explaining the whole thing again.
 
 > **You** · Keep an eye on Thursday’s sleeper from London to Edinburgh. A cabin under £200.
 >
@@ -51,7 +49,7 @@ So I built a Quartermaster of my own. I wanted to hand over a job on Monday, cha
 
 **Keep watch.** Follow a careers page, track a shortlist of openings or collect reading for the weekend. Choose a regular briefing or ask Q to interrupt you only when something changes.
 
-**Take a change of plan in stride.** Reply to Monday’s message on Friday with *“Same brief, but keep it under £150.”* Q can pick up the original task and revise it. Work survives restarts, and when a send times out, Q looks for evidence of delivery before trying again.
+**Take a change of plan in stride.** Reply to Monday’s message on Friday with *“Same brief, but keep it under £150.”* Q revises the original task. Work survives restarts, and when a send times out, Q looks for evidence of delivery before trying again.
 
 ## Connect your tools
 
