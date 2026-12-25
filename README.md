@@ -12,45 +12,58 @@
 </p>
 
 <p align="center">
-  <a href="#what-can-q-do">What Q can do</a> ·
+  <a href="https://formulaworks.in/q">Meet Q</a> ·
   <a href="#try-it-offline">Offline demo</a> ·
   <a href="docs/INSTALL.md">Install</a> ·
+  <a href="docs/INSTALL-AI.md">Install with an AI agent</a> ·
   <a href="docs/ARCHITECTURE.md">How it works</a> ·
   <a href="SECURITY.md">Security</a> ·
   <a href="CONTRIBUTING.md">Contribute</a>
 </p>
 
-I've always wanted a Q of my own. So I started building one.
+I always thought Bond had the better car and Q had the better job.
 
-The ambition is to make Q as capable as possible, while keeping it effortless to talk to.
+So I built a Quartermaster of my own. I wanted to hand over a job on Monday, change my mind on Wednesday, and pick it up on Friday without explaining the whole thing again.
+
+> **You** · Keep an eye on Thursday’s sleeper from London to Edinburgh. A cabin under £200.
+>
+> **Q** · Just the one berth?
+>
+> **You** · Yes. Let me know if one opens up.
+>
+> *Two days and several unrelated conversations later…*
+>
+> **Q** · £185 for a cabin on the 23:45. You’d arrive at 07:23, with an hour to spare before your meeting.
+
+*A little more time for yourself.*
 
 ## What can Q do?
 
-**Plan your day.** Get a morning rundown of your meetings, deadlines and loose ends. If the afternoon fills up, ask Q what can wait.
+**Brief you before the day starts.** Ask what needs your attention. Q can pull together your calendar, outstanding replies and deadlines, then flag the meeting you’ll need to prepare for.
 
-**Catch up on email.** Find the messages that need a reply, get the short version of a long thread, and review a draft before it goes out.
+**Catch up on email.** Ask what changed since you last replied, who’s waiting on whom, or which question everyone has politely avoided. Q can draft a reply for you to review.
 
-**Do the legwork.** Give Q a budget and a few things you care about. It can research options, compare the trade-offs and show you the sources behind its recommendation.
+**Research a decision.** Give Q the constraints that matter. Ask for a shortlist, the case against its first choice, or a comparison you can open in a spreadsheet. Follow the sources if you’d like to check the work.
 
-**Keep an eye on things.** Ask Q to watch a careers page for roles that fit your criteria, or to put together a weekly reading list. Choose a regular update or a heads-up only when something changes.
+**Keep watch.** Pick a page to monitor and tell Q what would make an update worth sending. Ask for a weekly brief or just a message when something changes.
 
-**Follow through.** Set a reminder, check whether someone replied, or pick up an earlier conversation by replying to the original message. You can have several things going at once.
-
-You decide which accounts to connect. Email and calendar features need [Google setup](docs/INSTALL.md#optional-services). Q can work with reminders and local tasks without access to either.
+**Pick up where you left off.** Reply to an earlier Telegram message to change the brief. Q keeps track of the work attached to that conversation, even after a restart. If a send times out, it checks for evidence of delivery before trying again.
 
 ## Make Q yours
 
-Q runs on [Hermes Agent](https://github.com/NousResearch/hermes-agent). You host it, choose the model and connect your own Telegram bot. Live use requires a Linux host with systemd user services.
+Q is an open-source extension for [Hermes Agent](https://github.com/NousResearch/hermes-agent). You run it on your own Linux host with systemd user services, choose a model and connect a private Telegram bot.
 
-[Set up Q](docs/INSTALL.md) · [Have an AI agent install Q](docs/INSTALL-AI.md) · [Connect your tools](docs/INSTALL.md#optional-services) · [Review permissions](SECURITY.md)
+Start with reminders and local tasks. Connect Google when you want Q to read your inbox or calendar. The sleeper example is fictional. For a watch like that, Q needs access to the listings and your meeting time.
 
-Q keeps task history in a local SQLite database. Your model provider may receive relevant parts of a conversation when Q answers. Read [how Q handles your data](docs/ARCHITECTURE.md) before connecting accounts.
+[Install Q](docs/INSTALL.md) · [Give the setup guide to your AI agent](docs/INSTALL-AI.md) · [Connect Google and other tools](docs/INSTALL.md#optional-services)
 
-This is a **developer preview**. The private Vault service, mobile app, hosted database and messaging bridges are outside this release. Some sign-ins and online forms still need you to step in.
+**Privacy and permissions.** Q stores task history locally in SQLite. Your model provider may receive relevant parts of the conversation. Review [how Q handles your data](docs/ARCHITECTURE.md) and [which actions require approval](SECURITY.md) before connecting accounts.
+
+**Developer preview.** This release includes the Telegram extension and background workers. The private Vault service, mobile app, hosted database and messaging bridges are separate projects. Some sign-ins and online forms still require your input.
 
 ## Try it offline
 
-On macOS or Linux with **Python 3.11+**, you can run a [small demo](examples/demo.py) without setting up Hermes, Telegram or an API key.
+The [demo](examples/demo.py) runs on macOS or Linux with **Python 3.11+**. You can try it before setting up Hermes, Telegram or an API key.
 
 ```sh
 git clone https://github.com/SaakarChaudhary/Q.git
@@ -58,7 +71,7 @@ cd Q
 python3 -B examples/demo.py
 ```
 
-The demo creates a temporary task and reloads it. It sends no messages. To chat with Q, follow the [installation guide](docs/INSTALL.md).
+The demo gives Q a supplier comparison, reloads it and checks that there’s still exactly one task. Everything runs in a temporary directory.
 
 ## Verify before connecting accounts
 
@@ -81,9 +94,9 @@ The installer tests cover reproducible archives, repeated installation, rollback
 
 ## Contributing
 
-It's open source. Make it yours, break things, build things, and contribute back.
+I’d like Q to be as capable as we can make it, and easy enough to talk to before coffee.
 
-If you’ve connected a tool you use every day or taught Q a useful routine, [send a pull request](CONTRIBUTING.md). Ideas and bug reports are welcome in [Issues](https://github.com/SaakarChaudhary/Q/issues). Please use made-up data and keep personal details out of public posts.
+If you’ve taught Q a useful routine or connected a tool you rely on, [send a pull request](CONTRIBUTING.md). If Q misunderstood you, [open an issue](https://github.com/SaakarChaudhary/Q/issues) with the exchange you expected and what happened instead. Use fictional details in public examples.
 
 [Contributing](CONTRIBUTING.md) · [Report a vulnerability privately](SECURITY.md) · [Third-party software](THIRD_PARTY.md)
 
