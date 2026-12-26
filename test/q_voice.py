@@ -2,7 +2,8 @@
 from jarvis_work_audit import PLUGIN,load
 from pathlib import Path
 from types import SimpleNamespace
-import sqlite3,tempfile
+from unittest.mock import patch
+import sqlite3,sys,tempfile
 from datetime import datetime,timezone
 
 v=load('voice',PLUGIN/'voice.py')
@@ -64,16 +65,16 @@ with tempfile.TemporaryDirectory() as root:
     assert v.transform(platform='telegram',response_text=fresh) is None
     prompt=v.schedule(v.INBOX,"Example. [SILENT]")
     assert v.schedule(v.INBOX,prompt)==prompt and "[SILENT]" in prompt
+    assert "Quartermaster" in prompt and "Hinglish" in prompt and "speaker" in prompt
+    assert len(v.VOICE)<=420 and len(v.SCHEDULED)<=820
     print("PASS Only intact delivered answers enter hourly context. Direct chat and silence rules unaffected")
 
-    import sys
     if "--hermes" in sys.argv:
         with sqlite3.connect(p/'notepad.db') as c:
             c.execute('INSERT OR REPLACE INTO cron_notepad VALUES(?,?,?,?)',(v.INBOX,'q_alerts','wa-event1',now))
         from hermes_cli import plugins
         from agent.turn_finalizer import apply_llm_output_transform
         from cron.execution_identity import enter_cron_execution,exit_cron_execution
-        from unittest.mock import patch
         manager=plugins.PluginManager()
         manager._hooks.setdefault('transform_llm_output',[]).append(v.transform)
         home=p/'profiles/q'
@@ -90,3 +91,63 @@ with tempfile.TemporaryDirectory() as root:
         finally:
             exit_cron_execution(token)
         print("PASS Native Hermes scheduled transform and Telegram isolation")
+
+sample="A family member says your uncle is in hospital. Check with your family."
+other="Your meeting is at noon."
+guarded=v.cautious_attribution(sample+"\n\n"+other)
+assert "your uncle" not in guarded and "family member" not in guarded
+assert "hospital" in guarded and guarded.endswith(other)
+assert v.cautious_attribution("Jordan mentioned his uncle is in hospital.")=="Jordan mentioned his uncle is in hospital."
+assert v.cautious_attribution("Your sister sent the itinerary.")=="Your sister sent the itinerary."
+print("PASS Sensitive inbox alerts avoid assigning kinship and preserve independent updates")
+
+guard=v.cautious_attribution
+assert guard(sample)=="The sender says the uncle is in hospital. Check with the family."
+assert guard(sample.replace(". ", ".\n"))==guard(sample).replace(". ", ".\n")
+assert guard(sample.replace(". ", ".\n\n")).endswith("\n\nCheck with your family.")
+assert guard("A family member reported an emergency.")=="The sender reported an emergency."
+assert guard("Mira said your aunt’s surgery might be postponed.")=="Mira said the aunt’s surgery might be postponed."
+assert guard("Aapke papa ICU mein hain.")=="Message ke mutabik, papa ICU mein hain."
+assert guard("Rina ne kaha tumhari mummy ki tabiyat kharab hai.")=="Rina ne kaha mummy ki tabiyat kharab hai."
+mixed="Your sister sent the itinerary. Mira said your uncle might be in ICU.\nYour dad sent the tickets."
+assert guard(mixed)==mixed.replace("your uncle","the uncle")
+for original in (
+        "Jordan said his father is in hospital. Your sister sent the itinerary.",
+        "Jordan said his uncle, not your uncle, was in hospital.",
+        "Lee reports a family member said her uncle is unwell.",
+        "Your dad works in hospitality.",
+        "Mira wrote “Your uncle is in hospital. Your dad’s here too.”",
+        "Mira wrote “Hello.\n\nYour uncle is in hospital.”",
+        'Lee wrote "Your father is in ICU." Your sister sent the itinerary.',
+        "Mira wrote 'Your dad's out of hospital.'",
+        "Rina said ‘Your aunt’s surgery went well.’",
+        "> Your uncle is in hospital.\nYour dad called yesterday.",
+        "`Your sister is in hospital`",
+        "[SILENT]"):
+    assert guard(original)==original,original
+    combined=original+"\n\n"+sample
+    assert guard(combined)==original+"\n\n"+guard(sample)
+    assert guard(guard(combined))==guard(combined)
+quoted="Jordan said “Your uncle is in hospital.” Mira said your aunt is in ICU."
+assert guard(quoted)==quoted.replace("your aunt","the aunt")
+print("PASS Sensitive alerts preserve direct quotes, named speakers, uncertainty, recipients and unrelated sentences")
+
+def cron_scope():
+    run=SimpleNamespace(job_id=v.INBOX,started_at="fixture")
+    identity=SimpleNamespace(current_cron_execution=lambda:run)
+    home=SimpleNamespace(get_hermes_home=lambda:Path("/fixture/profiles/q"))
+    with patch.dict(sys.modules,{"cron.execution_identity":identity,"hermes_constants":home}), \
+            patch.object(v,"filter_alerts",side_effect=sqlite3.OperationalError) as filter_alerts:
+        assert v.transform(platform="cron",response_text=sample)==guard(sample)
+        filter_alerts.assert_called_once()
+        filter_alerts.reset_mock()
+        assert v.transform(platform="telegram",response_text=sample) is None
+        run.job_id="other"
+        assert v.transform(platform="cron",response_text=sample) is None
+        run.job_id=v.INBOX
+        home.get_hermes_home=lambda:Path("/fixture/profiles/other")
+        assert v.transform(platform="cron",response_text=sample) is None
+        filter_alerts.assert_not_called()
+    print("PASS Missing receipts still allow protected alerts only in Q's scheduled inbox")
+
+cron_scope()

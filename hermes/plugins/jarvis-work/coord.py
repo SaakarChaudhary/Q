@@ -3,8 +3,10 @@ import datetime as dt
 import hashlib
 import json
 import os
+from pathlib import Path
 import re
 import sqlite3
+import subprocess
 import time
 
 
@@ -202,11 +204,8 @@ def tools(w,origin,chat,a):
     action=a["action"]
     offset=max(0,int(a.get("offset",0)))
     if action=="commitments":
-        with w.db(readonly=True) as c:
-            return [dict(row) for row in c.execute("""SELECT w.id task,w.title,w.status state,w.changed,p.decision
-                FROM work w LEFT JOIN plans p ON p.task=w.id
-                WHERE w.chat=? AND w.origin=? AND w.kind='watch'
-                ORDER BY w.changed DESC,w.id LIMIT 30 OFFSET ?""",(chat,origin,offset))]
+        return pg(f"""SELECT coalesce(json_agg(x),'[]') FROM (SELECT * FROM jarvis_owner_work
+          ORDER BY changed DESC,task LIMIT 30 OFFSET {offset}) x""")
     with w.db() as c:
         if action=="recall":
             return [dict(x) for x in c.execute("SELECT * FROM preferences ORDER BY updated DESC LIMIT 30 OFFSET ?",(offset,))]
@@ -249,6 +248,57 @@ def tools(w,origin,chat,a):
         if path.is_symlink() or hashlib.sha256(path.read_bytes()).hexdigest()!=digest:
             raise ValueError("Artifact failed read-back")
         return {"attachment":"MEDIA:"+str(path),"digest":digest,"body":r[0]}
+
+
+def pg(sql):
+    if os.environ.get("Q_STANDALONE")=="1" or Path(__file__).with_name("portable").exists():
+        return []
+    r=subprocess.run(["docker","exec","-i","jarvis-reliability-postgres","sh","-c",
+        'exec psql -qAtX -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"'],
+        input="SET statement_timeout='5s';\n"+sql,text=True,capture_output=True,timeout=12)
+    if r.returncode:
+        raise ValueError("Commitment index unavailable")
+    return json.loads(r.stdout.strip() or "null")
+
+
+def publish(w):
+    # Both projections share one Postgres transaction and one process launch.
+    if os.environ.get("Q_STANDALONE")=="1" or Path(__file__).with_name("portable").exists():
+        return
+    legacy_sql=""
+    with w.db(readonly=True) as c:
+        rows=[dict(x) for x in c.execute("""SELECT w.id task,w.origin owner,w.title,w.status state,
+            w.revision,w.changed,w.due,p.decision FROM work w JOIN plans p ON p.task=w.id
+            WHERE w.kind='watch'""")]
+    legacy=w.ROOT/"shared-context/context.sqlite3"
+    if legacy.exists():
+        with sqlite3.connect(legacy.as_uri()+"?mode=ro",uri=True) as source:
+            pending=source.execute("""SELECT id,agent,title,created_at FROM entries e
+                WHERE e.category='open_loop' AND e.state='open' AND NOT EXISTS
+                (SELECT 1 FROM entries r WHERE r.category='status' AND r.state='closed' AND r.related_id=e.id)
+                AND created_at<'2026-12-21T00:00:00+00:00'""").fetchall()
+        records=[]
+        for uid,agent,title,created in pending:
+            ops=agent=='main' and title.lower().startswith("vps incident")
+            records.append(dict(task=uid,owner=w.profile(agent),title="Historical VPS incident" if ops else "Earlier commitment for review",
+                            changed=w.timestamp(created),category="incident" if ops else "other"))
+        snapshots=json.dumps(records).encode().hex()
+        legacy_sql="""CREATE TEMP TABLE pending ON COMMIT DROP AS SELECT * FROM jsonb_populate_recordset(
+              NULL::jarvis_legacy_review,convert_from(decode('"""+snapshots+"""','hex'),'UTF8')::jsonb);
+          INSERT INTO jarvis_legacy_review SELECT * FROM pending ON CONFLICT(task) DO NOTHING;
+          DELETE FROM jarvis_legacy_review l WHERE NOT EXISTS(SELECT 1 FROM pending p WHERE p.task=l.task);
+          """
+    data=json.dumps(rows).encode().hex()
+    pg("BEGIN;\n"+legacy_sql+"""INSERT INTO jarvis_hermes_index SELECT * FROM jsonb_populate_recordset(
+        NULL::jarvis_hermes_index,convert_from(decode('"""+data+"""','hex'),'UTF8')::jsonb)
+        ON CONFLICT(task) DO UPDATE SET (title,state,revision,changed,due,decision)=
+        (excluded.title,excluded.state,excluded.revision,excluded.changed,excluded.due,excluded.decision)
+        WHERE jarvis_hermes_index.revision<=excluded.revision AND jarvis_hermes_index.changed<=excluded.changed
+        AND (jarvis_hermes_index.title,jarvis_hermes_index.state,jarvis_hermes_index.revision,
+             jarvis_hermes_index.changed,jarvis_hermes_index.due,jarvis_hermes_index.decision)
+        IS DISTINCT FROM (excluded.title,excluded.state,excluded.revision,excluded.changed,excluded.due,excluded.decision);
+        COMMIT;""")
+
 
 
 def linked_context(w,row):

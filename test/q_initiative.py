@@ -3,7 +3,8 @@ from pathlib import Path
 import json,sys,tempfile,shutil,time
 from types import SimpleNamespace as Obj
 from unittest.mock import patch,AsyncMock,Mock
-import asyncio
+import asyncio,sqlite3
+from datetime import datetime,timezone
 from jarvis_work_audit import PLUGIN,load
 
 def exercise(home):
@@ -59,6 +60,59 @@ def exercise(home):
         with w.db() as c:assert w.operations.confirm(w,c,"q",res["show_exactly"],"50","approve")
         w.operations.process(w)
         with w.db() as c:assert w.campaign.live(c,t,time.time())
+    screen=w.component("opportunities")
+    when=datetime.now(timezone.utc)
+    with w.db() as c:
+        c.execute("""INSERT INTO job_cases(id,task,employer,source,stage,stamp)
+                     VALUES('sample',?,'firm0','https://firm0.example/job','submitted',?)""",
+                  (t,int(when.timestamp())-30))
+        deliveries=c.execute("SELECT count(*) FROM deliveries").fetchone()[0]
+    mail=Mock()
+    mail.run.return_value=dict(messages=[dict(messageId="synthetic",subject="Interview invitation",
+        sender="reply@firm0.example",messageTimestamp=when.isoformat(),preview="private preview")])
+    with patch.object(screen,"agenda_sources",side_effect=lambda w:(when,{},[],[],[],{})),patch.object(
+            w.connected,"mailbox",return_value=(mail,"fixture")),patch.object(
+            w.continuity,"replies",return_value=({},"inactive")):
+        _,status,records=screen.collect(w)
+        assert len(records)==1 and "private preview" not in str(records)
+        # A diagnostic pass never calls store. Retry with the provider unavailable.
+        w.close_db()
+        mail.run.side_effect=TimeoutError
+        _,status,recovered=screen.collect(w)
+        assert status["employer_mail"]=="unavailable" and recovered==records
+        with w.db() as c:
+            c.execute("CREATE TABLE screening_log(stamp INTEGER PRIMARY KEY,coverage TEXT,detected INTEGER,fresh INTEGER)")
+            c.execute("""CREATE TRIGGER fail_store BEFORE INSERT ON screening_log
+                         BEGIN SELECT RAISE(ABORT,'fixture'); END""")
+        try:screen.store(w,when,status,recovered)
+        except sqlite3.IntegrityError:pass
+        else:raise AssertionError("Expected rollback")
+        with w.db() as c:
+            c.execute("DROP TRIGGER fail_store")
+            assert not c.execute("SELECT 1 FROM opportunity").fetchone()
+        _,status,recovered=screen.collect(w)
+        assert recovered==records
+        result=screen.store(w,when,status,recovered)["untrusted_candidates"]
+        assert len(result)==1 and result[0]["first_seen"] and result[0]["kind"]=="job_reply"
+        assert not screen.store(w,when,status,records)["untrusted_candidates"]
+        assert not screen.collect(w)[2]
+        with w.db() as c:
+            profile=w.campaign.scope(c)['id']
+            for i in range(19):
+                ref=w.key("overflow",i)
+                c.execute("INSERT INTO job_responses VALUES(?,?,?,?)",(ref,'sample','interview',int(when.timestamp())))
+                c.execute("INSERT INTO job_pending_alerts VALUES(?,?)",(ref,profile))
+        batch=screen.store(w,when,status,screen.collect(w)[2])
+        assert len(batch['untrusted_candidates'])==18 and batch['remaining']==1
+        second=screen.store(w,when,status,screen.collect(w)[2])['untrusted_candidates']
+        assert len(second)==1 and second[0]['first_seen']
+        assert second[0]['id'] not in {x['id'] for x in batch['untrusted_candidates']}
+        assert not screen.collect(w)[2]
+        print("PASS Nineteenth employer reply survives the brief limit exactly once")
+        with w.db() as c:
+            assert c.execute("SELECT count(*) FROM deliveries").fetchone()[0]==deliveries
+            c.execute("DELETE FROM job_cases WHERE id='sample'")
+    print("PASS Employer alert survives diagnostics, restart, unavailable mail and store rollback exactly once")
     assert event(52,"apply to 1 and 3",reply="40")["action"]=="rewrite"
     with w.db() as c:
         assert {r[0] for r in c.execute("SELECT identity FROM shortlist WHERE task!=?",(t,))}=={"firm0","firm2"}

@@ -1,0 +1,522 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<title>Subscriptions</title>
+<style>
+*{box-sizing:border-box}
+:root{--accent:#f5f5f5;--soft:#a7a7a7;--edge:#323232;--panel:#191919;color:#f5f5f5;background:#0b0b0b;font:15px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;font-variant-numeric:tabular-nums}
+body,h1,h2,h3,p{margin:0}
+main{max-width:1060px;margin:auto;padding:calc(40px + env(safe-area-inset-top)) 28px calc(40px + env(safe-area-inset-bottom))}
+header,.row,.actions,button,.brand,.legend,.entry{display:flex;align-items:center;gap:10px}
+header,.row{justify-content:space-between}
+header{margin-bottom:26px}
+h1{font-size:28px;letter-spacing:-1px}
+h2{font-size:19px;letter-spacing:-.5px}
+h3{font-size:17px}
+svg{display:block;width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:1.75;stroke-linecap:round;stroke-linejoin:round;flex:none}
+.brand>svg{color:var(--accent);width:29px;height:29px}
+button,input,select{font:inherit;color:inherit;border-radius:11px;border:1px solid var(--edge);background:#222222;min-height:44px}
+button{justify-content:center;padding:0 13px;font-weight:550;cursor:pointer;touch-action:manipulation;transition:background .15s}
+button:disabled{opacity:.45;cursor:default}
+button:active{transform:scale(.97)}
+:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.primary{background:var(--accent);color:#101010;border:none;gap:6px;padding:0 17px;font-weight:650}
+.icon{width:44px;padding:0;background:transparent;border-color:transparent}
+.summary,section{border:1px solid var(--edge);border-radius:22px;background:var(--panel);min-width:0}
+.eyebrow{color:#bababa;font-weight:600;font-size:13px}
+#totals{display:flex;gap:4px 26px;flex-wrap:wrap;margin:6px 0 8px;max-width:74%;font-size:clamp(32px,4vw,44px);line-height:1.2;font-weight:650;letter-spacing:-1.6px;overflow-wrap:anywhere}
+#totals.multi{font-size:28px}
+.summary.wide #totals{font-size:clamp(24px,3vw,34px)}
+#totals small{font-size:13px;letter-spacing:.4px;color:var(--accent);margin-left:7px}
+#count{color:#bababa;font-size:14px}
+.art{position:absolute;right:2%;top:50%;transform:translateY(-50%);width:270px;height:auto;z-index:-1;stroke:none}
+.layout{display:grid;grid-template-columns:1.35fr 1fr;gap:18px;align-items:start}
+section{padding:22px}
+.actions{gap:3px}
+#today{font-size:13px;min-height:44px}
+.week,.grid{display:grid;grid-template-columns:repeat(7,1fr);text-align:center}
+.week{font-size:12px;color:var(--soft);margin:24px 0 10px}
+.grid{row-gap:4px}
+.day{position:relative;border:none;background:transparent;padding:0;min-height:50px;font-weight:450;border-radius:13px}
+.day span{display:grid;place-items:center;width:35px;height:35px;border-radius:50%}
+.day[aria-current] span{background:var(--accent);color:#101010;font-weight:bold}
+.day[aria-pressed=true]{background:#373737;box-shadow:inset 0 0 0 1px #ababab}
+.due:after,.dot{content:"";background:var(--accent);width:5px;height:5px;border-radius:50%}
+.due:after{position:absolute;bottom:1px}
+.legend{border-top:1px solid var(--edge);margin-top:16px;padding-top:16px;font-size:12px;color:var(--soft);gap:7px}
+.dot{width:7px;height:7px}
+.legend span:last-child{margin-left:auto}
+#listPanel{align-self:stretch;display:flex;flex-direction:column}
+#list{flex:1;display:flex;flex-direction:column;margin-top:12px}
+#listPanel .row{min-height:44px}
+#reset,.link{color:var(--accent);background:none;border:none;font-size:14px;padding:0 4px}
+.empty{margin:auto;text-align:center;display:grid;justify-items:center;padding:24px 0;gap:7px}
+.empty>svg{color:var(--accent);width:62px;height:62px;margin-bottom:9px;stroke-width:1.45}
+.empty p,.hint,#status{color:var(--soft);font-size:14px;max-width:260px}
+.empty button{margin-top:7px}
+.entry{background:none;border:none;border-top:1px solid var(--edge);border-radius:0;padding:16px 0;text-align:left;font-size:15px;justify-content:flex-start}
+.entry .info{flex:1;min-width:0;overflow-wrap:anywhere}
+.entry small{display:block;color:var(--soft);font-weight:400;font-size:12px;margin-top:3px}
+.entry strong{max-width:43%;text-align:right;overflow-wrap:anywhere}
+.entry.stacked{display:grid;grid-template-columns:44px minmax(0,1fr) 15px;gap:5px 10px}
+.stacked .badge,.stacked svg{grid-row:1 / 3}
+.stacked svg{grid-column:3}
+.stacked strong{grid-column:2;max-width:none;text-align:left;color:#d7d7d7;font-size:14px}
+.stacked strong small{display:inline;margin-left:5px}
+.entry svg{width:15px;color:var(--soft)}
+.badge{padding:6px;background:#313131;border-radius:11px;color:var(--accent);font-size:12px;text-align:center;width:44px;flex:none}
+.badge b{display:block;font-size:16px}
+#status{margin:16px auto;text-align:center;max-width:none;font-size:12px}
+dialog{width:min(420px,94vw);max-height:92dvh;padding:22px;background:var(--panel);border:1px solid #3f3f3f;border-radius:22px;color:inherit}
+dialog::backdrop{background:#000a;backdrop-filter:blur(5px)}
+label{display:block;font-size:13px;color:var(--soft);margin-top:15px}
+input,select{display:block;width:100%;min-width:0;min-height:46px;padding:9px 10px;margin-top:6px;font-size:16px;color:white;background:#111111}
+.fields{display:grid;grid-template-columns:minmax(0,1fr) 110px;gap:10px}
+.hint{font-size:12px;margin-top:8px;max-width:none}
+footer{display:flex;gap:10px;margin-top:22px}
+footer .primary{flex:1}
+#submit.destructive{background:#ededed;color:#121212}
+.danger,[role=alert]{color:#ededed}
+[role=alert]:not(:empty),#question{margin-top:16px;overflow-wrap:anywhere}
+[hidden]{display:none!important}
+@media(hover:hover){button:enabled:hover{background:#303030}.primary:enabled:hover{background:#dedede}}
+@media(max-width:780px){
+main{max-width:580px;padding:calc(18px + env(safe-area-inset-top)) 14px calc(24px + env(safe-area-inset-bottom))}
+.layout{grid-template-columns:1fr;gap:12px}
+header{margin-bottom:16px}h1{font-size:22px}.brand{gap:7px}.brand>svg{width:24px}
+#add{padding:0 13px;font-size:14px}#add span{display:none}
+.summary,section{border-radius:18px;padding:15px}
+.summary{padding:18px;margin-bottom:12px}
+.art{width:166px;right:-14px}
+#totals{max-width:69%;font-size:30px}#totals.multi{font-size:22px}
+#count{font-size:12px}
+#totals{max-width:calc(100% - 104px)}
+.summary.wide .art{display:none}
+.summary.wide #totals{font-size:clamp(18px,5.6vw,26px);max-width:100%;letter-spacing:-.6px}
+h2{font-size:17px}
+.week{margin:13px 0 6px}.grid{row-gap:1px}.day{min-height:44px;font-size:14px}.day span{width:31px;height:31px}
+.legend{margin-top:11px;padding-top:12px}
+.empty{padding:6px 0}.empty>svg{width:48px;height:48px;margin:0}
+}
+@media(max-width:365px){main{padding-inline:9px}section{padding:11px}.actions{gap:0}.brand>svg{display:none}.icon{width:44px}#today{padding:0 8px}.art{width:138px}#totals{font-size:25px}}
+@media(max-width:365px){#calendar .row,.month,.row:has(> .actions){flex-wrap:wrap;row-gap:4px}.actions{margin-left:auto}}
+
+:root{--glass:rgba(61,61,61,.58);--rim:#ffffff26;--shine:#ffffff38;--solid:#2a2a2a}
+.actions,dialog,#add{border:1px solid var(--rim);box-shadow:inset 0 1px 0 var(--shine),0 3px 10px #0001}
+.actions{border-radius:26px;gap:0;background:var(--solid);padding:1px}
+#today{background:transparent;border:0;padding-inline:8px}
+.actions button,#add{border-radius:24px}
+.row:has(>.actions){flex-wrap:wrap;row-gap:6px}
+.actions{margin-left:auto}
+dialog{border-radius:26px}
+#add{font-size:16px}
+@supports ((backdrop-filter:blur(1px)) or (-webkit-backdrop-filter:blur(1px))){
+ .actions,dialog{background:var(--glass);backdrop-filter:blur(24px) saturate(165%);-webkit-backdrop-filter:blur(24px) saturate(165%)}
+ #add{background:#f5f5f5e6;backdrop-filter:blur(16px);-webkit-backdrop-filter:blur(16px)}}
+@media(prefers-color-scheme:light){
+ :root{--accent:#191919;--soft:#5c5c5c;--edge:#d9d9d9;--panel:white;--glass:#f4f4f4bb;--solid:#f2f2f2;--rim:#00000010;--shine:white;background:#f2f2f2;color:#161616}
+ button,input,select{background:#f3f3f3;color:inherit}
+ .primary,#add,.day[aria-current] span{background:var(--accent);color:white}
+ .summary{color:#f5f5f5}#totals small{color:#f5f5f5}
+ .badge,.day[aria-pressed=true]{background:#e1e1e1}
+ .danger,[role=alert]{color:#191919}
+ button:enabled:hover{background:#e6e6e6}.primary:enabled:hover{background:#454545}
+ dialog{background:#ffffffed}}
+@media(max-width:600px){
+ dialog{margin:auto 0 0;width:100%;max-width:100%;padding:20px 20px max(22px,env(safe-area-inset-bottom));border-radius:26px 26px 0 0}
+ dialog::before{content:'';display:block;width:36px;height:5px;background:var(--soft);opacity:.55;margin:0 auto 14px;border-radius:4px}}
+@media(prefers-reduced-transparency:reduce),(prefers-contrast:more){
+ .actions,dialog,#add{backdrop-filter:none;-webkit-backdrop-filter:none;box-shadow:none}
+ .actions,dialog{background:var(--solid);border-color:currentColor}
+ #add{background:var(--accent)}dialog::backdrop{backdrop-filter:none}}
+
+main {max-width:1040px}
+header {margin-bottom:8px}
+h1 {font-size:clamp(24px,5vw,32px);letter-spacing:-.04em;font-weight:650}
+#add {min-width:44px;width:44px;height:44px;padding:0;border-radius:50%}
+#add svg {width:22px;height:22px}
+.summary {display:flex;align-items:baseline;flex-wrap:wrap;gap:12px;padding:0;margin:0 0 24px;background:none;color:inherit;border:0}
+#totals {margin:0;max-width:100%;font-size:clamp(36px,6vw,52px);letter-spacing:-.045em}
+#count,#totals small {color:var(--soft);font-size:14px}
+.layout {gap:32px}
+section {background:none;border:0;border-radius:0;padding:0}
+section:first-child {border-top:1px solid var(--edge);padding-top:20px}
+#month {font-size:clamp(16px,4vw,21px);letter-spacing:-.03em}
+#listPanel {padding:0}
+#listPanel .row {margin-bottom:8px}
+#listPanel .entry {border-radius:0}
+#days {row-gap:6px}
+.day[aria-pressed=true] {box-shadow:inset 0 0 0 1px currentColor}
+#status:empty {display:none}
+@media(max-width:780px){main{padding:16px}.summary{margin-bottom:20px}.layout{gap:16px}}
+@media(max-width:360px){main{padding-inline:12px}.actions{margin-left:0}#month{font-size:16px}}
+@media(min-width:781px){#listPanel{border-top:1px solid var(--edge);padding-top:20px}}
+</style>
+</head>
+<body>
+<main>
+<header>
+<h1>Subscriptions</h1>
+<button class="primary" id="add" aria-label="Add subscription"><svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg></button>
+</header>
+<div class="summary" aria-live="polite">
+
+<div id="totals"></div><p id="count"></p>
+</div>
+<div class="layout">
+<section aria-label="Renewal calendar">
+<div class="row"><h2 id="month"></h2><div class="actions">
+<button class="icon" id="prev" aria-label="Previous month"><svg viewBox="0 0 24 24"><path d="m15 6-6 6 6 6"/></svg></button>
+<button id="today">Today</button>
+<button class="icon" id="next" aria-label="Next month"><svg viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg></button>
+</div></div>
+<div class="week"><span>Mon</span><span>Tue</span><span>Wed</span><span>Thu</span><span>Fri</span><span>Sat</span><span>Sun</span></div>
+<div class="grid" id="days"></div>
+<div class="legend"><span class="dot"></span>Renewal due<span id="dueDays"></span></div>
+</section>
+<section id="listPanel"><div class="row"><h2 id="heading" aria-live="polite"></h2><button id="reset" class="link">Upcoming</button></div>
+<div id="list"></div></section>
+</div>
+<p id="status" role="status"></p>
+</main>
+<dialog id="editor" aria-labelledby="title">
+<div id="form" role="form" aria-labelledby="title">
+<div class="row"><h2 id="title"></h2><button type="button" class="icon" id="close" aria-label="Close"><svg viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></svg></button></div>
+<div id="details">
+<label>Subscription name<input id="name" required maxlength="70" autocomplete="off" placeholder="Service name"></label>
+<div class="fields"><label>Amount<input id="amount" required inputmode="decimal" autocomplete="off" placeholder="0.00" maxlength="18"></label>
+<label>Currency<select id="currency"></select></label></div>
+<label>Billing cycle<select id="cycle"><option value="monthly">Monthly</option><option value="annual">Annual</option></select></label>
+<label>First renewal<input type="date" id="date" required min="1000-01-01" max="9999-12-31"></label>
+<p class="hint">Short months renew on the last day.</p>
+</div>
+<p id="question" hidden></p><p id="error" role="alert"></p>
+<footer><button type="button" id="remove" class="danger">Remove</button><button type="button" id="cancel" hidden>Cancel</button><button type="button" class="primary" id="submit">Save subscription</button></footer>
+</div>
+</dialog>
+<template id="empty">
+<div class="empty">
+<svg viewBox="0 0 64 64" aria-hidden="true"><circle cx="32" cy="32" r="30" fill="#2b2b2b" stroke="none"/><rect x="16" y="20" width="32" height="27" rx="6"/><path d="M24 16v8m16-8v8M16 29h32M28 38h8m-4-4v8"/></svg>
+<h3></h3><p></p><button class="link">+ Add subscription</button>
+</div></template>
+<template id="item"><button class="entry"><span class="badge"></span><span class="info"></span><strong></strong><svg viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg></button></template>
+<script>
+(() => {
+'use strict';
+const $ = id => document.getElementById(id);
+const form = $('form'), editor = $('editor');
+const pad = n => String(n).padStart(2,'0');
+function localDay() {
+  const now = new Date();
+  return [now.getFullYear(), pad(now.getMonth()+1), pad(now.getDate())].join('-');
+}
+const monthOf = day => day.slice(0,7);
+function shift(month, delta) {
+  const [y,m] = month.split('-').map(Number);
+  const index = y*12 + m - 1 + delta;
+  return Math.floor(index/12) + '-' + pad(index%12 + 1);
+}
+function lengthOf(month) {
+  const [y,m] = month.split('-').map(Number);
+  return new Date(Date.UTC(y,m,0)).getUTCDate();
+}
+const dateFormats = {
+  month:new Intl.DateTimeFormat('en-GB',{month:'long',year:'numeric',timeZone:'UTC'}),
+  day:new Intl.DateTimeFormat('en-GB',{day:'numeric',month:'long',year:'numeric',timeZone:'UTC'}),
+  badge:new Intl.DateTimeFormat('en-GB',{month:'short',timeZone:'UTC'})
+};
+function display(day, style) {
+  return dateFormats[style].format(new Date(day+'T12:00:00Z'));
+}
+// Always clamp from the original billing day, never from a previous occurrence.
+function occurrence(sub, month) {
+  if (month < monthOf(sub.date)) return null;
+  if (sub.cycle === 'annual' && month.slice(5) !== sub.date.slice(5,7)) return null;
+  return month + '-' + pad(Math.min(Number(sub.date.slice(8)),lengthOf(month)));
+}
+function upcoming(sub, today) {
+  if (sub.date >= today) return sub.date;
+  const annual = sub.cycle === 'annual';
+  const month = annual ? today.slice(0,4)+sub.date.slice(4,7) : monthOf(today);
+  const day = occurrence(sub,month);
+  return day >= today ? day : occurrence(sub,shift(month,annual ? 12 : 1));
+}
+const major = ['INR','USD','EUR','GBP','AED','AUD','CAD','JPY','SGD'];
+const codes = new Set([...major,...(Intl.supportedValuesOf?.('currency') || ['CHF','CNY','HKD','KRW','KWD','BRL','NZD','ZAR'])]);
+for (const code of codes) $('currency').add(new Option(code,code));
+const formats = new Map();
+function format(code) {
+  if (!formats.has(code)) formats.set(code,new Intl.NumberFormat(code==='INR'?'en-IN':'en-US',{
+    style:'currency',currency:code,currencyDisplay:'narrowSymbol'
+  }));
+  return formats.get(code);
+}
+const precision = code => format(code).resolvedOptions().maximumFractionDigits;
+// Use integer minor units for addition and store decimal strings in JSON.
+function units(amount, code) {
+  const [whole,part=''] = amount.split('.');
+  return BigInt(whole + part.padEnd(precision(code),'0'));
+}
+function money(value,code) {
+  const digits = precision(code), scale = 10n ** BigInt(digits);
+  return format(code).formatToParts(value/scale).map(part => {
+    if (part.type==='currency' && part.value===code) return '';
+    if (part.type==='fraction') return String(value%scale).padStart(digits,'0');
+    return part.value;
+  }).join('').trim();
+}
+function validAmount(amount,code) {
+  return /^\d{1,12}(\.\d+)?$/.test(amount) &&
+    (amount.split('.')[1] || '').length <= precision(code) && units(amount,code)>0n;
+}
+function valid(sub) {
+  return sub && typeof sub.name==='string' && sub.name.trim() &&
+    codes.has(sub.currency) && typeof sub.amount==='string' && validAmount(sub.amount,sub.currency) &&
+    ['monthly','annual'].includes(sub.cycle) && typeof sub.date==='string' &&
+    /^[1-9]\d{3}-(0[1-9]|1[012])-(0[1-9]|[12]\d|3[01])$/.test(sub.date) &&
+    Number(sub.date.slice(8))<=lengthOf(monthOf(sub.date));
+}
+let records = [], today = localDay(), month = monthOf(today), selected = null;
+let editing = -1, deleting = false, saving = false, locked = false;
+const state = window.QState;
+try {
+  if (state) {
+    let saved = state.load();
+    if (typeof saved==='string') saved = JSON.parse(saved);
+    // A fresh Space can also have an empty object as its initial state.
+    if (saved != null && !(typeof saved==='object' && !Array.isArray(saved) && !Object.keys(saved).length)) {
+      if (!Array.isArray(saved.subscriptions) || !saved.subscriptions.every(valid)) throw Error();
+      records = saved.subscriptions;
+    }
+  } else $('status').textContent = 'Preview only';
+} catch {
+  locked = true;
+  $('status').textContent = 'Couldn’t load subscriptions. Reopen to retry.';
+  $('add').disabled = true;
+}
+function element(tag,text) {
+  const el = document.createElement(tag);
+  el.textContent = text;
+  return el;
+}
+const plural = (n,s) => n+' '+s+(n===1?'':'s');
+function render() {
+  const first = month+'-01';
+  const title = display(first,'month');
+  $('month').textContent = title;
+  $('totals').setAttribute('aria-label','Due in '+title);
+  $('prev').disabled = month==='1000-01';
+  $('next').disabled = month==='9999-12';
+  const totals = new Map(), due = new Map();
+  let count = 0;
+  records.forEach((sub,index) => {
+    const day = occurrence(sub,month);
+    if (!day) return;
+    if (!due.has(day)) due.set(day,[]);
+    due.get(day).push({sub,index,day});
+    count++;
+    totals.set(sub.currency,(totals.get(sub.currency) || 0n) + units(sub.amount,sub.currency));
+  });
+  const total = $('totals');
+  total.replaceChildren();
+  if (!totals.size) {
+    for (const sub of records) totals.set(sub.currency,0n);
+    if (!records.length) totals.set('INR',0n);
+  }
+  total.parentElement.classList.remove('wide');
+  total.classList.toggle('multi',totals.size>1);
+  for (const [code,value] of totals) {
+    const item = element('span',money(value,code));
+    if (item.textContent.length>9) total.parentElement.classList.add('wide');
+    if(totals.size>1)item.append(element('small',code));
+    total.append(item);
+  }
+  $('count').textContent = plural(count,'renewal');
+  $('dueDays').parentElement.hidden=true;
+  const grid = $('days');
+  grid.replaceChildren();
+  const offset = (new Date(first+'T00:00:00Z').getUTCDay()+6)%7;
+  const last = lengthOf(month);
+  for (let n=1;n<=last;n++) {
+    const day = month+'-'+pad(n);
+    const button = document.createElement('button');
+    button.dataset.qCell='date';
+    button.className = due.has(day) ? 'day due' : 'day';
+    button.append(element('span',n));
+    if (n===1) button.style.gridColumnStart = offset+1;
+    if (day===today) button.setAttribute('aria-current','date');
+    button.setAttribute('aria-label',n+' '+title+', '+plural(due.get(day)?.length || 0,'renewal'));
+    button.setAttribute('aria-pressed',String(day===selected));
+    button.onclick = () => {
+      selected = selected===day ? null : day;
+      render();
+      grid.children[n-1].focus({preventScroll:true});
+      if (selected && $('heading').getBoundingClientRect().bottom>innerHeight-80)
+        $('listPanel').scrollIntoView({block:'start'});
+    };
+    grid.append(button);
+  }
+  const rows = selected ? due.get(selected) || [] :
+    records.map((sub,index)=>({sub,index,day:upcoming(sub,today)}))
+      .sort((a,b)=>a.day.localeCompare(b.day)||a.sub.name.localeCompare(b.sub.name));
+  renderList(rows);
+}
+function renderList(rows) {
+  const list = $('list');
+  list.replaceChildren();
+  $('heading').textContent = selected ? display(selected,'day') : 'Upcoming';
+  $('reset').hidden = !selected;
+  if (locked) {
+    $('totals').parentElement.hidden=true;
+    $('listPanel').hidden=true;
+    $('days').closest('section').hidden=true;
+    return;
+  }
+  $('listPanel').hidden=!rows.length && !selected;
+  if (!rows.length) {
+    const empty = $('empty').content.firstElementChild.cloneNode(true);
+    empty.querySelector('h3').textContent = selected ? 'No renewals due' : 'No subscriptions yet';
+    empty.querySelector('p').remove();
+    empty.querySelector('button').onclick = () => openEditor();
+    list.append(empty);
+    return;
+  }
+  for (const {sub,index,day} of rows) {
+    const row = $('item').content.firstElementChild.cloneNode(true);
+    const badge = row.querySelector('.badge');
+    badge.textContent = display(day,'badge');
+    badge.append(element('b',Number(day.slice(8))));
+    const info = row.querySelector('.info');
+    info.textContent = sub.name;
+    const cycle = sub.cycle==='annual' ? 'Annual' : 'Monthly';
+    const when = day===today ? ' · Today' : day.slice(0,4)!==today.slice(0,4) ? ' · '+day.slice(0,4) : '';
+    info.append(element('small',cycle+when));
+    const price = row.querySelector('strong');
+    price.textContent = money(units(sub.amount,sub.currency),sub.currency);
+    if (price.textContent.length>10 || sub.name.length>20) row.classList.add('stacked');
+    price.append(element('small',sub.currency));
+    row.onclick = () => openEditor(index);
+    list.append(row);
+  }
+}
+function navigate(target) {
+  month = target;
+  selected = null;
+  render();
+}
+$('prev').onclick = () => navigate(shift(month,-1));
+$('next').onclick = () => navigate(shift(month,1));
+$('today').onclick = () => {
+  today = localDay();
+  navigate(monthOf(today));
+};
+$('reset').onclick = () => navigate(month);
+$('add').onclick = () => openEditor();
+function confirmRemoval(on) {
+  deleting = on;
+  $('details').hidden = on;
+  $('remove').hidden = on || editing<0;
+  $('question').hidden = $('cancel').hidden = !on;
+  $('question').textContent = on ? 'Remove '+records[editing].name+' and all its renewals from this calendar?' : '';
+  $('title').textContent = on ? 'Remove subscription?' : editing<0 ? 'Add subscription' : 'Edit subscription';
+  $('submit').classList.toggle('destructive',on);
+  $('submit').textContent = on ? 'Remove' : editing<0 ? 'Save subscription' : 'Save changes';
+  $('error').textContent = '';
+
+  if (on) $('cancel').focus();
+  else if (editor.open) $('remove').focus();
+}
+function openEditor(index=-1) {
+  editing = index;
+  const sub = records[index];
+  $('name').value = sub?.name || '';
+  $('amount').value = sub?.amount || '';
+  $('currency').value = sub?.currency || 'INR';
+  $('cycle').value = sub?.cycle || 'monthly';
+  $('date').value = sub?.date || selected || (month===monthOf(today) ? today : month+'-01');
+  confirmRemoval(false);
+  editor.showModal();
+  $('name').focus();
+}
+$('remove').onclick = () => confirmRemoval(true);
+$('cancel').onclick = () => confirmRemoval(false);
+$('close').onclick = () => editor.close();
+editor.oncancel = event => { if (saving) event.preventDefault(); };
+// The Space runs in a scripts-only iframe where native form submission is blocked.
+form.addEventListener('keydown', event => {
+  if (event.key==='Enter' && !event.isComposing && event.target.matches('input:not([type=date])')) {
+    event.preventDefault();
+    $('submit').click();
+  }
+});
+const controls = form.querySelectorAll('input,select,button');
+$('submit').onclick = async () => {
+  if (saving || locked) return;
+  if (!deleting) {
+    for (const field of form.querySelectorAll('input,select')) {
+      if (!field.reportValidity()) return;
+    }
+  }
+  const next = records.slice();
+  const sub = {name:$('name').value.trim(),amount:$('amount').value.trim().replace(/^\./,'0.'),currency:$('currency').value,
+    cycle:$('cycle').value,date:$('date').value};
+  if (deleting) next.splice(editing,1);
+  else {
+    if (!valid(sub)) {
+      const digits = precision(sub.currency);
+      $('error').textContent = !sub.name ? 'Enter a subscription name.' :
+        'Enter a positive amount with up to 12 whole digits and '+digits+' decimal places for '+sub.currency+'.';
+      $(!sub.name?'name':'amount').focus();
+      return;
+    }
+    if (editing<0) next.push(sub);
+    else next[editing] = sub;
+  }
+  saving = true;
+  $('error').textContent = '';
+  for (const el of controls) el.disabled = true;
+  const action = $('submit').textContent;
+  $('submit').textContent = 'Saving…';
+  try {
+    if (state) {
+      const result = await state.save({...state.load(),subscriptions:next});
+      if (result===false) throw Error();
+    }
+  } catch (error) {
+    const message = error?.message || '';
+    if (message.includes('64 KiB')) {
+      $('error').textContent = 'Storage is full. Remove a subscription or shorten a name to make room.';
+    } else if (/^(Saved elsewhere|Session expired)/.test(message)) {
+      $('error').textContent = message;
+    } else {
+      $('error').textContent = 'Couldn’t save changes. Please try again.';
+    }
+    return;
+  } finally {
+    $('submit').textContent = action;
+    saving = false;
+    for (const el of controls) el.disabled = false;
+  }
+  records = next;
+  editor.close();
+  if (!deleting && !occurrence(sub,month)) month = monthOf(upcoming(sub,today));
+  if (!deleting && selected!==occurrence(sub,month)) selected = null;
+  render();
+};
+function refresh() {
+  const now = localDay();
+  if (today===now) return;
+  if (!selected && month===monthOf(today)) month = monthOf(now);
+  today = now;
+  render();
+}
+document.addEventListener('visibilitychange',refresh);
+setInterval(refresh,60000);
+render();
+})();
+</script>
+</body>
+</html>

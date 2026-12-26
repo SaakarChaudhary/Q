@@ -4,6 +4,134 @@ from pathlib import Path
 from unittest.mock import patch,Mock
 from jarvis_work_audit import PLUGIN,load
 
+
+def check_search(execution):
+    from threading import Event
+    fallback=execution.fallback_search
+    args={"query":"solar eclipse","limit":3}
+    def hit(path,**fields):
+        return dict({"url":"https://sky.example/"+path,"title":"Solar eclipse calendar",
+                     "description":"Local viewing dates and maps"},**fields)
+    def result(*rows,**flags):
+        return json.dumps(dict(success=True,data=dict(web=rows),**flags))
+    def provider(*rows):
+        return Mock(return_value=dict(success=True,data=dict(web=list(rows))))
+    def web(update):
+        parsed=json.loads(update)
+        assert parsed["success"] is True and parsed["search_fallback"] is True
+        rows=parsed["data"]["web"]
+        assert [x["position"] for x in rows]==list(range(1,len(rows)+1))
+        return rows
+
+    a,b=provider(hit("a")),provider(hit("b"))
+    for query in ("person＠example.org","!yh solar eclipse","api_key demo","my inbox",
+                  "internal project","solar\rnotes","x%40mail.example","/Users/demo/doc",
+                  "private phone","call +1 (555) 123-0000","sk-test-only","session_id demo",
+                  "solar\u200beclipse","http://example.org","docs.example.org/shared/abc",
+                  "192.168.1.2","a"*261):
+        assert not execution.needs_search_fallback(dict(query=query),result())
+        assert fallback(dict(query=query),result(),a,b) is None,query
+    for invalid in (None,{},dict(args,private=True),dict(args,sensitive=True),dict(args,limit=[])):
+        assert fallback(invalid,result(),a,b) is None
+    for raw in (result(hit("a"),hit("b"),hit("c")),result(search_fallback=True),
+                '{"error":"403 access denied"}','{"error":"invalid query"}',
+                '{"error":"policy blocked"}','{"error":"401 authentication required"}',
+                '{"data":{"private":true,"web":[]}}',"x"*150001):
+        assert not execution.needs_search_fallback(args,raw)
+        assert fallback(args,raw,a,b) is None,raw[:100]
+    assert fallback(dict(args,limit=1),result(hit("a")),a,b) is None
+    a.assert_not_called()
+    b.assert_not_called()
+    print("PASS No fallback for private, denied, repeated, oversized or already useful searches")
+
+    for raw in ('{"success":false,"error":"read timed out"}','{"error":{"status":503}}',
+                "502 Bad Gateway", '{"data":', '{"success":true,"data":{"web":{}}}',"null","not json",
+                result(None,{},{"url":"https://sky.example/missing-title"}),
+                result(*[hit(str(i),title="Solar panels",description="Costs") for i in range(5)]),
+                result(*[hit(str(i),title="Cooking",description="Soups "*90) for i in range(6)])):
+        assert execution.needs_search_fallback(args,raw)
+        a.reset_mock()
+        b.reset_mock()
+        rows=web(fallback(dict(args,context="do not replay"),raw,a,b))
+        assert [x["url"] for x in rows]==[hit("a")["url"],hit("b")["url"]]
+        a.assert_called_once_with("!yh solar eclipse",limit=3)
+        b.assert_called_once_with("solar eclipse",limit=3)
+    a.reset_mock()
+    assert web(fallback(args,'{"error":"429 Too many requests"}',a,b))[0]["url"]==hit("b")["url"]
+    a.assert_not_called()
+    print("PASS Transient, malformed and long irrelevant replies recover with only the public query and respect throttling")
+
+    old=hit("events?id=7&lang=en",description="")
+    richer=hit("",url="http://www.SKY.example:80/events/?lang=en&utm_Campaign=x&id=7&gclid=1#old")
+    other=hit("events?id=8&lang=en")
+    first=provider(hit("weak",title="Solar panels",description="Costs"),richer,other)
+    second=provider(hit("events?lang=en&id=8&fbclid=1"),hit("noise",title="Fashion",description="Shoes"))
+    partial=result(old,hit("keep"),hit("low",title="Solar cells",description=""),partial=True)
+    assert execution.needs_search_fallback(args,result(hit("a"),hit("b"),hit("c"),partial=True))
+    assert execution.needs_search_fallback(args,result(hit("a"),hit("a#top"),hit("a?utm_content=test")))
+    assert execution.needs_search_fallback(args,result(hit("a")))
+    rows=web(fallback(args,partial,first,second))
+    assert len(rows)==3 and {x["url"] for x in rows}=={richer["url"],other["url"],hit("keep")["url"]},rows
+    assert fallback(args,partial,Mock(side_effect=OSError),provider(None,{})) is None
+    assert fallback(args,result(),provider(hit("weak",title="Gardening",description="Flowers"))) is None
+    assert fallback(args,result(hit("a"),hit("b")),provider(hit("b"),hit("a"))) is None
+    routes=web(fallback(args,result(),provider(hit("#/one"),hit("#/two"),hit("#/one"))))
+    assert len(routes)==2
+    print("PASS Partial evidence survives, relevance wins, richer duplicate wins and distinct functional parameters survive")
+
+    bad=[hit("",url=url) for url in ("javascript:void(0)","https://user@sky.example/a","https://sky.example:bad",
+         "https://[bad","https://127.0.0.1/a","https://localhost/a","https://x.example/ bad","https://sky.example/%xx")]
+    bad.extend([None,{"title":"Example"},hit("nested",title={},description=[]),
+                hit("gate",title="Access denied",description="solar eclipse"),hit("outside",url="https://sky.example.fake.org")])
+    good=hit("valid",title="<b>Solar eclipse</b> "+"x"*400,description=None,snippet="eclipse "*200,extra="omit")
+    only=provider(*bad,good)
+    rows=web(fallback(dict(query="site:sky.example solar eclipse",limit=1),result(),only))
+    assert len(rows)==1 and rows[0]["url"]==good["url"] and rows[0]["title"].startswith("Solar eclipse")
+    assert len(rows[0]["title"])<=250 and len(rows[0]["description"])<=600 and "extra" not in rows[0]
+    assert fallback(args,result(),provider(*bad[:-1])) is None
+    large=provider(*(hit(str(i)) for i in range(45)))
+    assert len(web(fallback(dict(args,limit=200),result(),large)))==10
+    large.assert_called_once_with("!yh solar eclipse",limit=10)
+    for raw in (None,[],{"success":False,"data":{"web":[good]}},{"success":True,"data":[]}):
+        assert fallback(args,result(),Mock(return_value=raw)) is None
+    print("PASS One or two providers use the same URL, site, shape, size and result limits")
+
+    # Keep slow calls alive past the caller deadline. Check backpressure without
+    # touching the real pool's slots or waiting the production timeout.
+    from threading import BoundedSemaphore
+    release=Event()
+    started=Event()
+    def slow(query,limit):
+        started.set()
+        release.wait(2)
+        return dict(success=True,data=dict(web=[hit("late")]))
+    def fast(query,limit):
+        assert started.wait(1)
+        return dict(success=True,data=dict(web=[hit("fast")]))
+    try:
+        with patch.object(execution,"_SEARCH_TIMEOUT",1),patch.object(execution,"_SEARCH_GRACE",0.03):
+            before=time.monotonic()
+            rows=web(fallback(args,result(),slow,fast))
+            assert time.monotonic()-before<0.7 and [x["url"] for x in rows]==[hit("fast")["url"]]
+    finally:release.set()
+    release=Event()
+    started=Event()
+    slots=BoundedSemaphore(1)
+    try:
+        with patch.object(execution,"_SEARCH_SLOTS",slots),patch.object(execution,"_SEARCH_TIMEOUT",0.05):
+            before=time.monotonic()
+            assert fallback(args,result(),slow) is None
+            assert started.is_set() and time.monotonic()-before<0.7
+            skipped=Mock()
+            assert fallback(args,result(),skipped) is None
+            skipped.assert_not_called()
+            release.set()
+            assert slots.acquire(timeout=1)
+            slots.release()
+    finally:release.set()
+    print("PASS Fast useful results return early, lone calls time out and outstanding work stays bounded")
+
+
 with tempfile.TemporaryDirectory() as d, patch.object(Path,"home",return_value=Path(d)):
     h=Path(d)/".hermes"
     (h/"profiles/q").mkdir(parents=True)
@@ -87,7 +215,7 @@ with tempfile.TemporaryDirectory() as d, patch.object(Path,"home",return_value=P
     print("PASS Ambiguous pay tiers, nonannual amounts and unlisted vacancies stay out of structured annual claims")
     empty=json.dumps({"success":True,"data":{"web":[]}})
     def provider(*rows):
-        return Mock(return_value={"success":True,"data":{"web":[{"url":x,"title":"Public","description":"Source"} for x in rows]}})
+        return Mock(return_value={"success":True,"data":{"web":[{"url":x,"title":"Data engineering jobs","description":"Source"} for x in rows]}})
     a,b=provider(gh,lv),provider(gh+"?utm_medium=test",ash)
     merged=json.loads(w.execution.fallback_search({"query":"public engineering jobs"},empty,a,b))
     assert len(merged["data"]["web"])==3 and a.call_count==b.call_count==1
@@ -104,7 +232,7 @@ with tempfile.TemporaryDirectory() as d, patch.object(Path,"home",return_value=P
     def scoped(query,limit):
         assert profile.get()=="q"
         profile.set("provider-local")
-        return {"success":True,"data":{"web":[{"url":gh if query.startswith("!yh") else lv}]}}
+        return {"success":True,"data":{"web":[{"url":gh if query.startswith("!yh") else lv,"title":"Engineering jobs"}]}}
     token=profile.set("q")
     try:
         scoped_result=w.execution.fallback_search({"query":"public engineering jobs"},empty,scoped,scoped)
@@ -112,6 +240,7 @@ with tempfile.TemporaryDirectory() as d, patch.object(Path,"home",return_value=P
         assert profile.get()=="q"
     finally:profile.reset(token)
     print("PASS Both backup providers retain the active profile and isolate worker-local changes")
+    check_search(w.execution)
 
     # Exercise a larger catalog than the first page, with a distant pay match.
     task=w.create("q",dict(source_id="board-rotation",title="Find five",instructions="Data engineers in Example City",
@@ -264,3 +393,56 @@ with tempfile.TemporaryDirectory() as d, patch.object(Path,"home",return_value=P
     _,ranked=w.discovery.ranked_roles(w,"Data Engineer India",now+995)
     assert len(ranked)==160 and post(179)["hostedUrl"] in {x[2]["url"] for x in ranked}
     print("PASS A published pay signal beyond the first 160 titles survives the candidate cap")
+
+    # Compare with the single-source path at a fixed wall clock. The feed clock
+    # may differ, and expiry applies only to pending approvals.
+    history=w.continuity
+    cases=[("held",1,False),("cancelled",1,False),("expired",1,False),
+           ("interrupted",1,False),("pending",-1,False),("pending",0,False),
+           ("pending",1,True),("uncertain",-1,True),("sending",-1,True),
+           ("verified",-1,True),("waiting",-1,True),("unknown",-1,True),
+           (None,-1,True)]
+    def source(i):return f"https://fixture.example/jobs/{i:05d}"
+    urls=[]
+    expected=[]
+    with w.db() as c:
+        for i,(state,offset,blocks) in enumerate(cases):
+            ident=f"fixture-{i}"
+            if state:
+                c.execute("INSERT INTO approvals(id,state,expires) VALUES(?,?,?)",(ident,state,now+offset))
+            c.execute("INSERT INTO action_identity VALUES(?,?,?)",(history.target(source(i)),ident,now))
+            urls.extend([source(i),source(i)+"?utm_medium=email"])
+            expected.extend([blocks,blocks])
+        # A cancelled identity still has an exact write, not a ban on its aliases.
+        c.execute("INSERT INTO job_writes(id,source) VALUES('literal',?)",(source(1),))
+        expected[2]=True
+        c.execute("INSERT INTO job_writes(id,source) VALUES('invalid','bad-url')")
+        urls.extend(["bad-url","other-invalid",source(7)+"?id=2",source(7).replace("fixture","other")])
+        expected.extend([True,False,False,False])
+    with w.db(readonly=True) as c,patch.object(time,"time",return_value=now):
+        assert list(history.seen_many(c,[]))==[]
+        assert [history.seen(c,u) for u in urls]==expected
+        assert list(history.seen_many(c,iter(urls*40)))==expected*40
+    print("PASS Batched history preserves ambiguity, missing approvals, expiry boundaries, aliases and literal writes")
+
+    # Force two full batches of previously written roles before the first hit.
+    with w.db() as c:
+        c.executemany("INSERT INTO public_roles VALUES('lever','fixture',?,'Quasar Engineer','India','{}',?)",
+                      ((source(i),now+10) for i in reversed(range(1000,2500))))
+        c.executemany("INSERT INTO job_writes(id,source) VALUES(?,?)",
+                      ((f"write-{i}",source(i)) for i in range(1000,1320)))
+    def scalar(c,sources):return (history.seen(c,u) for u in sources)
+    with patch.object(history,"seen_many",scalar):
+        reference=w.discovery.ranked_roles(w,"Quasar Engineer India",now)
+    statements=[]
+    with w.db(readonly=True) as c:
+        c.set_trace_callback(statements.append)
+    try:
+        actual=w.discovery.ranked_roles(w,"Quasar Engineer India",now)
+    finally:
+        c.set_trace_callback(None)
+    assert actual==reference
+    assert [item["url"] for _,_,item in actual[1]]==[source(i) for i in range(1320,1480)]
+    lookups=[s for s in statements if "action_identity" in s or "job_writes" in s]
+    assert 0<len(lookups)<=6,len(lookups)
+    print("PASS Ranking preserves exact order across skipped batches and stops querying at 160 eligible roles")

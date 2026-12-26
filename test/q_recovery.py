@@ -57,6 +57,37 @@ def exercise(tmp):
                     plan=dict(step="ask",blocker=reason,strategy="Original route"))
     def now_due(task):
         with w.db() as c:c.execute("update work set due=? where id=?",(int(time.time())-1,task))
+    t=create("Check application receipts",target=10,metric="applications")
+    job=w.claim(t)
+    account="owner@example.org"
+    with w.db() as c:
+        for n in range(10):
+            firm=f"Firm{n}"
+            source=f"https://shared.example/{n}"
+            payload=json.dumps(dict(action="web_form",account=account,title="Analyst"))
+            c.execute("INSERT INTO approvals(id,task,revision,payload,state) VALUES(?,?,1,?,'uncertain')",
+                      (firm,t,payload))
+            w.goals.insert(c,t,dict(label=firm,source=source),"uncertain",None,1)
+            c.execute("INSERT INTO goal_attempts VALUES(?,?,?,'uncertain',1)",(t,firm.lower(),firm))
+    mail=Mock()
+    messages=[dict(messageId=str(i),sender="jobs@shared.example") for i in range(1,17)]
+    mail.multi.return_value=dict(results=[dict(response=dict(successful=True,data=dict(messages=messages)))])
+    def read_receipt(w,mail,acct,address,mid):
+        if mid=="1":raise TimeoutError()
+        if mid=="2":return None
+        role="Analyst" if mid=="16" else "Senior Analyst"
+        return "jobs@shared.example","",job["details"]["quantity"]["started"],f"Firm9 for {role}"
+    with patch.object(w.connected,"mailbox",return_value=(mail,"fixture")),patch.object(
+            w.campaign,"read_receipt",side_effect=read_receipt) as read:
+        items=w.goals.find_confirmations(w,job)
+        assert len(items)==160
+        assert not w.goals.proof(w,job,dict(items=items[:150]))
+        assert read.call_count==15,read.call_count
+        read.reset_mock()
+        proofs=w.goals.proof(w,job,dict(items=items))
+        assert read.call_count==16 and [(i["label"],r) for i,r in proofs]==[("Firm9","gmail:16")]
+    print("PASS 150 shared-domain matches use 15 reads. A fresh pass verifies message 16 for the correct employer and role")
+
     t=create("Compare two supplier quotes")
     with patch.object(runner,"examine",return_value=blocked("missing_source")):runner.run(t)
     assert state(t)["status"]=="waiting" and not w.delivery()
@@ -247,6 +278,184 @@ def exercise(tmp):
     unrelated=w.claim(create('Look up local timetable',family='travel'))
     assert not any(x['body']==rule for x in review_input(unrelated,data)['related_lessons'])
     print('PASS Proposed lessons are reviewable, verified lessons survive to matching tasks only')
+    clock=[int(time.time())]
+    with patch("time.time",side_effect=lambda:clock[0]):
+        interruptions(w,runner,create,state,clock)
+
+
+def interruptions(w,runner,create,state,clock):
+    def advance(task):
+        clock[0]=w.timestamp(state(task)["due"])
+        w.close_db()
+
+    t=create("Reconcile a supplier delay",routes=["web_form","email"],allow_proposals=["web_form","email"])
+    first=dict(state="blocked",signal="incomplete",summary="The form failed.",evidence="Official listing located",
+               plan=dict(step="ask",blocker="route_failed",failed_route="web_form"))
+    w.finish(w.claim(t),first)
+    for delay in (30,90,300,900):
+        assert w.timestamp(state(t)["due"])==clock[0]+delay and not state(t)["deliveries"]
+        advance(t)
+        with patch.object(runner,"examine",side_effect=TimeoutError) as worker:
+            runner.run(t)
+        job=worker.call_args.args[0]
+        recovery=job["details"]["planning"]["recovery"]
+        assert recovery["remaining_previews"]==["email"] and "web" in recovery["unused_reads"]
+        assert "official email address" in recovery["next_route"]
+        assert "Official listing located" in job["evidence"]
+    assert state(t)["status"]=="blocked" and len(state(t)["deliveries"])==1 and not w.claim(t)
+    print("PASS Restarts preserve evidence and failed routes. Mixed outages exhaust one bounded retry budget")
+
+    t=create("Recheck a stalled comparison")
+    for delay in (10,10,30,90,300,900,None):
+        w.finish(w.claim(t),dict(state="watch",signal="same",summary="Working",evidence="One quote",
+                                 plan=dict(step="continue",notify=False)))
+        if delay:
+            assert w.timestamp(state(t)["due"])==clock[0]+delay and not state(t)["deliveries"]
+            advance(t)
+    assert state(t)["status"]=="blocked" and len(state(t)["deliveries"])==1
+    print("PASS Unchanged continuations cannot spin until the deadline")
+
+    methods=["email","web_form"]
+    t=create("Inspect an uncertain confirmation",routes=methods,allow_proposals=methods)
+    w.finish(w.claim(t),dict(state="blocked",temporary=True,signal="uncertain",summary="I cannot verify dispatch.",
+                             evidence="Missing receipt",plan=dict(step="wait",blocker="uncertain_write")))
+    assert state(t)["status"]=="blocked" and not state(t)["due"]
+    pending=dict(actions=[dict(kind="email",state="accepted",receipt="submission")],next_action=methods)
+    assert not w.execution.next_routes(pending,methods)
+    print("PASS An uncertain write overrides a retry request. Email acceptance alone never enables another route")
+
+    t=create("Send one pricing inquiry",routes=methods,allow_proposals=methods)
+    def draft():
+        action=dict(action="email",account="owner@example.org",to="sales@example.org",subject="Pricing",body="Quote please.")
+        return dict(state="watch",signal="ready",summary="Ready",evidence="Directory",
+                    plan=dict(step="propose",proposal=action))
+    old=w.claim(t)
+    w.planner.prepare(w,old,draft())
+    # Worker disappeared after staging, before the parent could checkpoint.
+    clock[0]+=841
+    w.close_db()
+    assert t in w.due_work()
+    with patch.object(runner,"examine") as examine,patch.object(w.operations,"stage") as stage:
+        runner.run(t)
+        assert not examine.called and not stage.called
+    w.finish(old,runner.failure("late",False))
+    submit=Mock(return_value="891")
+    w.planner.deliver_previews(w,submit)
+    w.planner.deliver_previews(w,submit)
+    assert submit.call_count==1 and state(t)["status"]=="waiting"
+    with w.db() as c:
+        assert c.execute("SELECT count(*) FROM approvals WHERE task=?",(t,)).fetchone()[0]==1
+        c.execute("UPDATE approvals SET state='uncertain' WHERE task=?",(t,))
+    other=create("Send the same pricing inquiry elsewhere",routes=methods,allow_proposals=methods)
+    with patch.object(runner,"examine",return_value=draft()):
+        runner.run(other)
+    assert state(other)["status"]=="blocked" and not state(other)["outcome"]["actions"]
+    print("PASS Lost worker resumes one queued preview. Cross-task uncertainty never triggers an alternate write")
+
+    t=create("Review shipping costs",steps=["email"],allow_proposals=["email"])
+    proposal=draft()
+    proposal["plan"]["proposal"]["subject"]="Shipping"
+    job=w.claim(t)
+    w.planner.prepare(w,job,proposal)
+    w.finish(job,proposal)
+    def late_receipt(preview):
+        clock[0]+=181
+        w.planner.deliver_previews(w,submit)
+        return "892"
+    w.planner.deliver_previews(w,late_receipt)
+    with w.db() as c:
+        row=c.execute("""SELECT a.state,d.state delivery,a.preview FROM approvals a
+                         JOIN proposal_delivery d ON d.approval=a.id WHERE a.task=?""",(t,)).fetchone()
+        assert row["state"]=="cancelled" and row["delivery"]=="unknown" and submit.call_count==1
+        assert not w.operations.confirm(w,c,"q",row["preview"],"892","approve")
+    print("PASS Interrupted preview stays closed even if a late transport receipt arrives")
+
+    records=[dict(label="Company "+str(i),source=f"https://firm{i}.example/jobs",detail="Available") for i in range(3)]
+    t=create("Inspect three companies",target=3,parallel=True)
+    w.finish(w.claim(t),dict(state="watch",signal="list",summary="Candidates",evidence="Listing",items=records))
+    advance(t)
+    review=w.shortlist.review
+    def partial(w,row,items,invoke):
+        if items[0]["identity"]=="company1":
+            raise RuntimeError("review thread stopped before checkpoint")
+        review(w,row,items,invoke)
+    def checked(prompt):
+        return dict(reviews=[dict(identity=i["identity"],state="eligible",detail="Confirmed")
+                             for i in json.loads(prompt.splitlines()[-1])["assigned"]])
+    with patch.object(w.shortlist,"review",side_effect=partial),patch.object(runner,"public_review",side_effect=checked):
+        runner.run(t)
+    assert state(t)["quantity"]["queue"]=={"waiting":1,"done":2}
+    with w.db() as c:
+        item=c.execute("SELECT * FROM shortlist WHERE task=? AND stage='waiting'",(t,)).fetchone()
+        assert item["attempts"]==1 and item["due"]==clock[0]+120 and item["claim"] is None
+    advance(t)
+    job=w.claim(t)
+    assert job["details"]["batch"]["size"]==1 and "reviews" not in job["details"]
+    w.finish(job,dict(state="watch",signal="replacement",summary="Another",evidence="Directory",
+                      items=[dict(label="Other",source="https://other.example/jobs",detail="Active")]))
+    advance(t)
+    with patch.object(runner,"public_review",side_effect=checked) as worker:
+        runner.run(t)
+        assert worker.call_count==1 and '"identity": "other"' in worker.call_args.args[0]
+    assert state(t)["status"]=="completed" and state(t)["quantity"]["confirmed"]==3
+    print("PASS Interrupted reviewer releases only its own items. Completed siblings survive and a replacement fills the gap")
+
+    args=dict(title="Only the chosen firm",instructions="Check this role",source_id="fixed",parallel=True,
+              target=1,metric="applications")
+    t=w.create("q",args,"777","1",selection=("42",records[:1],None))["id"]
+    with patch.object(runner,"public_review",return_value={"reviews":[]}) as worker:
+        for delay in (120,240,480,960):
+            runner.run(t)
+            assert w.timestamp(state(t)["due"])>=clock[0]+delay
+            advance(t)
+        runner.run(t)
+        advance(t)
+        runner.run(t)
+        assert worker.call_count==5 and state(t)["quantity"]["queue"]=={"unavailable":1}
+        assert not state(t)["quantity"]["confirmed"] and not state(t)["outcome"]["actions"]
+    print("PASS Fixed shortlist respects review backoff, never substitutes an item or treats an outage as rejection")
+
+    a=create("Concurrent fixture one")
+    b=create("Concurrent fixture two")
+    claim=w.claim
+    def broken_claim(key):
+        if key=="bad":raise RuntimeError("failed claim")
+        return claim(key)
+    with patch.object(w,"claim",side_effect=broken_claim),patch.object(sys,"stderr",new=Mock()), \
+            patch.object(runner,"pump",side_effect=[RuntimeError(),None,None]) as pump, \
+            patch.object(runner,"examine",side_effect=lambda row:dict(state="done",summary="Checked",signal="yes",evidence="Verified")), \
+            patch.object(runner,"review",return_value={"pass":True,"checks":["Verified"]}):
+        runner.run_due(["bad",a,b],3)
+        assert pump.call_count==3
+    assert all(state(key)["status"]=="completed" and len(state(key)["deliveries"])==1 for key in (a,b))
+    print("PASS A failed claim does not interrupt independent tasks or outbox draining")
+
+    # A slow provider must leave unclaimed work queued for a later tick.
+    clock=[0.]
+    def preview(*args,deadline):
+        assert deadline==6
+        clock[0]+=19
+    def slow_delivery(d):
+        clock[0]+=39
+        return 'accepted','proof'
+    with patch.object(runner.time,'monotonic',side_effect=lambda:clock[0]), \
+         patch.object(w.planner,'deliver_previews',side_effect=preview), \
+         patch.object(w,'delivery',return_value={'seq':1}) as fetch, \
+         patch.object(runner,'deliver',side_effect=slow_delivery), \
+         patch.object(w,'record_delivery') as receipt:
+        runner.pump()
+        assert fetch.call_count==receipt.call_count==1 and clock[0]==58
+    print("PASS Slow previews and deliveries yield before reserving another item")
+
+    t=create("Check revision fencing")
+    def revise(row,slots):
+        w.manage("q","777","1",dict(action="edit",id=t,revision=row["revision"],instructions="New objective"))
+        raise RuntimeError("old worker stopped")
+    with patch.object(runner,"run_claim",side_effect=revise),patch.object(sys,"stderr",new=Mock()):
+        runner.run(t)
+    assert state(t)["revision"]==2 and state(t)["status"]=="waiting" and not state(t)["planning"]["history"]
+    assert w.claim(t)["goal"]=="New objective"
+    print("PASS An interrupted pass cannot reschedule or notify against a replacement revision")
 
 with tempfile.TemporaryDirectory() as tmp,patch.object(Path,"home",return_value=Path(tmp)),patch('socket.socket.connect',side_effect=AssertionError),patch('subprocess.Popen',side_effect=AssertionError):
     exercise(Path(tmp))

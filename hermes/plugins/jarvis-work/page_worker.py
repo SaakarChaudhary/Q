@@ -1,14 +1,60 @@
-"""Run in a networkless browser. All transport is mediated by the host."""
+"""Run in a networkless browser. All transport is mediated by the host.
+
+For reads only, follow=[absolute_url, ...] selects up to three exact links in
+sequence. Each must appear in the preceding settled navigation.links pairs.
+The final page retains the existing result keys. navigation.visited includes
+the start. Only navigation.links are eligible, never job or mail references.
+"""
 import base64
 import json
 import re
 import sys
 import time
-from playwright.sync_api import sync_playwright
+from playwright.sync_api import Error as PlaywrightError, TimeoutError as PlaywrightTimeout, sync_playwright
 
 
 class Pause(Exception):
     pass
+
+
+# A read path is a sequence of exact, visible destinations, never selectors,
+# click instructions or URL patterns. Keep this smaller than the host budget.
+MAX_HOPS=3
+UNSAFE_READ=re.compile(
+    r"\b(?:log ?(?:in|out|off)|sign ?(?:in|up|out|off)|register|auth|oauth|session|password|"
+    r"reset|token|secret|verify|activate|unsubscribe|subscribe|delete|remove|destroy|erase|"
+    r"cancel|withdraw|revoke|disable|enable|toggle|archive|mark|clear|disconnect|"
+    r"deactivate|terminate|close account|leave|join|invite|redeem|checkout|transfer|"
+    r"payment|billing|cart|order|book|reserve|publish|share|connect|unfollow|follow|"
+    r"accept|decline|confirm|approve|reject|authorize|grant|consent|submit|send|apply|"
+    r"save|create|add|edit|update|change|upload|download|export|buy|pay|purchase)\b",re.I)
+
+
+def unsafe_read(text):
+    words=re.sub(r"([a-z])([A-Z])",r"\1 \2",text)
+    return UNSAFE_READ.search(re.sub("[^a-zA-Z]+"," ",words))
+
+
+def read_url(site,url):
+    # One canonical spelling. No encoded delimiters, parameters, credentials,
+    # fragments, dot segments, scheme-relative paths or signed query strings.
+    if not isinstance(url,str) or not site.startswith("https://") or not url.startswith(site+"/") or len(url)>450:
+        return False
+    path=url[len(site):]
+    return bool(re.fullmatch(r"/[a-zA-Z0-9_./~-]*",path) and "//" not in path
+                and not {".",".."} & set(path.split("/")) and not unsafe_read(path))
+
+
+def read_path(spec):
+    if "follow" not in spec:return []
+    steps=spec["follow"]
+    if (not isinstance(steps,list) or len(steps)>MAX_HOPS or
+            any(spec.get(k) for k in ("post","receipt_only","account_check","application","dynamic"))):
+        raise Pause("manual")
+    urls=[spec["url"],*steps]
+    if steps and (not all(read_url(spec["origin"],url) for url in urls) or len(set(urls))!=len(urls)):
+        raise Pause("manual")
+    return steps
 
 
 def visible_frames(page,site):
@@ -141,31 +187,75 @@ def wait_for_status(page,spec,*,before=False,submitted_frame=None):
     return False
 
 
+# Fixed read-only helpers. Resolve IDs inside the control's own tree and
+# never use a field value or the contents of an editable widget as its name.
+READ_LABELS=r"""
+    const clean=(s,n=100)=>String(s||'').replace(/\s+/g,' ').trim().slice(0,n);
+    const labelText=y=>{
+        // A wrapping label also contains its select options or textarea.
+        // Read the surrounding words without copying editable contents.
+        const omit='input,textarea,select,script,style,[contenteditable],[role=textbox]';
+        if(y.matches(omit))return '';
+        if(!y.querySelector(omit))return clean(y.innerText||y.textContent);
+        const parts=[];
+        const walker=document.createTreeWalker(y,NodeFilter.SHOW_TEXT);
+        while(walker.nextNode() && parts.length<16) {
+            const t=walker.currentNode;
+            if(!t.parentElement.closest(omit) && clean(t.data))parts.push(clean(t.data));
+        }
+        return clean(parts.join(' '));
+    };
+    const caption=x=>{
+        const ids=clean(x.getAttribute('aria-labelledby'),320).split(' ').slice(0,6);
+        const refs=ids.map(id=>id && x.getRootNode().getElementById(id))
+            .filter(Boolean).map(labelText).join(' ');
+        return clean(refs)||clean(x.getAttribute('aria-label'))||
+            clean(Array.from(x.labels||[],labelText).join(' '));
+    };
+    const fieldLabel=x=>caption(x)||clean(x.getAttribute('placeholder')||
+        x.getAttribute('aria-placeholder')||x.getAttribute('title'));
+    const nameOf=x=>caption(x)||clean(x.innerText)||clean(x.querySelector('img[alt]')?.alt)||
+        (x.matches('input[type=submit],input[type=button],input[type=reset]') && clean(x.value))||
+        clean(x.getAttribute('title'));
+    const visible=x=>{
+        if(!x.getClientRects().length || getComputedStyle(x).visibility!=='visible')return false;
+        for(let n=x;n;n=n.parentElement||n.getRootNode().host) {
+            if(n.matches('[hidden],[inert],[aria-hidden=true]') || getComputedStyle(n).opacity==='0')
+                return false;
+        }
+        return true;
+    };
+"""
+
+
 # Playwright's CSS engine traverses open shadow roots. Bind each snapshot to
 # its actual frame and form, never an index from a different document.
-FORM_INFO=r"""forms=>forms.map(f=>{
+FORM_INFO="""(forms,reading)=>{"""+READ_LABELS+"""return forms.map(f=>{
     const fields=Array.from(f.elements).filter(x=>x.name &&
         !['hidden','password','file','submit','button','reset','fieldset'].includes(x.type));
     const buttons=Array.from(f.querySelectorAll('button,input[type=submit],input[type=button]'))
         .filter(x=>x.getClientRects().length && getComputedStyle(x).visibility!=='hidden')
-        .map(x=>({type:x.type, label:(x.innerText||x.value||x.getAttribute('aria-label')||'').trim().slice(0,90),
+        .map(x=>({type:x.type, label:reading ? nameOf(x).slice(0,90) :
+                (x.innerText||x.value||x.getAttribute('aria-label')||'').trim().slice(0,90),
             disabled:x.disabled,override:x.hasAttribute('formaction')||x.hasAttribute('formmethod')||x.formNoValidate}));
-    return {action:f.action,method:f.method,enctype:f.enctype,buttons,
-        files:Array.from(f.querySelectorAll('input[type=file]')).map(x=>({name:x.name,accept:x.accept,multiple:x.multiple})),
+    const files=Array.from(f.querySelectorAll('input[type=file]'));
+    return {action:f.action,method:f.method,enctype:f.enctype,buttons:reading ? buttons.slice(0,30) : buttons,
+        files:(reading ? files.slice(0,10) : files).map(x=>({name:x.name,accept:x.accept,multiple:x.multiple})),
         fields:[...new Set(fields.map(x=>x.name))].slice(0,40),
-        overflow:fields.length>80||buttons.length>30,
+        overflow:fields.length>80||buttons.length>30||(reading && files.length>10),
         controls:fields.slice(0,80).map(x=>({name:x.name,type:x.type,required:x.required||x.getAttribute('aria-required')==='true',
-            label:(x.labels?.[0]?.innerText||x.getAttribute('aria-label')||x.placeholder||'').trim().slice(0,90)}))
+            label:reading ? fieldLabel(x).slice(0,90) :
+                (x.labels?.[0]?.innerText||x.getAttribute('aria-label')||x.placeholder||'').trim().slice(0,90)}))
     }
-})"""
+})}"""
 
 
-def forms(page,site):
+def forms(page,site,*,reading=False):
     result=[]
     for frame in visible_frames(page,site):
         nodes=frame.locator("form:visible")
         if nodes.count()+len(result)>20:raise Pause("manual")
-        result.extend((frame,nodes.nth(i),meta) for i,meta in enumerate(nodes.evaluate_all(FORM_INFO)))
+        result.extend((frame,nodes.nth(i),meta) for i,meta in enumerate(nodes.evaluate_all(FORM_INFO,reading)))
     return result
 
 
@@ -324,28 +414,161 @@ def prepare(page,spec,site,receipt,private_fields):
     raise Pause("manual")
 
 
-def workflow_info(page,site):
-    """Expose visible SPA controls, including widgets with no HTML form or name.
-    Their captions are hints for review, never a submission contract.
-    """
-    workday=site.endswith(".myworkdayjobs.com")
-    fields=[]
-    actions=[]
-    for frame in visible_frames(page,site):
-        workday=workday or bool(frame.locator('[data-automation-id="jobPostingPage"]').count())
-        controls=frame.locator('input:not([type=hidden]):not([type=password]):visible,select:visible,textarea:visible,'
-                               '[role=combobox]:visible,[role=radio]:visible,[role=checkbox]:visible')
-        fields.extend(controls.evaluate_all("""nodes=>nodes.slice(0,40).map(x=>({
-            name:(x.getAttribute('data-automation-id')||x.name||x.id||'').slice(0,80),
-            type:x.getAttribute('role')||x.type,
-            label:(x.labels?.[0]?.innerText||x.getAttribute('aria-label')||x.placeholder||'').slice(0,100),
-            required:x.required===true||x.getAttribute('aria-required')==='true'}))"""))
-        actions.extend(frame.locator('button:visible,a:visible,[role=button]:visible').evaluate_all("""nodes=>
-            nodes.map(x=>(x.innerText||x.getAttribute('aria-label')||'').trim())
-            .filter(t=>/^(apply|apply manually|sign in|create account|next|save and continue|review|submit|submit application)$/i.test(t))
-            .slice(0,10)"""))
+# Playwright pierces open shadow roots for these fixed CSS selectors.
+READ_NODES=(
+    'main,nav,article,aside,[role=main],[role=navigation],[role=region],[role=dialog],table,'
+    '[data-automation-id=jobPostingPage],'
+    'h1,h2,h3,h4,h5,h6,[role=heading],a[href],button,input,select,textarea,'
+    '[contenteditable=true],[role=button],[role=combobox],[role=textbox],[role=searchbox],'
+    '[role=listbox],[role=radio],[role=checkbox],[role=switch],[role=tab],'
+    '[aria-busy=true],progress,[role=progressbar],[role=status],[role=alert]'
+)
+READ_INFO="""nodes=>{"""+READ_LABELS+r"""
+    const headings=[],landmarks=[],controls=[],links=[],actions=[],status=[],tables=[];
+    let busy=false,main='',workday=false;
+    for(const x of nodes) {
+        if(x.matches('[data-automation-id=jobPostingPage]'))workday=true;
+        if(!visible(x))continue;
+        const role=x.getAttribute('role');
+        const disabled=x.matches(':disabled,[aria-disabled=true]')||!!x.closest('[aria-disabled=true]');
+        if(x.matches('[aria-busy=true],progress:not([value]),[role=progressbar]:not([aria-valuenow])') ||
+            (x.localName==='progress' && x.value<x.max))busy=true;
+        if(!main && x.matches('main,[role=main]'))main=clean(x.innerText,1200);
+        if(x.localName==='table' && tables.length<4) {
+            const headers=Array.from(x.querySelectorAll('th:not([scope=row])')).filter(visible)
+                .slice(0,10).map(y=>clean(y.innerText,60));
+            if(headers.length)tables.push({label:caption(x)||clean(x.caption?.innerText),headers});
+        }
+        if(x.matches('[role=status],[role=alert]') && status.length<4 && clean(x.innerText))
+            status.push(clean(x.innerText,160));
+        if(x.matches('h1,h2,h3,h4,h5,h6,[role=heading]') && headings.length<24) {
+            const level=Number(x.getAttribute('aria-level')||x.tagName[1]);
+            const text=nameOf(x);
+            if(text)headings.push({level:level>=1 && level<=6 ? level : 2,text});
+        }
+        if(x.matches('main,nav,aside,article,[role=region],[role=navigation],[role=main],[role=dialog]')
+            && landmarks.length<12)landmarks.push({role:clean(role||x.localName,30),label:caption(x)});
+        const button=x.matches('button,[role=button],input[type=submit],input[type=button],input[type=reset]');
+        if(button || x.matches('a[href]')) {
+            const label=nameOf(x);
+            if(actions.length<10 && /^(apply|apply manually|sign in|create account|next|save and continue|review|submit|submit application)$/i.test(label))
+                actions.push(label);
+            if(x.matches('a[href]') && !button && !disabled && label && links.length<320 &&
+                !x.matches('[download],[ping],[data-method],[data-turbo-method],[rel~=external]') &&
+                Array.from(x.getClientRects()).some(r=>r.width && r.height) &&
+                x.origin===location.origin && x.href.length<=450 && !x.search && !x.hash &&
+                !x.username && !x.password && x.getAttribute('href').trim()) {
+                const section=x.closest('article,li,section,tr');
+                const context=section?.querySelector('h1,h2,h3,h4,[role=heading],th');
+                const generic=/^(here|more|details|click here|read more|learn more|view( details)?)$/i.test(label);
+                const title=generic && context ? clean(context.innerText+' — '+label) : label;
+                links.push([x.href,title,!!x.closest('main,article,[role=main]'),clean(x.innerText)]);
+            }
+        }
+        if(controls.length>=56 || x.matches('input[type=hidden],input[type=password],input[autocomplete=one-time-code]'))continue;
+        if(!button && !x.matches('input,select,textarea,[contenteditable=true],[role=combobox],[role=textbox],'
+            +'[role=searchbox],[role=listbox],[role=radio],[role=checkbox],[role=switch],[role=tab]'))continue;
+        const type=clean(role||x.type||'textbox',32);
+        const field={name:clean(x.getAttribute('data-automation-id')||x.name||x.id,80),type,
+            label:(button && !role) || ['button','tab','radio','checkbox','switch'].includes(role) ? nameOf(x) : fieldLabel(x),
+            required:x.required===true||x.getAttribute('aria-required')==='true'};
+        if(disabled)field.disabled=true;
+        if(x.readOnly||x.getAttribute('aria-readonly')==='true')field.readonly=true;
+        const group=x.closest('fieldset')?.querySelector('legend');
+        if(group)field.group=clean(group.innerText);
+        if(x.localName==='select')field.options=Array.from(x.options).slice(0,8).map(y=>clean(y.label,50));
+        controls.push(field);
+    }
+    return {headings,landmarks,controls,links,actions,status,busy,tables,main,workday,
+        scripted:!!document.querySelector("iframe,script:not([type='application/ld+json'])")};
+}"""
+
+
+# Preserve the public job reader's broader link pairs (including mailto and
+# application references). These are never used to authorize a follow step.
+JOB_LINKS="""anchors=>{"""+READ_LABELS+"""
+    const pairs=[],seen=new Set();
+    for(const x of anchors) {
+        if((x.origin!==location.origin && x.protocol!=='mailto:') || !x.href || x.href.length>450 ||
+            x.search || x.hash || x.username || x.password || !visible(x) ||
+            x.matches('[download],[aria-disabled=true]'))continue;
+        const label=clean(x.innerText,90)||nameOf(x).slice(0,90);
+        const key=JSON.stringify([x.href,label]);
+        if(!label || seen.has(key))continue;
+        seen.add(key);
+        pairs.push([x.href,label]);
+        if(pairs.length===80)break;
+    }
+    return pairs;
+}"""
+
+
+def read_info(page,site,visited):
+    frames=[f.locator(READ_NODES).evaluate_all(READ_INFO) for f in visible_frames(page,site)]
+    def collect(key,limit):
+        return [item for frame in frames for item in frame[key]][:limit]
+    controls=collect("controls",56)
+    actions=collect("actions",10)
+    fields=[{k:c[k] for k in ("name","type","label","required")} for c in controls
+            if c["type"] not in ("button","submit","reset","tab")][:40]
+    workday=site.endswith(".myworkdayjobs.com") or any(f["workday"] for f in frames)
+    links={}
+    for url,label,_,text in sorted(collect("links",640),key=lambda link:not link[2]):
+        if (url not in visited and read_url(site,url) and not unsafe_read(label+" "+text)):
+            links.setdefault(url,label)
+        if len(links)>=32:break
+    info=dict(headings=collect("headings",24),landmarks=collect("landmarks",12),controls=controls,
+              status=collect("status",4),navigation=dict(visited=visited,links=list(links.items())))
+    if tables:=collect("tables",4):info["tables"]=tables
+    if frames[0]["main"]:info["main_text"]=frames[0]["main"]
     if workday or (fields and actions):
-        return dict(platform="workday" if workday else "web",fields=fields[:40],actions=actions[:10])
+        info["workflow"]=dict(platform="workday" if workday else "web",fields=fields,actions=actions)
+    return info,any(f["busy"] for f in frames),any(f["scripted"] for f in frames)
+
+
+def inspect_read(page,site,url,visited,strict):
+    """Wait for hydration and a stable view, including late controls in existing forms."""
+    page.goto(url,wait_until="domcontentloaded",timeout=16000)
+    started=since=time.monotonic()
+    previous=None
+    while True:
+        page.wait_for_timeout(200)
+        try:
+            summary=check_page(page,site)
+            current=page.url
+            if strict and current!=url:raise Pause("manual")
+            # Do not send query strings or fragments from client-side navigation to callers.
+            clean=current.split("?",1)[0].split("#",1)[0][:450]
+            info,busy,scripted=read_info(page,site,visited+[clean])
+            if current!=page.url:
+                if time.monotonic()-started>=6:raise Pause("manual")
+                continue
+            now=time.monotonic()
+            signature=(current,summary[:4200],info)
+            if signature!=previous:
+                since=now
+                previous=signature
+            pending=busy or any(BUSY.search(s) for s in info["status"]) or bool(re.search(
+                r"\b(?:please wait|loading(?: (?:application|results|data|content))?)[. …]*$",summary,re.I))
+            empty=not (summary or info["controls"] or info["headings"] or info["navigation"]["links"])
+            # A shell can sit unchanged while timers load the actual form.
+            ready=not (pending or empty) and (not scripted or (now-started>=3.2 and now-since>=0.6))
+            if ready or now-started>=6:
+                found=[meta for _,_,meta in forms(page,site,reading=True)]
+                summary=check_page(page,site)
+                if current!=page.url:raise Pause("manual")
+                if summary[:4200]!=signature[1]:
+                    if time.monotonic()-started<6:continue
+                    ready=False
+                if not ready:info["navigation"]["links"]=[]
+                if info.get("main_text","") in summary[:4200]:info.pop("main_text",None)
+                info.update(url=clean,title=page.title()[:180],text=summary[:4200],forms=found,
+                            settled=ready,truncated=len(summary)>4200)
+                return info
+        except PlaywrightError:
+            # The frame can detach or lose its execution context during hydration.
+            if time.monotonic()-started>=6 or page.is_closed():raise
+            previous=None
 
 
 def workday_gate(page,site):
@@ -391,6 +614,9 @@ def account_screen(page,site,url):
 
 
 def main(spec):
+    follow=read_path(spec)
+    site=spec["origin"]
+    destination=None
     with sync_playwright() as pw:
         browser=pw.chromium.launch(headless=True,args=["--disable-background-networking"])
         ctx=browser.new_context(storage_state=spec["state"],service_workers="block",accept_downloads=False)
@@ -399,22 +625,41 @@ def main(spec):
         private_fields=[False]
         submitted_frame=None
         def route(r):
+            nonlocal destination
             req=r.request
+            if follow:
+                # Do not let redirects, popups or a scripted navigation choose
+                # the next document. Subresources still use the host broker.
+                if (req.method!="GET" or req.post_data_buffer or not read_url(site,req.url)
+                    or req.resource_type not in ("document","stylesheet","script","fetch","xhr")):
+                    r.abort()
+                    return
+                try:
+                    frame=req.frame
+                except PlaywrightError:
+                    r.abort()
+                    return
+                if frame.page!=page or (req.is_navigation_request() and frame==page.main_frame
+                                        and req.url!=destination):
+                    r.abort()
+                    return
+                if req.is_navigation_request() and frame==page.main_frame:
+                    destination=None
             if (private_fields[0] and req.method=="GET") or (req.method=="POST" and req.frame!=submitted_frame):
                 r.abort()
                 return
             if req.resource_type in ("media","image","font") or req.method not in ("GET","POST"):
                 r.abort()
                 return
-            print(json.dumps({"request":dict(url=req.url,method=req.method,resource=req.resource_type,headers=req.all_headers(),
+            print(json.dumps({"request":dict(url=req.url,method=req.method,resource=req.resource_type,
+                  main=req.is_navigation_request() and req.frame.parent_frame is None,headers=req.all_headers(),
                   body=base64.b64encode(req.post_data_buffer or b"").decode())}),flush=True)
             response=json.loads(sys.stdin.readline())
-            if response.get("deny"):
+            if response.get("deny") or (follow and 300<=response["status"]<400):
                 r.abort()
                 return
             r.fulfill(status=response["status"],headers=response["headers"],body=base64.b64decode(response["body"]))
         ctx.route("**/*",route)
-        site=spec["origin"]
         inline=bool(spec.get("application") and spec.get("inline"))
         history=None
         if spec.get("receipt_only"):
@@ -431,8 +676,8 @@ def main(spec):
             print(json.dumps({"result":{"gate":gate}}),flush=True)
             browser.close()
             return
-        summary=open_page(page,site,spec["url"])
         if spec.get("post"):
+            open_page(page,site,spec["url"])
             try:
                 submitted_frame,form,button=prepare(page,spec,site,ACK,private_fields)
                 if history and snapshot(history,history.main_frame,spec)!="empty":
@@ -475,21 +720,26 @@ def main(spec):
                 raise ValueError()
             result={"verified":True}
         else:
-            found=[meta for _,_,meta in forms(page,site)]
-            if not found and page.locator("iframe,script:not([type='application/ld+json'])").count():
-                for _ in range(18):
-                    page.wait_for_timeout(150)
-                    summary=check_page(page,site)
-                    found=[meta for _,_,meta in forms(page,site)]
-                    if found:break
-            result={"title":page.title()[:180],"text":summary[:4200],"forms":found}
-            workflow=workflow_info(page,site)
-            if (workflow and workflow["platform"]=="workday" and not summary and
-                    not found and not workflow["actions"] and not workflow["fields"]):
+            visited=[]
+            for target in [spec["url"],*follow]:
+                if visited and (not result["settled"] or target not in dict(result["navigation"]["links"])):
+                    raise Pause("manual")
+                destination=target
+                try:
+                    result=inspect_read(page,site,target,visited,bool(follow))
+                except PlaywrightTimeout:
+                    raise
+                except PlaywrightError:
+                    if follow:raise Pause("manual")
+                    raise
+                visited=result["navigation"]["visited"]
+            workflow=result.get("workflow")
+            if (workflow and workflow["platform"]=="workday" and not result["text"] and
+                    not result["forms"] and not workflow["actions"] and not workflow["fields"]):
                 # A public listing may expose the complete posting as JSON-LD even
                 # when the interactive shell is unavailable. Never infer a form.
                 posting=None
-                if spec.get("public") and "/job/" in spec["url"] and not spec["url"].endswith("/apply"):
+                if spec.get("public") and "/job/" in target and not target.endswith("/apply"):
                     posting=page.evaluate("""()=> {
                         const jobs=[];
                         for (const el of document.querySelectorAll('script[type="application/ld+json"]')) {
@@ -510,13 +760,12 @@ def main(spec):
                     }""")
                 if not posting:raise Pause("manual")
                 result.update(posting,read_only=True,listing_only=True)
-            if workflow:result["workflow"]=workflow
+            result["links"]=result["navigation"]["links"]
             if spec.get("public") or spec.get("job_listing"):
-                result["links"]=page.locator("a[href]").evaluate_all("""links=>links.filter(a=>(a.origin===location.origin || a.protocol==="mailto:")
-                    && !a.search && !a.hash && !a.username && !a.password && a.innerText.trim()).slice(0,80).map(a=>[a.href,a.innerText.trim().slice(0,90)])""")
+                result["links"]=page.locator("a[href]").evaluate_all(JOB_LINKS)
                 # Separate outbound application references from the same-origin
                 # controls used by the submitter. Discovery never navigates or posts.
-                result["external_application_links"]=page.locator("a[href]").evaluate_all(r"""links=>
+                result["external_application_links"]=page.locator("a[href]:visible").evaluate_all(r"""links=>
                     [...new Set(links.filter(a=>a.origin!==location.origin && a.protocol==="https:"
                     && !a.search && !a.hash && !a.username && !a.password && !a.port
                     && a.href.length<=450 && a.pathname.length>1 &&
@@ -527,12 +776,13 @@ def main(spec):
                     try {const d=JSON.parse(s.textContent);return (Array.isArray(d)?d:d['@graph']||[d]).filter(r=>r['@type']==='JobPosting')}
                     catch(e){return []}
                 }).slice(0,2)""")
-            status_links=page.locator("a[href]").evaluate_all("""links => [...new Set(links.filter(a =>
+            status_links=page.locator("a[href]:visible").evaluate_all("""links => [...new Set(links.filter(a =>
                 /^(my applications|view applications|application status|my job applications|candidate home)$/i.test(a.innerText.trim())
                 && a.origin === location.origin && !a.search && !a.hash && !a.username && !a.password
             ).map(a=>a.href))]""")
             if len(status_links)==1 and status_links[0].startswith(site+"/"):
                 result["application_status"]=status_links[0]
+            if follow and page.url!=target:raise Pause("manual")
         print(json.dumps({"result":result,"state":ctx.storage_state()}),flush=True)
         browser.close()
 
@@ -542,5 +792,9 @@ if __name__=="__main__":
         main(json.loads(sys.stdin.readline()))
     except Pause as ex:
         print(json.dumps({"pause":str(ex)}),flush=True)
+    except PlaywrightTimeout:
+        print(json.dumps({"error":"timeout"}),flush=True)
+    except PlaywrightError:
+        print(json.dumps({"error":"navigation"}),flush=True)
     except Exception:
         print(json.dumps({"error":"Page could not be verified"}),flush=True)

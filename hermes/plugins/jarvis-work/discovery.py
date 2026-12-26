@@ -343,9 +343,11 @@ def ranked_roles(w,query,now):
             candidate.update(detail)
             ranked.append((score,row["checked"] or 0,candidate))
         shortlist=[]
-        for score,checked,item in sorted(ranked,key=lambda x:(
-                not bool(x[2]["salary"] or x[2].get("pay_mentions")),-x[0],x[2]["url"])):
-            if w.continuity.seen(c,item["url"]) or w.SECRET.search(item["title"]+item["location"]):continue
+        ranked.sort(key=lambda x:(
+                not bool(x[2]["salary"] or x[2].get("pay_mentions")),-x[0],x[2]["url"]))
+        seen=w.continuity.seen_many(c,(item["url"] for _,_,item in ranked))
+        for (score,checked,item),already_seen in zip(ranked,seen):
+            if already_seen or w.SECRET.search(item["title"]+item["location"]):continue
             shortlist.append((score,checked,item))
             if len(shortlist)>=160:break
     return coverage,shortlist

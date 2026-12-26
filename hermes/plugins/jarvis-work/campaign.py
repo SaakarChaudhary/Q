@@ -24,6 +24,9 @@ def schema(c):
     c.executescript("""
     CREATE TABLE IF NOT EXISTS job_responses(ref TEXT PRIMARY KEY,case_id TEXT,kind TEXT,stamp INTEGER);
     CREATE TABLE IF NOT EXISTS job_scans(account TEXT PRIMARY KEY,stamp INTEGER);
+    CREATE TABLE IF NOT EXISTS job_scan_pages(
+      account TEXT PRIMARY KEY,profile TEXT,start INTEGER,finish INTEGER,token TEXT);
+    CREATE TABLE IF NOT EXISTS job_pending_alerts(ref TEXT PRIMARY KEY,profile TEXT);
     CREATE TABLE IF NOT EXISTS displayed_lists(task TEXT PRIMARY KEY,message TEXT,items TEXT);
     CREATE TABLE IF NOT EXISTS job_profiles(id TEXT PRIMARY KEY,settings TEXT,active INTEGER,created INTEGER);
     CREATE TABLE IF NOT EXISTS job_intents(anchor TEXT PRIMARY KEY,amount INTEGER,created INTEGER);
@@ -290,8 +293,6 @@ def setup(w,a):
     profile["email_cv"]=bool(profile.get("cv_pdf") and profile["published"])
     profile["discover_employers"]=a.get("discover_employers") is True and a.get("forms") is True
     profile["forms"]=(bool(domains) or profile["discover_employers"]) and a.get("forms") is True
-    if a.get("register") and Path(__file__).with_name("portable").is_file():
-        raise ValueError("Automatic registration requires an external sign-in service and is disabled in this distribution.")
     profile["register"]=profile["forms"] and a.get("register") is True
     profile["signup_email"]=profile["register"] and a.get("signup_email") is True
     senders=a.get("verification_senders",[]) if profile["register"] else []
@@ -362,7 +363,7 @@ def setup(w,a):
     return dict(show_exactly=preview,id=ident,state="pending")
 
 
-def deactivate(c):
+def deactivate(c,*,replacement=None):
     for (ident,) in c.execute("SELECT id FROM job_registrations WHERE state='pending'"):
         if re.fullmatch(r"[a-f0-9]{32}",ident):
             (TICKETS/ident).unlink(missing_ok=True)
@@ -370,6 +371,15 @@ def deactivate(c):
     c.execute("DELETE FROM job_intents")
     c.execute("DELETE FROM job_read_retry")
     c.execute("UPDATE approvals SET state='cancelled' WHERE task IN (SELECT task FROM job_runs) AND state IN ('pending','ready')")
+    c.execute("DELETE FROM job_scan_pages")
+    if replacement:
+        ident,account=replacement
+        c.execute("""UPDATE job_pending_alerts SET profile=? WHERE profile IN
+                  (SELECT id FROM job_profiles WHERE active=1 AND json_extract(settings,'$.account')=?)""",
+                  (ident,account))
+        c.execute("DELETE FROM job_pending_alerts WHERE profile!=?",(ident,))
+    else:
+        c.execute("DELETE FROM job_pending_alerts")
     c.execute("UPDATE job_profiles SET active=0 WHERE active=1")
     c.execute("""UPDATE work SET status='cancelled',claim=NULL,revision=revision+1,due=NULL
        WHERE id IN (SELECT task FROM job_runs) AND status IN ('running','waiting','blocked')""")
@@ -390,7 +400,7 @@ def activate(w,row,profile):
             active=c.execute("""SELECT revision FROM work WHERE id=? AND status IN ('waiting','running')
                   AND expires>? AND id IN (SELECT task FROM displayed_lists)""",(selected,now)).fetchone()
             if not active:raise ValueError("Shortlist closed")
-        deactivate(c)
+        deactivate(c,replacement=(row["id"],profile["account"]))
         if selected:
             c.execute("INSERT INTO job_runs VALUES(?,?,?,?)",(selected,row["id"],active[0],"listed:"+selected))
             c.execute("UPDATE work SET due=? WHERE id=? AND status='waiting'",(now,selected))
@@ -1409,58 +1419,116 @@ def response_kind(message):
     return "unclassified"
 
 
+def _scan_state(c,key):
+    cursor=c.execute("SELECT stamp FROM job_scans WHERE account=?",(key,)).fetchone()
+    page=c.execute("SELECT profile,start,finish,token FROM job_scan_pages WHERE account=?",(key,)).fetchone()
+    return cursor[0] if cursor else 0,tuple(page) if page else None
+
+
+def _reply_alert(label,kind):
+    return dict(kind="job_reply",summary=f"{label} · possible {kind}. Check the original thread and verify any next step and deadline.")
+
+
+def pending_alerts(c):
+    # Rebuild only unconsumed notices, never replay legacy response history.
+    return {ref:_reply_alert(label,kind) for ref,label,kind in c.execute("""
+        SELECT a.ref,i.label,s.kind FROM job_pending_alerts a
+        JOIN job_profiles p ON p.id=a.profile AND p.active=1
+        JOIN job_responses s ON s.ref=a.ref JOIN job_cases j ON j.id=s.case_id
+        JOIN goal_items i ON i.task=j.task AND i.identity=j.employer""")}
+
+
 def responses(w):
-    """Collect deduplicated signals for Q's existing hourly screening without storing mail bodies."""
+    """Collect at most five pages, committing progress and pending alerts together."""
     from email.utils import parseaddr
+    now=int(time.time())
     with w.db() as c:
         p=scope(c)
         if not p:return {}, "inactive"
         account=json.loads(p["settings"])["account"]
+        key=w.key(account)
+        cursor,page=_scan_state(c,key)
         rows=c.execute("""SELECT i.label,i.source,j.id,j.stamp FROM job_cases j
                  JOIN job_runs r ON r.task=j.task JOIN job_profiles p ON p.id=r.profile
                  JOIN goal_items i ON i.task=j.task AND i.identity=j.employer
                  WHERE json_extract(p.settings,'$.account')=? AND j.stage IN ('submitted','confirmed','uncertain')
-                   AND j.stamp>?""",(account,int(time.time())-30*86400)).fetchall()
-        if not rows:return {}, "no submissions"
-        cursor=c.execute("SELECT stamp FROM job_scans WHERE account=?",(w.key(account),)).fetchone()
-    start=max(min(r["stamp"] for r in rows),cursor[0]-3600 if cursor else 0)
-    now=int(time.time())
+                   AND j.stamp>?""",(account,now-30*86400)).fetchall()
+        if not rows:
+            if page:c.execute("DELETE FROM job_scan_pages WHERE account=?",(key,))
+            return {}, "no submissions"
+    if page and page[0]==p["id"]:
+        _,start,finish,token=page
+        if finish==0:finish=now
+    else:
+        start=max(min(r["stamp"] for r in rows),cursor-3600)
+        finish,token=now,None
+    domains={}
+    for r in rows:
+        host=urlsplit(r["source"]).hostname
+        if host:domains.setdefault(host.lower().removeprefix("www."),[]).append(r)
     mail,acct=w.connected.mailbox(account)
-    args=dict(user_id="me",query=f"after:{start-1} -in:sent -in:trash -in:spam -in:drafts",
+    args=dict(user_id="me",query=f"after:{start-1} before:{finish+1} -in:sent -in:trash -in:spam -in:drafts",
               max_results=50,include_payload=False,verbose=False)
     matches=[]
+    seen=set()
     coverage="partial"
     for _ in range(5):
-        data=mail.run(acct,"FETCH_EMAILS",**args)
+        if token:
+            seen.add(token)
+            args["page_token"]=token
+        try:
+            data=mail.run(acct,"FETCH_EMAILS",**args)
+            next_token=data.get("nextPageToken") or data.get("next_page_token")
+            if (data.get("partial") or data.get("truncated") or not isinstance(data["messages"],list)
+                    or (next_token is not None and (not isinstance(next_token,str) or not next_token.strip()))):
+                raise ValueError("Incomplete employer inbox page")
+        except ValueError:
+            # An expired continuation must not strand the window or advance its watermark.
+            if page and token and token==page[3]:
+                with w.db() as c:
+                    if _scan_state(c,key)==(cursor,page):
+                        c.execute("UPDATE job_scan_pages SET token=NULL WHERE account=?",(key,))
+            raise
         for m in data["messages"]:
             if w.connected.sensitive_notice(m) or not m.get("messageId"):continue
-            sender=parseaddr(m.get("sender",""))[1].split("@")[-1].lower()
+            if set(m.get("labelIds") or ()) & {"SENT","DRAFT","SPAM","TRASH"}:continue
+            sender=parseaddr(m.get("sender",""))[1].lower().rpartition("@")[2]
             try:
                 stamp=w.timestamp(m["messageTimestamp"])
             except (ValueError,KeyError,TypeError):
                 continue
+            if not start<=stamp<=finish:continue
             hits=[]
-            for r in rows:
-                domain=urlsplit(r["source"]).hostname.lower().removeprefix("www.")
-                if r["stamp"]<=stamp<=now and (sender==domain or sender.endswith("."+domain)):
-                    hits.append(r)
+            while sender:
+                hits.extend(r for r in domains.get(sender,()) if r["stamp"]<=stamp)
+                sender=sender.partition(".")[2]
             if len(hits)==1:
                 matches.append((hits[0],response_kind(m),stamp,w.key(account,m["messageId"])))
-        token=data.get("nextPageToken") or data.get("next_page_token")
+        token=next_token
         if not token:
             coverage="ok"
             break
-        args["page_token"]=token
+        if token in seen:
+            # Stop this cycle. Restart from the original boundary, but allow newer
+            # messages into the next window. Never advance an incomplete watermark.
+            token=None
+            finish=0
+            break
     events={}
     with w.db() as c:
         active=scope(c)
         if not active or active["id"]!=p["id"]:return {}, "inactive"
+        if _scan_state(c,key)!=(cursor,page):return {}, "partial"
         for r,kind,stamp,ref in matches:
             if c.execute("INSERT OR IGNORE INTO job_responses VALUES(?,?,?,?)",(ref,r["id"],kind,stamp)).rowcount:
                 if kind in ("interview","screening","bounce","rejection"):
-                    events[ref]=dict(kind="job_reply",summary=f"{r['label']} · possible {kind}. Check the original thread and verify any next step and deadline.")
+                    c.execute("INSERT INTO job_pending_alerts VALUES(?,?)",(ref,p["id"]))
+                    events[ref]=_reply_alert(r["label"],kind)
         if coverage=="ok":
-            c.execute("INSERT OR REPLACE INTO job_scans VALUES(?,?)",(w.key(account),now))
+            c.execute("INSERT OR REPLACE INTO job_scans VALUES(?,?)",(key,max(cursor,finish)))
+            c.execute("DELETE FROM job_scan_pages WHERE account=?",(key,))
+        else:
+            c.execute("INSERT OR REPLACE INTO job_scan_pages VALUES(?,?,?,?,?)",(key,p["id"],start,finish,token))
     return events,coverage
 
 
@@ -1573,6 +1641,7 @@ def from_display(w,chat,mid,reply,text,index):
         "Distinguish preferred experience from a strict minimum. Report individual blockers. List "+key[:10]+" "+json.dumps(criteria)),
         chat,mid,selection=(message,entries,p["id"] if p else None))
     with w.db() as c:
+        w.conversation.pointer(c,chat,mid,task["id"],reply=reply or None)
         authorized=c.execute("SELECT 1 FROM job_runs WHERE task=?",(task["id"],)).fetchone()
     return ("The owner instructed Q to apply to the entire selected set. Task "+task["id"]+
             " covers "+str(len(entries))+" unique unsent employers. Current status "+task["status"]+

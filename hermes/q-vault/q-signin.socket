@@ -1,0 +1,11 @@
+[Unit]
+Description=Owner-only Q site sign-in channel
+
+[Socket]
+ListenStream=/run/q-signin.sock
+SocketUser=deploy
+SocketMode=0600
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

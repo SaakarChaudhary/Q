@@ -8,8 +8,14 @@ from pathlib import Path
 import sqlite3
 import time
 
-# Optional per-installation job labels. No schedules are created here.
-REPORTS={}
+REPORTS={"921c6ff81309":"inbox check","99e14b6f8a36":"technology update",
+         "67eeab518256":"daily outlook","81c4c2cf4553":"morning brief",
+         "b07f575b3599":"training update","754acf9aefbf":"business review",
+         "638e1bc57b0d":"opportunity review"}
+_host_file=Path(__file__).with_name('.q-host.json')
+_host=json.loads(_host_file.read_text()) if _host_file.is_file() else {}
+REPORTS=_host.get("report_labels",REPORTS)
+
 
 
 def stores(root):

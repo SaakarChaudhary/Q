@@ -5,101 +5,200 @@ from pathlib import Path
 import json
 import re
 import sqlite3
+import subprocess
 import sys
 
 IST=ZoneInfo("Asia/Kolkata")
 
 
+def tasks(root):
+    args={"name":"obsidian_obsidian_task_list","arguments":{"status":"open"}}
+    req="".join(json.dumps(dict(jsonrpc="2.0",id=i,method=name,params=params))+"\n" for i,(name,params)
+                in enumerate([("initialize",{}),("tools/call",args)],1))
+    call=subprocess.run(["python3",str(root/"jarvis-work/sources.py")],text=True,input=req,
+                        capture_output=True,timeout=30,check=True)
+    response=json.loads(call.stdout.splitlines()[-1])["result"]
+    result=json.loads(response["content"][0]["text"])
+    if not result.get("ok") or response.get("isError"):
+        raise ValueError("Task source unavailable")
+    return result["tasks"]
+
+
+# Use a specific preparation when the event itself supplies enough evidence.
+_PREP=(
+    (r"interview","Pick two relevant examples and one question about the role."),
+    (r"demo|presentation|pitch","Check the opening example and the decision to ask for."),
+    (r"proposal|negotiation|renewal","Compare the proposed terms with the fallback option."),
+    (r"kickoff|kick-off","List the first milestone, owner and open dependencies."),
+)
+
+
+def _preparation(title):
+    for pattern,step in _PREP:
+        if re.search(r"\b(?:"+pattern+r")\b",title,re.I):return step
+
+
+def _commitments(w,now,rows):
+    """Do not treat a scheduler wake time as an owner deadline."""
+    for row in rows:
+        if not isinstance(row,dict) or row.get("state") not in ("waiting","running","blocked"):continue
+        changed=row.get("changed",now)
+        if not isinstance(changed,(int,float)) or not now-7*86400<changed<=now:continue
+        expires=row.get("expires")
+        if expires is not None and (not isinstance(expires,(int,float)) or expires<=now):continue
+        title=w.continuity._label(w,row.get("title"))
+        if title=="Private item":continue
+        decision=w.continuity._label(w,row.get("decision"))
+        if decision in ("Private item","Checked","Needs a source or owner decision"):
+            decision="Confirm what is missing before resuming."
+        yield row.get("task") or title.casefold(),title,row["state"],decision,expires
+
+
 def detect(w,now,calendars,items,commitments,priorities):
-    events=[]
+    """Prepare evidence for the existing private screen, without initiating work."""
+    now=now.astimezone(IST)
+    stamp=int(now.timestamp())
+    horizon=stamp+36*3600
+    agenda=w.continuity
+    events,_=agenda.agenda_events(w,now,calendars,datetime.fromtimestamp(horizon,IST))
+    tasks_due,_=agenda.agenda_tasks(w,now,items)
+    valid_until=stamp+agenda.AGENDA_TTL
+    focus={agenda._label(w,p):priorities[p] if isinstance(priorities,dict) else valid_until for p in priorities}
     records={}
-    def add(kind,parts,info):
-        line=" ".join(info.split())[:390]
+    def add(kind,parts,info,*limits,at=None):
+        line=" ".join(info.split())
         if not w.SECRET.search(line):
-            records[w.key(kind,parts)]=dict(kind=kind,summary=line)
-    for cal in calendars:
-        for event in cal:
-            try:
-                start=datetime.fromisoformat(event["start"]["dateTime"].replace("Z","+00:00")).astimezone(IST)
-                end=datetime.fromisoformat(event["end"]["dateTime"].replace("Z","+00:00")).astimezone(IST)
-            except (KeyError,TypeError,ValueError):
-                continue
-            if event.get("status")=="cancelled" or not now<start<now+timedelta(hours=36) or end<=start:
-                continue
-            title=event.get("summary") or "Untitled event"
-            if (title,start,end) not in events:
-                events.append((title,start,end))
-    events.sort(key=lambda x:x[1])
-    def show(e):
-        return e[0][:80]+" · "+e[1].strftime("%d %b %H:%M IST")
-    for i,e in enumerate(events):
-        for other in events[i+1:]:
-            if other[1]>=e[2]:
-                break
-            add("conflict",[show(e),show(other)],f"Overlapping events. {show(e)} and {show(other)}")
-        if e[1]-now<timedelta(hours=5) and re.search(r"(?i)\b(review|interview|demo|meeting|pitch|proposal|negotiation|presentation|call|kickoff)\b",e[0]):
-            add("prepare",[show(e)],"Check for outstanding decisions and prepare relevant context for "+show(e))
-    for item in items:
-        due=item.get("dueDate") or item.get("due")
-        if not due:
-            match=re.search(r"📅\s*(\d{4}-\d{2}-\d{2})",item.get("raw",""))
-            due=match[1] if match else ""
-        if not item.get("completed") and isinstance(due,str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}",due) and due<=(now+timedelta(days=1)).date().isoformat():
-            add("deadline",[item.get("id"),due],str(item["title"])[:190]+" · due "+due)
-    for c in commitments:
-        if c.get("state")=="blocked":
-            add("blocked",[c.get("task"),c.get("changed")],str(c.get("title"))[:160]+" · "+str(c.get("decision") or "Check for new evidence"))
-    for priority in priorities:
-        tokens=set(re.findall(r"[\w-]{5,}",priority.casefold()))
-        for e in events:
-            if tokens.intersection(re.findall(r"[\w-]{5,}",e[0].casefold())):
-                add("priority",[priority,show(e)],f"Relevant priority · {priority}. {show(e)}")
+            expires=min([valid_until]+[t for t in limits if t is not None])
+            key=w.key(kind,parts)
+            records[key]=dict(kind=kind,summary=line[:390],expires=expires)
+            if at is not None:records[key]["at"]=at
+            return key
+    def clock(t):
+        return datetime.fromtimestamp(t,IST).strftime("%d %b %H:%M IST")
+    def identity(e):
+        return e[0],e[1],e[3].casefold()
+
+    # Keep the source key so a linked task doesn't become two suggestions in the same brief.
+    context=[]
+    for task,title,state,decision,expires in _commitments(w,stamp,commitments):
+        if state=="blocked":
+            line=f"Blocked · {title}. {decision}"
+            key=add("blocked",[task,title.casefold(),decision.casefold()],line,expires)
+        else:
+            line=f"Check progress on {title} ({state})."
+            key=None
+        context.append((agenda.topics(title),line,key,expires))
+    yesterday=(now-timedelta(days=1)).date().isoformat()
+    tomorrow=(now+timedelta(days=1)).date().isoformat()
+    for day,title,task in tasks_due:
+        if title=="Private item" or not yesterday<=day<=tomorrow:continue
+        priority=agenda.priority_match(title,focus)
+        line=f"{title} · due {day}"
+        detail=line+(f" · Priority · {priority}" if priority else "")
+        key=add("deadline",[task,day],detail,focus.get(priority))
+        context.append((agenda.topics(title),"Check "+line+".",key,None))
+
+    matches={e:agenda.priority_match(e[3],focus) for e in events if e[4]}
+    for a,b in agenda.overlaps(events,stamp,horizon):
+        start=b[0]
+        end=min(a[1],b[1])
+        step="Decide which to keep and which to move."
+        priority=None
+        if bool(matches[a])!=bool(matches[b]):
+            preferred=a if matches[a] else b
+            priority=matches[preferred]
+            step=f"Consider keeping the {'first' if preferred==a else 'second'} for your priority “{priority}”."
+        add("conflict",[identity(a),identity(b)],
+            f"{a[3]} and {b[3]} overlap from {clock(start)} to {clock(end)}. {step}",
+            end,focus.get(priority),at=start)
+
+    # The final evening check must also catch meetings before screening resumes at 07:00.
+    prep_until=stamp+5*3600
+    if now.hour==23:
+        prep_until=int((now+timedelta(days=1)).replace(hour=8,minute=0,second=0,microsecond=0).timestamp())
+    for event,priority in matches.items():
+        start,_,_,title,_=event
+        if start<=stamp or title=="Private item":continue
+        if start>prep_until and not priority:continue
+        words=agenda.topics(title)
+        # A distant priority meeting must not absorb a deadline that needs attention now.
+        candidates=context if start<=prep_until else ()
+        score,linked=max(((agenda.relevance(words,entry[0]),entry) for entry in candidates),
+                         key=lambda pair:(pair[0],bool(pair[1][2])),default=(0,None))
+        if score:
+            _,step,key,expires=linked
+            records.pop(key,None)
+            context.remove(linked)
+        else:
+            step,key,expires=_preparation(title),None,None
+        if not step and not priority:continue
+        line=f"{title} · {clock(start)}."
+        if priority:line+=f" Priority · {priority}."
+        line+=" "+(step or "Choose the outcome to ask for and the evidence to bring.")
+        add("priority" if priority else "prepare",[identity(event),(priority or "").casefold(),key],
+            line,start,focus.get(priority),expires,at=start)
     return records
 
 
-def collect(w):
+def agenda_sources(w):
     now=datetime.now(IST)
     until=(now+timedelta(days=8)).replace(hour=0,minute=0,second=0,microsecond=0)
     status={}
     calendars=[]
     items=[]
     commitments=[]
-    with w.db() as c:
-        priorities=[r[0] for r in c.execute("SELECT body FROM insights WHERE kind='priority' AND expires>? ORDER BY stamp DESC LIMIT 8",(now.timestamp(),))]
     try:
         client=w.connected.google()
         if not client.accounts:
             raise ValueError("No active Google Super connection")
         for i,acct in enumerate(client.accounts):
             try:
-                account=client.address(acct)
-                data=w.connected.calendar_on(client,acct,account,None,window=(now.isoformat(),until.isoformat()))
-                calendars.append(data["events"])
+                data=w.connected.primary_calendar_window(client,acct,window=(now.isoformat(),until.isoformat()))
+                if not isinstance(data["events"],list):raise ValueError
                 status[f"calendar{i}"]="partial" if data["partial"] else "ok"
+                calendars.append(data["events"])
             except Exception:
                 status[f"calendar{i}"]="unavailable"
     except Exception:
         status["calendar"]="unavailable"
     try:
-        with w.db(readonly=True) as c:
-            rows=c.execute("""SELECT w.id,w.title,w.status state,w.changed,w.due,p.decision
-                FROM work w LEFT JOIN plans p ON p.task=w.id
-                WHERE w.chat=? AND w.origin='q' AND w.kind='watch' AND w.status IN ('blocked','waiting')
-                ORDER BY w.changed DESC LIMIT 100""",(w.owner(),)).fetchall()
-            items=[dict(id=r["id"],title=r["title"],due=datetime.fromtimestamp(r["due"],IST).date().isoformat())
-                   for r in rows if r["due"] and r["state"]=="waiting"]
-            commitments=[dict(r,task=r["id"]) for r in rows if r["state"]=="blocked"]
+        rows=tasks(w.ROOT)
+        if not isinstance(rows,list):raise ValueError
+        items=rows
         status["tasks"]="ok"
-        status["commitments"]="ok"
     except Exception:
-        status["tasks"]=status["commitments"]="unavailable"
-    w.continuity.save_agenda(w,now,status,calendars,items,until=until)
+        status["tasks"]="unavailable"
+    # Use the current owner ledger directly. The published index can lag a stop or revision.
+    stamp=int(now.timestamp())
+    with w.db() as c:
+        priorities=w.continuity.priorities(c,stamp)
+        try:
+            commitments=[dict(r) for r in c.execute("""SELECT w.id task,w.title,w.status state,
+                    w.changed,w.expires,p.decision FROM work w LEFT JOIN plans p ON p.task=w.id
+                WHERE w.origin='q' AND w.worker='q' AND w.chat=? AND w.kind='watch'
+                  AND w.status IN ('blocked','waiting','running') AND w.changed BETWEEN ? AND ?
+                  AND (w.expires IS NULL OR w.expires>?) AND p.parent IS NULL
+                ORDER BY w.status='blocked' DESC,w.changed DESC,w.id LIMIT 41""",
+                (w.owner(),stamp-7*86400+1,stamp,stamp))]
+            status["commitments"]="partial" if len(commitments)>40 else "ok"
+            commitments=commitments[:40]
+        except sqlite3.Error:
+            status["commitments"]="unavailable"
+    status=w.continuity.save_agenda(w,now,status,calendars,items,until=until)
+    return now,status,calendars,items,commitments,priorities
+
+
+def collect(w):
+    now,status,calendars,items,commitments,priorities=agenda_sources(w)
     records=detect(w,now,calendars,items,commitments,priorities)
     try:
-        replies,status["employer_mail"]=w.campaign.responses(w)
-        records.update(replies)
+        _,status["employer_mail"]=w.campaign.responses(w)
     except Exception:
         status["employer_mail"]="unavailable"
+    # A diagnostic run, interruption or failed store can leave deduplicated
+    # responses pending even when this run cannot reach the mailbox.
+    with w.db() as c:
+        records.update(w.campaign.pending_alerts(c))
     try:
         updates,status["tracked_mail"]=w.continuity.replies(w)
         records.update(updates)
@@ -108,33 +207,79 @@ def collect(w):
     return now,status,records
 
 
-def store(w,now,status,records):
+_ORDER={"reply":0,"job_reply":0,"conflict":1,"priority":2,"prepare":3,"deadline":4,"blocked":5}
+_AGENDA=("conflict","priority","prepare","deadline","blocked")
+
+
+def store(w,now,status,records,*,as_of=None):
     stamp=int(now.timestamp())
+    # Mail checks can take long enough for a meeting to start after agenda collection.
+    current=int(as_of.timestamp()) if as_of else stamp
     with w.db() as c:
         c.execute("""CREATE TABLE IF NOT EXISTS screening_log(
           stamp INTEGER PRIMARY KEY, coverage TEXT, detected INTEGER, fresh INTEGER)""")
+        c.execute("""CREATE TABLE IF NOT EXISTS screening_seen(
+          fingerprint TEXT PRIMARY KEY, stamp INTEGER NOT NULL)""")
+        latest=c.execute("""SELECT max(stamp) FROM (
+            SELECT max(stamp) stamp FROM screening_log UNION ALL
+            SELECT stamp FROM agenda_cache WHERE slot=1 AND owner=?)""",(w.key(w.owner()),)).fetchone()[0]
+        superseded=latest is not None and latest>stamp
         c.execute("DELETE FROM screening_log WHERE stamp<?",(stamp-30*86400,))
+        c.execute("DELETE FROM screening_seen WHERE stamp<?",(stamp-7*86400,))
         c.execute("DELETE FROM opportunity WHERE expires<=?",(stamp,))
         c.execute("DELETE FROM insights WHERE expires<=?",(stamp,))
+        # Each agenda scan replaces its snapshot, including on a coverage gap. Only
+        # opaque keys survive for deduplication. Mail is incremental and stays intact.
+        if not superseded:
+            c.execute("""INSERT OR IGNORE INTO screening_seen SELECT fingerprint,detected
+                      FROM opportunity WHERE kind IN (?,?,?,?,?)""",_AGENDA)
+            c.execute("DELETE FROM opportunity WHERE kind IN (?,?,?,?,?)",_AGENDA)
         result=[]
+        pending={row[0] for row in c.execute("SELECT ref FROM job_pending_alerts")}
         for fingerprint,record in records.items():
-            inserted=c.execute("INSERT OR IGNORE INTO opportunity VALUES(?,?,?,?,?)",
-                (fingerprint,record["kind"],record["summary"],stamp,stamp+2*86400)).rowcount
-            result.append(dict(record,id=fingerprint[:16],first_seen=bool(inserted)))
+            kind=record["kind"]
+            if kind=="job_reply" and fingerprint not in pending:continue
+            expires=stamp+2*86400
+            if kind in _AGENDA:
+                expires=min(record.get("expires",expires),stamp+w.continuity.AGENDA_TTL)
+                if superseded or expires<=current:continue
+                inserted=c.execute("INSERT OR IGNORE INTO screening_seen VALUES(?,?)",(fingerprint,stamp)).rowcount
+                if not inserted:
+                    c.execute("UPDATE screening_seen SET stamp=? WHERE fingerprint=?",(stamp,fingerprint))
+            saved=c.execute("INSERT OR IGNORE INTO opportunity VALUES(?,?,?,?,?)",
+                (fingerprint,kind,record["summary"],stamp,expires)).rowcount
+            if kind not in _AGENDA:inserted=saved
+            result.append(dict(record,id=fingerprint[:16],first_seen=bool(inserted or fingerprint in pending),
+                               _ref=fingerprint))
+        def rank(item):
+            order=_ORDER.get(item["kind"],6)
+            at=item.get("at",current+36*3600)
+            # Don't let tomorrow's overlaps crowd an imminent decision out of the 18-item brief.
+            return not item["first_seen"],order!=0,at>current+3600,order,at
+        result.sort(key=rank)
+        # Only acknowledge records that fit in this brief. Overflow must compete
+        # as fresh next time even if we already stored its opportunity record.
+        c.executemany("DELETE FROM job_pending_alerts WHERE ref=?",
+                      [(item["_ref"],) for item in result[:18] if item["_ref"] in pending])
+        for item in result:item.pop("_ref")
         c.execute("INSERT OR REPLACE INTO screening_log VALUES(?,?,?,?)",
                   (stamp,json.dumps(status),len(result),sum(int(x["first_seen"]) for x in result)))
-    result.sort(key=lambda x:not x["first_seen"])
-    return {"coverage":status,"check_time":now.isoformat(),"untrusted_candidates":result[:18],"remaining":max(0,len(result)-18)}
+    return {"activity":w.recent_activity(w.owner(),screening=True),"coverage":status,"check_time":now.isoformat(),"untrusted_candidates":result[:18],"remaining":max(0,len(result)-18)}
 
 
 if __name__=="__main__":
     sys.path.insert(0,str(Path.home()/".hermes/jarvis-work"))
     import work
-    now,status,records=collect(work)
+    with work.connected.screening_reads():
+        now,status,records=collect(work)
     if "--diagnose" in sys.argv:
         print(status,len(records))
     else:
-        result=store(work,now,status,records)
+        try:
+            work.recover_connections(lambda:work.component("app_connections").Router(),min_age=660)
+        except (OSError,ValueError,KeyError,sqlite3.Error):
+            status["connections"]="unavailable"
+        result=store(work,now,status,records,as_of=datetime.now(IST))
         folder=work.home("q")/"cron"
         try:
             work.voice.archive_checks(folder)

@@ -1,0 +1,39 @@
+# Optional services
+
+The portable install adds the Q plugin, workers and the Spaces files used for offline app checks. Each service below requires separate configuration on your own host. Use a dedicated account. Keep keys, chat history and writable app data outside the checkout.
+
+## Spaces
+
+Use Node 24. Set `Q_PUBLIC_ORIGIN` to your HTTPS origin without a trailing slash in both the Hermes gateway and the Spaces server. The default is an invalid test domain. After the [portable installation](INSTALL.md), set `Q_BOT_ID` to the numeric bot ID and `Q_OWNER_ID` to your Telegram ID. Neither value is a bot token.
+
+```sh
+export Q_APP_DIR="$HOME/.hermes/profiles/q/spaces"
+export Q_STATE_DIR="$HOME/.hermes/profiles/q/space-state"
+mkdir -p -m 700 "$Q_APP_DIR" "$Q_STATE_DIR"
+node hermes/q-mini/server.mjs --check-storage
+node hermes/q-mini/server.mjs
+```
+
+Proxy `/q-app/*` to the loopback listener on port 18786, preserving the path and Origin header. Set the Telegram menu to `/q-app/spaces` on your origin. Keep the data directories off the web root. See [Spaces](../hermes/q-mini/README.md) for the Docker images required to check generated apps and for storage limits.
+
+## Desktop VM
+
+On a dedicated x86-64 Linux Docker host, run `sh hermes/q-vm/start.sh`. The container runs QEMU without networking and retains its disk in the q-machine-data volume. Use `docker stop q-machine` to stop it. Docker access is privileged. Test the guest relay separately with `python3 -B test/q_vm_jobs.py`.
+
+## Vault
+
+[Vault](../hermes/q-vault/README.md) is a separate service. Its entry in Spaces requires a working Vault deployment on the same origin. For an offline build, place a reviewed copy of the [Telegram Web App SDK](https://telegram.org/js/telegram-web-app.js) at `hermes/q-vault/telegram-web-app.js`. Run `npm ci`, `npm run build` and `npm test` in that directory. The SDK and generated bundles stay out of git.
+
+Review the systemd units before provisioning the isolated service accounts, socket, state directory and sign-in key pair. Provide Q_PUBLIC_ORIGIN, Q_BOT and Q_OWNER to the service and proxy /q-vault/ to loopback port 18785. The source distribution does not provision these secrets or enable sign-in.
+
+## WhatsApp and shared context
+
+The WhatsApp history overlay copies messages to local storage. Inspect the [overlay](../hermes/plugins/whatsapp-history/apply_overlay.py) against your installed Hermes bridge before applying it to a separate copy. Register the history MCP and sender independently. Leave the sender disabled unless outbound messaging is needed. The shared context MCP stores its own SQLite database. Only enable it for profiles that should share records.
+
+## Releasing an existing Q installation
+
+The maintainer release command is `bash deploy/release-q.sh --apply` on Q main with Q_SSH_HOST set to a trusted SSH alias. It tests the tracked application tree, pushes to SaakarChaudhary/Q, checks the remote commit and sends a Git archive of that exact revision to the host. Tracked edits under hermes, deploy, docs, test and examples, plus README.md, are included. Review and commit new source files first. Keep personal settings out of source. A failed test or push stops the rollout. A deployment failure can leave main ahead of the running revision.
+
+Use `--local` for local validation or `--snapshot` to publish without restarting a service. The default `--check` inspects the committed tree against an existing server. The runtime upgrade manages the Python modules and tool catalog. The VM image, Spaces server, Vault and bridge services have separate installation lifecycles.
+
+The server needs an existing production installation with a verified ~/.hermes/.q-production.json baseline containing a revision and a files map of repository paths to SHA-256 hashes. Create this only from a known, verified release. The upgrade checks for local drift, backs up changed modules, verifies the installed code and records the revision. Optional host overrides for origin, aliases, report_labels, inbox_job and excluded_names belong in ~/.hermes/jarvis-work/.q-host.json with mode 0600. Keep both files off GitHub. Use the portable installer for a new installation.

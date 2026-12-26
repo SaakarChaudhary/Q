@@ -59,6 +59,70 @@ def exercise(tmp):
     with w.db() as c:
         assert not c.execute("SELECT 1 FROM anchors").fetchone()
         assert c.execute("PRAGMA quick_check").fetchone()[0]=="ok"
+    import sys
+    import time
+    with patch.dict(sys.modules,{'work':w}):
+        runner=load('timer_fixture',h/'jarvis-work/runner.py')
+    now=int(time.time())
+    idle=lambda:runner.idle_tick(w.STATE,now)
+    assert not runner.idle_tick(tmp/'missing',now)
+    assert not (tmp/'missing').exists()
+    assert idle()
+    checks=[
+        ("INSERT INTO work(id,origin,source,worker,kind,goal,title,status,due) VALUES('k','q','s','q','watch','g','t','waiting',?)",(now+300,)),
+        ("INSERT INTO work(id,origin,source,worker,kind,goal,title,status,lease) VALUES('k','q','s','q','watch','g','t','running',?)",(now-1,)),
+        ("INSERT INTO deliveries(task,slot,status) VALUES('k',1,'queued')",()),
+        ("INSERT INTO deliveries(task,slot,status,updated) VALUES('k',1,'sending',1)",()),
+        ("INSERT INTO proposal_delivery(approval,state) VALUES('k','queued')",()),
+        ("INSERT INTO proposal_delivery(approval,state,changed) VALUES('k','sending',1)",()),
+        ("INSERT INTO previews(origin,anchor,expires) VALUES('q','1',1)",()),
+        ("INSERT INTO results(task,slot,created) VALUES('k',1,1)",()),
+        ("INSERT INTO artifacts(task,digest,created) VALUES('k','f',1)",()),
+        ("INSERT INTO board_scans(task,checked) VALUES('k',1)",()),
+    ]
+    for sql,args in checks:
+        table=sql.split('(')[0].split()[-1]
+        with w.db() as c:c.execute(sql,args)
+        assert not idle(),table
+        with w.db() as c:c.execute('DELETE FROM '+table)
+    with w.db() as c:
+        c.execute("INSERT INTO deliveries(task,slot,status,updated,body) VALUES('k',1,'accepted',1,'purge')")
+    assert not idle()
+    w.due_work()
+    assert idle()
+    mark=c.total_changes
+    w.due_work()
+    assert c.total_changes==mark
+    assert w.component('space_design') is w.component('space_design')
+    assert w.component('app_connections') is not w.component('app_connections')
+    print('PASS idle timer retains work, prefetch, recovery, outbox, cleanup and module boundaries')
+    with patch.object(w,'refresh_reminders') as render:
+        with w.db() as c:
+            c.execute("UPDATE preferences SET value='unrelated' WHERE name='x'")
+        assert not render.called
+        try:
+            with w.db() as c:
+                c.execute("INSERT INTO work(id,origin,source,worker,kind,goal,title,status) VALUES('rm','q','r','q','reminder','x','x','waiting')")
+                raise RuntimeError("rollback")
+        except RuntimeError:pass
+        with w.db():pass
+        assert not render.called
+        with w.db() as c:
+            c.execute("INSERT INTO work(id,origin,source,worker,kind,goal,title,status) VALUES('rm','q','r','q','reminder','x','x','waiting')")
+            c.execute("UPDATE work SET title='new' WHERE id='rm'")
+        assert render.call_count==1
+        with w.db() as c:
+            c.execute("INSERT INTO deliveries(task,slot,status) VALUES('rm',5,'queued')")
+        assert render.call_count==2
+        with w.db() as c:c.execute("DELETE FROM work WHERE id='rm'")
+        assert render.call_count==3
+    print('PASS reminder projection follows committed changes, not unrelated writes or rollbacks')
+    with patch.object(w.space_links,'sync',side_effect=[OSError(),None]) as sync:
+        with w.db() as c:
+            c.execute("INSERT INTO work(id,origin,source,worker,kind,goal,title,status) VALUES('rm','q','r','q','reminder','x','x','waiting')")
+        with w.db():pass
+        with w.db():pass
+        assert sync.call_count==2
     original=w.STATE
     w.STATE=original.with_name("other.sqlite3")
     assert reader()==0

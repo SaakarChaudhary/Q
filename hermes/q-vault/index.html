@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#f4f4f4">
+<title>Q Vault</title>
+<link rel="stylesheet" href="vault.css">
+<link rel="stylesheet" href="/q-app/loader.css">
+<script defer src="telegram.js"></script>
+<script defer src="vault.js"></script>
+</head>
+<body aria-busy="true">
+<div id="q-wait" class="q-loader" role="status" aria-label="Loading Vault"></div>
+<main>
+<header>
+<button id="cancel" type="button" aria-label="Cancel" title="Cancel" hidden><svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg></button>
+<h1 id="editing" hidden>Add item</h1>
+<h1 id="vaultTitle">Vault</h1>
+<button id="lock" aria-label="Lock Vault" title="Lock Vault" hidden><svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path d="M7 10V7a5 5 0 1 1 10 0v3M6 10h12q2 0 2 2v7q0 2-2 2H6q-2 0-2-2v-7q0-2 2-2M12 14v3"/></svg></button>
+<button id="add" class="primary" aria-label="Add item" title="Add item" hidden><svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path d="M5 12h14M12 5v14"/></svg></button>
+<button id="save" class="primary" type="submit" form="entry" aria-label="Save" title="Save" hidden><svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path d="m4 12 5 5L20 6"/></svg></button>
+</header>
+<section id="gate">
+<div class="seal" aria-hidden="true"><div class="dial"><div class="hub"><span></span></div></div></div>
+<h1 id="welcome">Q Vault</h1>
+<p id="info" role="status">Checking your private Telegram session…</p>
+<form id="unlock" hidden autocomplete="off">
+<label><span class="sr">Vault passphrase</span><input type="password" id="phrase" placeholder="Passphrase" required maxlength="160" autocomplete="current-password" autocapitalize="none" spellcheck="false"></label>
+<label id="again" hidden><span class="sr">Confirm passphrase</span><input type="password" id="repeat" placeholder="Confirm passphrase" maxlength="160" autocomplete="new-password"></label>
+<button class="primary" id="enter" type="submit">Unlock</button>
+<button id="bioOpen" hidden type="button">Unlock with biometrics</button>
+</form>
+</section>
+<section id="shelf" hidden>
+<div class="search"><svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path d="M18 10.5a7.5 7.5 0 1 1-15 0 7.5 7.5 0 0 1 15 0ZM16 16l5 5"/></svg>
+<input type="search" autocomplete="off" aria-label="Search by title or website" placeholder="Search" id="search"></div>
+<nav aria-label="Show items"><button data-type="all" aria-pressed="true">All</button><button data-type="login" aria-pressed="false">Logins</button><button data-type="file" aria-pressed="false">Files</button></nav>
+<div id="cvActive" hidden>
+<p id="cvStatus"></p>
+<button type="button" id="stopCV">Stop CV access</button>
+</div>
+<div id="items"></div>
+<section id="settings"><h2>Security</h2><div class="controls">
+<button id="backup"><svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path d="M12 16V3M7 8l5-5 5 5M4 13v6q0 2 2 2h12q2 0 2-2v-6"/></svg>Export encrypted backup</button>
+<button id="bioToggle" hidden><svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path d="M3 8V5q0-2 2-2h3m8 0h3q2 0 2 2v3M3 16v3q0 2 2 2h3m8 0h3q2 0 2-2v-3M8 8v2m8-2v2m-4-2v5h-1m-3 2q4 4 8 0"/></svg><span id="bioLabel">Enable biometric unlock</span></button>
+<button id="change"><svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path d="M14 13a5 5 0 1 0-3-3l-8 8v3h4v-3h3v-3h2zM17 7h.01"/></svg>Change passphrase</button>
+</div></section>
+</section>
+<section id="editor" hidden>
+<form id="entry" autocomplete="off">
+<label>Item type<select id="kind"><option value="login">Login</option><option value="file">File</option></select></label>
+<label>Title<input id="label" maxlength="120" required placeholder="e.g. Travel portal"></label>
+<div id="loginFields">
+<label>Sign-in page<input id="website" type="url" pattern="https://.+" inputmode="url" maxlength="320" placeholder="https://example.com/login" autocapitalize="none" spellcheck="false"></label>
+<label>Username or email<input id="user" autocomplete="off" autocapitalize="none" maxlength="320" spellcheck="false"></label>
+<label>Password<input type="password" id="secret" autocomplete="new-password" maxlength="1024" autocapitalize="none" spellcheck="false"></label>
+<label class="grant"><input type="checkbox" id="autologin" checked>
+<span>Let Q sign in automatically<small id="grantHelp">Enter the exact HTTPS sign-in page. Only this website receives the login.</small></span></label>
+<div class="tools"><button type="button" id="reveal">Show</button><button type="button" id="copy">Copy</button><button type="button" id="generate">Generate</button></div>
+<fieldset id="verification">
+<legend>Sign-in verification</legend>
+<label for="method">Second step</label>
+<select id="method">
+<option value="manual">Ask me when needed</option>
+<option value="email">Email code</option>
+<option value="totp">Authenticator app</option>
+</select>
+<div id="authFields" hidden>
+<label>Authenticator setup key<input id="seed" type="password" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="700" placeholder="Base32 key or otpauth:// URI"></label>
+<p>Use the setup key from the site’s security settings. Keep a separate recovery method. Saving both factors together reduces their independence.</p>
+<button type="button" id="previewCode">Show setup code</button>
+<output id="code" hidden></output>
+</div>
+<div id="mailFields" hidden>
+<label>Exact sender of sign-in emails<input id="sender" type="email" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="254" placeholder="e.g. login@example.com"></label>
+<p id="mailHint">Use your connected Gmail address as the login. Q checks new mail through Composio Google Super only when this site requests a sign-in code. The sender’s domain must match the site.</p>
+</div>
+<p id="factorHint" hidden></p>
+</fieldset>
+</div>
+<div id="fileFields" hidden><label>Choose file · up to 8 MB<input type="file" id="upload"></label><button id="download" type="button" hidden>Save file to device</button>
+<section id="jobCV" hidden>
+<h2>Application CV</h2>
+<p id="cvFile"></p>
+<p>Q can read this saved PDF for job matching and attach it to applications you approve. Access lasts 24 hours, replaces any earlier CV and ends if you change your Vault.</p>
+<button type="button" id="shareCV">Use this CV for 24 hours</button>
+</section></div>
+<label>Notes<textarea id="notes" rows="3" maxlength="3000" placeholder="Optional" spellcheck="false"></textarea></label>
+
+<button class="danger" type="button" id="remove" hidden>Delete item</button>
+<div id="confirm" hidden><p>Delete this item permanently from the vault?</p><div class="tools"><button class="danger" type="button" id="yes">Delete</button><button type="button" id="no">Keep</button></div></div>
+</form>
+</section>
+<section id="rotate" hidden>
+<h1>Change passphrase</h1>
+<p>Keep the new passphrase somewhere safe. It cannot be reset. Re-enable biometric unlock on each device afterwards.</p>
+<form id="rotation"><label>Current passphrase<input type="password" required id="old" autocomplete="current-password"></label>
+<label>New passphrase · 14 characters minimum<input type="password" id="next" minlength="14" maxlength="160" autocomplete="new-password" required></label>
+<label>Confirm new passphrase<input type="password" id="match" maxlength="160" autocomplete="new-password" required></label>
+<button class="primary" type="submit">Update passphrase</button><button id="back" type="button">Cancel</button></form>
+</section>
+<div id="feedback" role="status" aria-live="polite"></div>
+<footer><svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path d="M7 10V7a5 5 0 1 1 10 0v3M6 10h12q2 0 2 2v7q0 2-2 2H6q-2 0-2-2v-7q0-2 2-2M12 14v3"/></svg>Encrypted on this device</footer>
+</main>
+</body>
+</html>

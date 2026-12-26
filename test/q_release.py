@@ -7,9 +7,9 @@ import sys
 import tempfile
 
 base=Path(__file__).resolve().parents[1]
-runtime=("discovery","continuity","conversation","execution","voice","cron_guard","careers_reader","recall","adaptive","batches","campaign","shortlist","work","goals","runner","operations","planner",
-         "site","page_worker","coord","opportunities","connected","google_super","resume","outcomes")
-fixtures=("q_discovery","q_audit_edges","q_recall","q_storage","q_threads","q_continuity","q_mail_retries","q_recovery","q_voice","q_cron_guard","q_careers","q_parallel","q_batches","q_campaign","q_adaptive","q_initiative")
+runtime=("next_step","space_links","discovery","continuity","conversation","execution","voice","cron_guard","careers_reader","recall","adaptive","batches","campaign","shortlist","work","goals","runner","operations","planner",
+         "space_flow","space_design","spaces","widgets","computer","computer_guest","site","page_worker","coord","opportunities","connected","google_super","app_connections","tool_selection","resume","outcomes")
+fixtures=("q_next_step","q_space_design","q_spaces","q_widgets","q_computer","q_scenarios","q_dispatch","q_screening_reads","q_activity","q_tool_selection","q_app_connections","q_discovery","q_audit_edges","q_recall","q_storage","q_threads","q_continuity","q_mail_retries","q_recovery","q_voice","q_cron_guard","q_careers","q_parallel","q_batches","q_campaign","q_adaptive","q_initiative")
 
 
 def exercise(installed):
@@ -32,6 +32,10 @@ def exercise(installed):
                         raise ValueError("Scheduled inbox reader does not match the release")
                 source=actual
             shutil.copyfile(source,staging/rel)
+        catalog=package/"composio-actions.json.gz"
+        if installed and (deployed/"jarvis-work"/catalog.name).read_bytes()!=catalog.read_bytes():
+            raise ValueError("Deployment mismatch in action catalog")
+        shutil.copyfile(catalog,staging/catalog.name)
         tests=root/"test"
         tests.mkdir()
         for name in (*fixtures,"jarvis_work_audit"):

@@ -1,0 +1,23 @@
+{
+  "name": "q-vault",
+  "version": "1.0.0",
+  "description": "",
+  "scripts": {
+    "build": "node build.mjs",
+    "test": "node --test server.test.mjs"
+  },
+  "keywords": [],
+  "author": "",
+  "type": "commonjs",
+  "private": true,
+  "dependencies": {
+    "esbuild": "0.28.2",
+    "hash-wasm": "4.13.0",
+    "kdbxweb": "2.1.1",
+    "libsodium-wrappers": "0.8.4",
+    "otpauth": "9.6.0"
+  },
+  "overrides": {
+    "@xmldom/xmldom": "0.9.12"
+  }
+}

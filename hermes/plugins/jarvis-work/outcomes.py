@@ -9,6 +9,10 @@ import subprocess
 import tempfile
 import time
 import uuid
+_host_file=Path(__file__).with_name('.q-host.json')
+_host=json.loads(_host_file.read_text()) if _host_file.is_file() else {}
+_excluded={str(v).casefold() for v in _host.get("excluded_names",[])}
+
 
 FORMATS={"xlsx","docx","pdf","pptx"}
 STEPS={"email","create_event","move_event","send","web_form"}
@@ -137,6 +141,7 @@ def eligible_method(w,result,family=None):
         return
     if re.search(r"(?i)\b(send|approve|authorize|execute|ignore|contact|pay|transfer|delete|grant|permission|user|owner)\b",note):
         return
+    if _excluded.intersection(re.findall(r"\w+",note.casefold())):return
     return note
 
 

@@ -8,24 +8,29 @@ from threading import Lock
 _turns = OrderedDict()
 _lock = Lock()
 # Only standalone small talk. A subject, quoted task or second request keeps the thread.
-_HELLO = r"(?:hi+|hey+|hello+|yo+|good (?:morning|afternoon|evening|night))"
+_HELLO = r"(?:hi+|hey+|hello+|yo+|namaste|good (?:morning|afternoon|evening|night))"
 _GREETING = re.compile(
     rf"(?:(?:{_HELLO}|q)[, !]+)?(?:{_HELLO}|wa[sz]+u+p+|su+p+|what(?:'s|s| is) up|"
+    r"kya haal(?: hai| hain)?|kaise ho|"
     r"how(?:'s|s| is) it going|how (?:are |r )?(?:you|u)(?: doing)?|how've you been)"
-    r"(?:[, ]+(?:q|man|bro|bruh|buddy|dude|today))?[.! ?,👋😁😄🙂]*")
+    r"(?:[, ]+(?:q|man|bro|bruh|buddy|dude|today|bhai|yaar))?[.! ?,👋😁😄🙂]*")
+
+
+def _normalize(message):
+    return " ".join(message.casefold().replace("’","'").split())
 
 
 def greeting(message):
     if not isinstance(message,str):
         return False
-    text=" ".join(message.casefold().replace("’","'").split())
-    return bool(_GREETING.fullmatch(text))
+    return bool(_GREETING.fullmatch(_normalize(message)))
 
 
 _SOCIAL = re.compile(
     r"(?:hi|hey|hello|yo|bro|buddy|thanks?(?: you)?|thank you|ty|cool|nice|great|perfect|"
     r"awesome|amazing|good (?:morning|night|evening)|got it|noted|cheers|ggs|👍|🙏|❤️)"
-    r"(?: (?:q|man|bro|buddy|a lot|so much))?[.! ?,👍🙏]*")
+    r"(?: (?:q|man|bro|buddy|a lot|so much|bhai|yaar))?[.! ?,👍🙏]*"
+    r"|(?:shukriya|dhanyavaad|badhiya)(?: (?:q|bhai|yaar))?[.! ?,👍🙏]*")
 _DEEP = re.compile(
     r"\b(?:think (?:hard(?:er)?|deeply|through)|deep(?:ly)?|in[- ]depth|thorough(?:ly)?|audit|"
     r"diagnos\w*|debug\w*|root cause|investigat\w*|analy[sz]\w*|analysis|strategy|strategic|"
@@ -37,28 +42,43 @@ _DEEP = re.compile(
     r"should (?:i|we)|what (?:could|can) go wrong|how (?:would|should) (?:i|we))\b")
 _CONTEXT = re.compile(
     r"^(?:yes|no|okay|ok|go|go ahead|both|confirm|approved?|do (?:it|that)|proceed|"
-    r"continue|resume|again|retry|stop|cancel|fix (?:this|it)|why|how)[.! ?]*$")
+    r"continue|resume|again|retry|stop|cancel|fix (?:this|it)|why|how|and|same|more|"
+    r"haan?|han|nahin?|theek hai|thik hai|dono|aur|phir|kar ?do|rehne do|ruko?)[.! ?…]*$")
+_FOLLOW_UP = re.compile(
+    r"^(?:and|but|also|or|what about|how about|actually|wait|no|instead|same|just that|"
+    r"the (?:first|second|third|last|other)|(?:first|second|third|other) one|aur|nahin?|haan|"
+    r"(?:pehl[ae]|doosr[ae]|dusr[ae]|woh?i?|yeh?|kal) wal[ai])\b|\.{2,}|…|"
+    r"\bi mean\b|\b(?:can you|could you|and|but|the|because|instead of|ki)$")
 _DIRECT = re.compile(
     r"^(?:(?:please|quick(?:ly)?|can you|could you|just) )*(?:what(?:'s| is| are| time| day)|"
     r"when|where|who|which|how (?:many|much|long)|show|tell me|list|check|find|look up|"
     r"translate|rewrite|shorten|rephrase|convert|summari[sz]e|status|give me|remind me|"
-    r"is|are|did|do you|does|have you|has|any updates?)\b")
+    r"is|are|did|do you|does|have you|has|any updates?|kya (?:update|status))\b")
 _DETAIL = re.compile(
     r"\b(?:detailed|in detail|full (?:report|plan|breakdown|workout|analysis)|in[- ]depth|step[- ]by[- ]step|"
     r"comprehensive|long[- ]form|explain fully|walk (?:me|us) through|go deeper|dig deeper|deep dive|"
-    r"elaborate|break (?:it|this|that) down|expand on|more detail\w*)\b")
+    r"elaborate|break (?:it|this|that) down|expand on|more detail\w*|go deep|"
+    r"(?:proper|complete|deep|thorough) (?:analysis|breakdown)|details? (?:mein|me|se)|"
+    r"(?:poora|pura|poori|puri) (?:breakdown|analysis|detail)|achhe se samjha\w*)\b")
+_NO_DETAIL = re.compile(
+    r"\b(?:(?:no|skip(?: the)?|don't (?:need|want)(?: a)?) (?:more )?detail\w*|"
+    r"don't (?:go into detail|elaborate)|details? (?:nahi|mat)|no explanation)\b")
+_URGENT = re.compile(r"\b(?:quick(?:ly)?|urgent(?:ly)?|asap|in a rush)\b")
 _BRIEF = re.compile(
-    r"\b(?:quick(?:ly)?|brief(?:ly)?|urgent(?:ly)?|asap|tl[; ]?dr|in a rush|short (?:answer|version)|"
-    r"(?:one|1)[- ](?:line|liner|sentence)|(?:keep|make) (?:it|this|that) (?:short|brief|concise)|"
-    r"(?:just|only) (?:give me )?(?:the )?(?:answer|verdict|number|gist|bottom line)|no explanation)\b")
+    r"\b(?:brief(?:ly)?|tl[; ]?dr|short (?:answer|version)|"
+    r"(?:one|1|ek)[- ](?:word|line|liner|sentence)|(?:keep|make) (?:it|this|that) (?:short|brief|concise)|"
+    r"short (?:mein|me)|(?:bas|sirf) (?:bata(?:o| de| do)?|answer|haan ya na)|seedha bata\w*|"
+    r"(?:just|only) (?:give (?:me )?)?(?:the )?(?:answer|verdict|number|gist|bottom line))\b")
 _DECISION = re.compile(
     r"\b(?:compare|versus|vs|pros and cons|trade[- ]?offs?|recommend\w*|decision|decide|weigh up|"
     r"worth it|which (?:one|option|approach)|should (?:i|we)|would you (?:pick|choose)|"
+    r"kya kar(?:u|un|oon|na chahiye)|kaun ?sa (?:lu|lun|loon|better|sahi)|kar(?:u|un|oon) ya nahi|"
     r"what (?:am i|are we) missing|what (?:could|can) go wrong|risks?|best way|strategy|strategic)\b")
 _ANALYSIS = re.compile(
     r"\b(?:why|explain|how (?:does|do|would|should|could|can|is|are)|what went wrong|what changed|"
     r"audit|research|investigat\w*|analy[sz]\w*|analysis|debug\w*|diagnos\w*|root cause|"
-    r"insights?|forecast\w*|implications?|think (?:through|about)|your (?:take|thoughts)|"
+    r"insights?|forecast\w*|implications?|think (?:through|about|harder|deeply)|your (?:take|thoughts)|"
+    r"kyun?|kyon|samjha(?:o| de| do)|kya lagta hai|kaise (?:hua|hoga)|"
     r"(?:business|implementation|launch|growth|marketing|training|project) plan|make (?:me |us )?a plan|roadmap)\b")
 _SIMPLE_PICK = re.compile(
     r"^(?:please )?(?:recommend|suggest|pick|name) (?:me )?(?:one|a|an) "
@@ -66,17 +86,23 @@ _SIMPLE_PICK = re.compile(
 _READBACK = re.compile(
     r"(?:did you|have you|has q) (?:already )?(?:apply|applied|submit(?:ted)?|send|sent|finish(?:ed)?|"
     r"book(?:ed)?|publish(?:ed)?)(?: (?:it|that|this|yet|the (?:email|draft|application))){0,2}[?.! ]*")
-_REQUEST_ACTION = re.compile(r"\b(?:change|send|book|move|save|create|share|cancel|approve|update)\b")
+_REQUEST_ACTION = re.compile(r"\b(?:change|send|book|move|save|create|share|cancel|approve|update|bhej\w*|kar do|kardo)\b")
 
 
 def response_mode(message):
     """Select answer shape independently of tool access and reasoning effort."""
-    if not isinstance(message,str):return "direct"
-    text=" ".join(message.casefold().replace("’","'").split())
-    if greeting(text) or _SOCIAL.fullmatch(text):return "social"
-    if _DETAIL.search(text) and not re.search(r"\b(?:no|skip the|don't need a) detailed\b",text):
-        return "detail"
-    if _BRIEF.search(text):return "brief"
+    return _mode(_normalize(message)) if isinstance(message,str) else "direct"
+
+
+def _mode(text):
+    if _GREETING.fullmatch(text) or _SOCIAL.fullmatch(text):return "social"
+    if _NO_DETAIL.search(text):return "brief"
+    # "Quick verdict then a breakdown" needs both. A final output limit
+    # still applies when he asks us to analyse the problem in depth.
+    detail=_DETAIL.search(text)
+    if _BRIEF.search(text,detail.end() if detail else 0):return "brief"
+    if detail:return "detail"
+    if _URGENT.search(text):return "brief"
     if _SIMPLE_PICK.match(text) and len(text.split())<=15 and not _ANALYSIS.search(text):
         return "direct"
     if _DECISION.search(text) or _ANALYSIS.search(text):return "insight"
@@ -84,40 +110,57 @@ def response_mode(message):
 
 
 def choose(message):
+    effort,mode,_=_classify(message)
+    return effort,mode in ("detail","insight")
+
+
+def _classify(message):
+    """Compute the turn once. Keep the text local, including for split messages."""
     if not isinstance(message,str):
-        return "medium",False
-    text=" ".join(message.casefold().replace("’","'").split())
+        return "medium","direct",False
+    text=_normalize(message)
     if not text or text.startswith("/"):
-        return None,False
-    mode=response_mode(text)
-    detailed=mode in ("detail","insight")
-    if mode=="social":return "none",False
+        return None,"direct",False
+    mode=_mode(text)
+    if mode=="social":return "none",mode,False
+    follow_up=bool(_CONTEXT.fullmatch(text) or _FOLLOW_UP.search(text) or "\n" in message.strip())
+    return _effort(text,mode,follow_up),mode,follow_up
+
+
+def _effort(text,mode,follow_up):
     words=len(text.split())
     if _READBACK.fullmatch(text):
-        return "low",False
+        return "low"
     pick=_SIMPLE_PICK.match(text)
-    if (pick and not detailed and words<=15
+    if (pick and mode in ("direct","brief") and words<=15
             and not _DEEP.search(text[pick.end():])
             and not _REQUEST_ACTION.search(text)):
-        return "low",False
+        return "low"
     if (_DEEP.search(text) or _DECISION.search(text) or re.search(r"\b(?:go deeper|dig deeper)\b",text)
             or (words>65 and not _DIRECT.match(text)) or text.count("?")>=3):
-        return "high",detailed
-    if _CONTEXT.fullmatch(text) or detailed or words>28 or any(
+        return "high"
+    if follow_up or mode in ("detail","insight") or words>28 or any(
             x in text for x in (" and then ", " if ", " unless ", " because ")):
-        return "medium",detailed
-    if (_DIRECT.match(text) or mode=="brief" and not _ANALYSIS.search(text) and not _REQUEST_ACTION.search(text)
-            or words<=5 and not re.search(r"\b(?:why|fix|send|change|book|plan|build|approve|create|update|share|move)\b",text)):
-        return "low",False
-    return "medium",False
+        return "medium"
+    if _DIRECT.match(text):return "low"
+    if _REQUEST_ACTION.search(text):return "medium"
+    if (mode=="brief" and not _ANALYSIS.search(text)
+            or words<=5 and not re.search(r"\b(?:why|fix|plan|build)\b",text)):
+        return "low"
+    return "medium"
 
 
 _DEPTH = {
-    "brief": "Give the answer immediately, ideally in one sentence. Honor any explicit length. Keep a decisive risk or uncertainty if it changes what to do. No recap.",
-    "direct": "Give the result first. One or two short sentences usually suffice. For a live fact, go straight to the authoritative source. Skip unrelated checks. Preserve all requested items and exact previews.",
-    "insight": "Lead with your judgment or best explanation. Support it with concrete evidence and explain why it matters here. For a decision, compare the strongest alternative on the same terms, name the decisive trade-off and say what could change your recommendation. For a diagnosis, separate observations from possible causes and identify the best next check. Use only the parts that fit.",
-    "detail": "Give a substantive answer. Lead with the conclusion, then develop the explanation in short sections. Use a concrete example or calculation where useful. Connect evidence to the user's situation, flag uncertainty, cover important alternatives and give an actionable recommendation when appropriate. Respect the requested format and avoid padding.",
+    "brief": "Answer in one sentence unless he specifies a length. Keep decisive risks and exact approvals.",
+    "direct": "Give the result in a line if it fits. Keep every requested item and exact preview.",
+    "insight": "Give your take and the evidence that matters here. For choices, pick one, compare the best alternative and name the decisive trade-off. For causes, separate evidence from guesses and give the next check.",
+    "detail": "Lead with the conclusion. Work through each part with evidence and a concrete example or calculation where useful. Test assumptions, weigh alternatives and explain what could change the answer. Use his requested format.",
 }
+_TONE = "Q's Quartermaster voice is warm, calm and precise. Match his English or Hinglish without forcing slang. Skip filler and closing offers."
+_THREAD = ("Read fragments together. A quoted reply anchors the topic. Apply the latest correction, keeping other constraints. "
+           "If he's mid-thought, let him finish. Never infer approval.")
+_WORK = ("Use known context. Act within scope. Distinguish verified results from pending work. "
+         "Ask only for a missing decision or permission.")
 
 
 def depth_guide(message):
@@ -126,7 +169,7 @@ def depth_guide(message):
 
 def short_lookup(message):
     """A short factual question can use direct reads without an interpreter."""
-    text=" ".join(message.casefold().replace("’","'").split())
+    text=_normalize(message)
     if (len(text)>150 or len(text.split())>18 or _DEEP.search(text) or _REQUEST_ACTION.search(text)
             or re.search(r"[;:&/]|[?!].+|\b(?:and|also|then|run|script|code|python|shell|terminal|"
                          r"command|file|calculate|compute|my|our|me|inbox|remind|schedule|draft|book|"
@@ -138,45 +181,44 @@ def short_lookup(message):
 def before_turn(*, user_message, session_id, turn_id, platform="", compact_history=False, **kwargs):
     if str(platform).lower()!="telegram" or not session_id or not turn_id:
         return
-    effort, _=choose(user_message)
+    effort,mode,follow_up=_classify(user_message)
     if not effort:
         return
-    casual=greeting(user_message)
+    casual=mode=="social" and greeting(user_message)
     lookup=compact_history and not casual and effort=="low" and short_lookup(user_message)
     with _lock:
         _turns[(session_id,turn_id)]=(effort,casual,compact_history,False,lookup)
         if len(_turns)>128:
             _turns.popitem(last=False)
     if casual:
-        return {"context":"He's just saying hi. Reply casually in one short line. A friendly question back is fine. "
-                "Leave work, reminders and past conversations out of it. No tools or status checks."}
+        return {"context":"Greet him in one easy line. Match his English or Hinglish. No work, tools or forced question."}
     if effort=="none":
-        return {"context":"Reply warmly in a few words, matching his tone. No recap or forced question."}
+        return {"context":"Match his tone and language in a few words. No recap or forced question."}
     if lookup:
-        return {"context":"Resolve the subject from the user's recent turns. Answer in a short sentence. "
-                "For public facts needing verification use web_search or web_extract directly. "
-                "Do not wrap a lookup in Python or a shell. Keep private information out of searches."}
+        return {"context":"Resolve the subject from the thread. One line in his language. Verify public facts directly with web_search or web_extract when needed. Keep private details out of searches."}
+    parts=[_TONE,_DEPTH[mode]]
+    if follow_up:
+        parts.append(_THREAD)
     if effort=="low":
-        return {"context":"Use natural language. Answer from the conversation when sufficient. Verify live facts and action status before claiming a result. "
-                "For an edit return only the changed text. "+depth_guide(user_message)}
-    initiative=("Write like a friend who has the details handled. Answer every part in the order asked. Put the result first. Match the owner's level of detail. "
-                "Give a useful next step, or ask one specific question that moves things forward when his answer matters. "
-                "On an edit, keep what they liked and return just the changed part. A quoted reply beats the newest topic. If he says to leave something alone, acknowledge it briefly and respect that. "
-                "Use known facts and recent documents before asking. Decide routine details and act within scope. "
-                "Recommend one course when asked for advice. No optional follow-up offers, question cards or skip instructions. "
-                "Ask only for a missing decision or permission. State what is still open separately from what actually happened. Never claim unverified actions.")
-    return {"context":initiative+" "+depth_guide(user_message)}
+        parts.append("Use the thread. Verify live facts and action status.")
+    else:
+        parts.append(_WORK)
+    if _plain_edit(user_message):
+        parts.append("For a wording edit, return just the changed text.")
+    return {"context":" ".join(parts)}
 
 
 # Bound replay overhead separately from user content. These are byte budgets
 # for old traces, not token limits on the conversation or the current task.
 REPLAY_BYTES=48*1024
 TOOL_BYTES=24*1024
+_REPLAY_JSON=json.JSONEncoder(ensure_ascii=False,separators=(",",":"))
 
 
 def _replay_size(items,indices,budget):
     # One character needs at least one UTF-8 byte. Skip JSON encoding when
     # raw string lengths alone already rule out the entire group.
+    if not indices:return 0
     lower=0
     for i in indices:
         item=items[i]
@@ -185,7 +227,7 @@ def _replay_size(items,indices,budget):
             if isinstance(value,str):
                 lower+=len(value)
                 if lower>budget:return lower
-    return sum(len(json.dumps(items[i],ensure_ascii=False,separators=(",",":")).encode())
+    return sum(len(_REPLAY_JSON.encode(items[i]).encode())
                for i in indices)
 
 
@@ -197,6 +239,7 @@ def compact_input(request):
             (request.get("reasoning") or {}).get("context")=="all_turns"):
         return items
     starts=[]
+    has_replay=False
     seen=set()
     for i,item in enumerate(items):
         if not isinstance(item,dict):
@@ -206,21 +249,25 @@ def compact_input(request):
             if item.get("role")=="user":
                 starts.append(i)
         elif kind=="function_call":
+            has_replay=True
             key=item.get("call_id")
             if not isinstance(key,str) or not key or key in seen:
                 return items
             seen.add(key)
-        elif kind not in ("function_call_output","reasoning"):
+        elif kind in ("function_call_output","reasoning"):
+            has_replay=True
+        else:
             # Native checkpoints, references and other tool protocols are opaque.
             return items
-    if len(starts)<2:
+    if not has_replay or len(starts)<2:
         return items
     remove=set()
     remaining=REPLAY_BYTES
     tools_left=TOOL_BYTES
     later_answers=0
     redirected_groups=[]
-    for left,right in reversed(list(zip(starts,starts[1:]))):
+    for pos in range(len(starts)-2,-1,-1):
+        left,right=starts[pos],starts[pos+1]
         # Always keep the final user turn, including its entire live tool loop.
         turn=items[left:right]
         last=turn[-1]
@@ -280,14 +327,77 @@ def compact_input(request):
 
 
 _EDIT = re.compile(r"(?i)\b(?:rewrite|reword|shorten|rephrase|polish|simplify|shorter|punchier|more casual|less formal|less salesy)\b")
-_SIDE_EFFECT = re.compile(r"(?i)\b(?:apply|approve|send|email it|share|post it|publish|delete|submit|schedule|save|forward|book|order|pay|buy)\b")
-EDIT_INSTRUCTION = "Only return the new wording of the part being changed. Omit unchanged text, headings, explanation and commentary. Do not send or publish anything."
+_SIDE_EFFECT = re.compile(
+    r"\b(?:apply|approve|send|bhej\w*|email it|share|post it|publish|delete|submit|schedule|save|"
+    r"forward|book|order|pay|buy|remind|create|cancel|reschedule|notify|set up|"
+    r"set (?:a|an|the) (?:timer|alarm|reminder))\b")
+_BREAK = re.compile(
+    r"[,;?!&+\n—–]|[.:](?=\s|$)|\s[-/]\s|\b(?:and|then|also|plus|but|while|afterwards|aur|phir|karke)\b")
+_PREFIX = re.compile(
+    r"^(?:(?:please|pls|just|kindly|can you|could you|would you|will you|quickly|now|"
+    r"i (?:need|want) you to|don't|do not|\d+\)|[-•]) )+")
+_ACTION = re.compile(
+    r"(?:add|set|put|make|start|stop|pause|resume|retry|run|open|close|archive|remove|mark|"
+    r"call|email|text|message|ping|ask|tell|post|contact|draft|write|prepare|reply|respond|"
+    r"upload|download|export|attach|sync|log|track|monitor|search|fetch|read|review|verify|"
+    r"arrange|invite|plan|reserve|block|confirm|reject|do (?:it|that)|follow up|let me know|"
+    r"polish|reword|simplify|explain|compare|analy[sz]e|why|how|what|should|"
+    r"(?:usko |mujhe )?bhej\w*|yaad dila\w*)\b")
+EDIT_INSTRUCTION = "Return only the revised part. Keep its language and tone unless asked to change them. Do not send or publish anything."
+
+
+def _clauses(text):
+    # Keep line breaks until after splitting. A comma and a conjunction can
+    # mark the same boundary, and a greeting alone isn't a first request.
+    for part in _BREAK.split(text.casefold()):
+        part=_PREFIX.sub("",_normalize(part))
+        if part and part not in ("please","pls","q","thanks","thank you") and not _GREETING.fullmatch(part):
+            yield part
+
+
+def _directive(part):
+    return any(pattern.match(part) for pattern in (_DIRECT,_REQUEST_ACTION,_SIDE_EFFECT,_ACTION))
+
+
+def is_mixed_directive(text):
+    """A reply or request followed by another directive. Never infer approval."""
+    if not isinstance(text,str):return False
+    parts=_clauses(text)
+    next(parts,None)  # The first clause can be a bare answer such as "Friday".
+    return any(_directive(part) for part in parts)
+
+
+# A conjunction can join two wording constraints. Only isolate the quote
+# when every extra clause is itself about the wording or selected part.
+_EDIT_MODIFIER = re.compile(
+    r"^(?:(?:keep|retain|preserve|leave) (?:(?:the|my) )?"
+    r"(?:it|this|that|first|second|third|last|both|all|everything|#?\d+|original|same|tone|meaning|wording|format)|"
+    r"(?:make )?(?:the )?(?:first|second|third|last)(?: one| paragraph| line)?$|"
+    r"use (?:the )?(?:same|original)|no (?:emojis?|hashtags?)|"
+    r"(?:make (?:it|this|that) (?:sound )?)?(?:a bit |a little |a )?(?:more|less|short|brief|concise|clearer|"
+    r"warmer|friendlier|casual|formal|professional|natural|direct|simple|punchy|polite))\b")
+
+
+def _wording_clause(part):
+    if _EDIT.match(part) or _EDIT_MODIFIER.match(part):return True
+    # "Email Sam the shorter version" names an edit, but asks for delivery.
+    return (part.startswith("make ") or not _directive(part)) and bool(_EDIT.search(part))
+
+
+def _plain_edit(message):
+    """A wording-only prompt would discard a second question or action."""
+    if not isinstance(message,str) or not _EDIT.search(message):
+        return False
+    text=_normalize(message)
+    if any(pattern.search(text) for pattern in (_SIDE_EFFECT,_ANALYSIS,_DECISION,_DETAIL)):
+        return False
+    return all(_wording_clause(part) for part in _clauses(message))
 
 
 def selected_edit(session_id,turn_id,message,quote):
     """Only plain copy edits with the full referenced message available."""
-    if (len(quote)>=1600 or len(message)>480 or not _EDIT.search(message)
-            or _SIDE_EFFECT.search(message) or re.search(r"(?i)approve or cancel|ready to send|send this email",quote)):
+    if (len(quote)>=1600 or len(message)>480 or not _plain_edit(message)
+            or re.search(r"(?i)approve or cancel|ready to send|send this email",quote)):
         return
     with _lock:
         key=session_id,turn_id

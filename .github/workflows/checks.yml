@@ -23,3 +23,7 @@ jobs:
           .venv/bin/python -B test/jarvis_work_audit.py
           .venv/bin/python -B test/install_check.py
           .venv/bin/python -B deploy/q_portable.py --build Q.zip
+          .venv/bin/python -B test/q_vm_jobs.py
+          .venv/bin/python -B test/q_portable_rollback.py
+          node --test hermes/q-mini/server.test.mjs
+          .venv/bin/python -B test/q_runtime_install.py

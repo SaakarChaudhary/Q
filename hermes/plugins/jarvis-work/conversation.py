@@ -29,6 +29,11 @@ def schema(c):
         chat TEXT, mid TEXT, anchor INTEGER, PRIMARY KEY(chat,mid))""")
     c.execute("""CREATE TABLE IF NOT EXISTS conversation_words(
         chat TEXT, word TEXT, anchor INTEGER, PRIMARY KEY(chat,word,anchor))""")
+    c.execute("""CREATE TABLE IF NOT EXISTS read_receipts(
+        chat TEXT, mid TEXT, anchor INTEGER, app TEXT, resource TEXT, version TEXT,
+        author TEXT, stamp INTEGER, PRIMARY KEY(chat,mid))""")
+    c.execute("CREATE INDEX IF NOT EXISTS read_receipts_topic ON read_receipts(chat,anchor)")
+    c.execute("CREATE INDEX IF NOT EXISTS read_receipts_expiry ON read_receipts(stamp)")
     c.execute("""CREATE TABLE IF NOT EXISTS notice_tasks(
         notice TEXT PRIMARY KEY, task TEXT, revision INTEGER)""")
     c.execute("CREATE INDEX IF NOT EXISTS turns_expiry ON conversation_turns(stamp)")
@@ -63,6 +68,43 @@ def link_output(c,chat,mid,anchor):
             FROM conversation_turns WHERE chat=? AND anchor=?""",(str(mid),chat,int(anchor)))
 
 
+def remember_read(c, chat, mid, anchor, evidence, *, reply=None):
+    """Index a confirmed response by its own Telegram ID. Never cache a live result as current."""
+    if not (str(mid).isdigit() and str(anchor).isdigit() and int(mid)>int(anchor)):
+        return
+    app,resource,version,author=(evidence.get(k,"") for k in ("app","resource","version","author"))
+    if not re.fullmatch(r"[a-z0-9_-]{1,90}",app) or not re.fullmatch(r"[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+",resource):
+        return
+    if not re.fullmatch(r"[0-9a-f]{40}",version) or not re.fullmatch(r"[a-zA-Z0-9_-]{0,64}",author):
+        return
+    now=int(time.time())
+    c.execute("DELETE FROM read_receipts WHERE stamp<?",(now-86400,))
+    if not c.execute("""INSERT OR IGNORE INTO read_receipts VALUES(?,?,?,?,?,?,?,?)""",
+            (chat,str(mid),int(anchor),app,resource,version,author,now)).rowcount:
+        return
+    pointer(c,chat,anchor,None,reply=reply)
+    link_output(c,chat,mid,anchor)
+
+
+def referenced_read(c, chat, anchor, reply=None):
+    """An explicit reply wins. Otherwise require the most recent focused, delivered read."""
+    if not str(anchor).isdigit():
+        return
+    if reply:
+        if not str(reply).isdigit() or int(reply)>=int(anchor) or binding(c,chat,reply):
+            return
+        row=c.execute("SELECT * FROM read_receipts WHERE chat=? AND mid=? AND stamp>=?",
+                      (chat,str(reply),int(time.time())-86400)).fetchone()
+    else:
+        row=c.execute("""SELECT r.* FROM conversation_focus f JOIN read_receipts r
+            ON f.chat=r.chat AND f.anchor=r.anchor
+            WHERE f.chat=? AND f.task IS NULL AND f.anchor<? AND CAST(r.mid AS INTEGER)<?
+            AND r.stamp>=? ORDER BY r.stamp DESC LIMIT 1""",
+            (chat,int(anchor),int(anchor),int(time.time())-1800)).fetchone()
+    if row:
+        return {k:row[k] for k in ("app","resource","version","author")}
+
+
 def binding(c,chat,mid):
     """One Telegram receipt, one owner, one revision. Never guess from a stale reply."""
     if not mid:return None
@@ -90,12 +132,23 @@ def quoted(c,chat,mid):
 
 
 # Retain only hashed topic words. The existing delivery index holds the answer.
-def topic_keys(chat,text):
-    ignored=set(("about again another being check could first follow going here's later please quick "
+_TOPIC_IGNORE=frozenset(("about again another being check could first follow going here's later please quick "
                  "right second share should short shorter something still thanks these thing think "
                  "those today tomorrow update which where would yesterday").split())
-    return list(dict.fromkeys(hashlib.sha256((str(chat)+"\0"+w).encode()).hexdigest()
-                for w in re.findall(r"\b[^\W\d_]{5,35}\b",text.casefold()) if w not in ignored))[:16]
+_TOPIC_WORD=re.compile(r"\b[^\W\d_]{5,35}\b")
+
+
+def topic_keys(chat,text):
+    prefix=str(chat)+"\0"
+    seen=set()
+    keys=[]
+    for match in _TOPIC_WORD.finditer(text.casefold()):
+        word=match[0]
+        if word in _TOPIC_IGNORE or word in seen:continue
+        seen.add(word)
+        keys.append(hashlib.sha256((prefix+word).encode()).hexdigest())
+        if len(keys)==16:break
+    return keys
 
 
 def earlier_output(c,chat,anchor,text):
@@ -137,17 +190,18 @@ def observe(c,chat,mid,reply,text,*,remember_words=True,partial=False):
         "this that what with have send please check from status update about task your would could need want again".split())
     ranked=[]
     for row in c.execute("""SELECT id,title FROM work WHERE chat=? AND origin='q' AND kind IN ('watch','action','reminder')
-                            AND status!='cancelled' ORDER BY changed DESC LIMIT 100""",(chat,)):
+                            AND status!='cancelled' ORDER BY changed DESC LIMIT 100""",(chat,)) if words else ():
         score=len(words.intersection(re.findall(r"[\w-]{4,}",row["title"].casefold())))
         if score:
             ranked.append((score,row["id"]))
     ranked.sort(reverse=True)
     if ranked and (len(ranked)==1 or ranked[0][0]>ranked[1][0]):
         return pointer(c,chat,mid,ranked[0][1])
-    if not ranked and len(text.split())<=32:
+    short_reference=not ranked and len(text.split(None,32))<=32
+    if short_reference:
         prior_mid=earlier_output(c,chat,mid,text)
         if prior_mid:return pointer(c,chat,mid,quoted(c,chat,prior_mid),reply=prior_mid)
-    if not ranked and FOLLOW.search(text) and len(text.split())<=32:
+    if short_reference and FOLLOW.search(text):
         prior=c.execute("""SELECT f.task,coalesce((SELECT CAST(max(CAST(o.mid AS INTEGER)) AS TEXT)
                    FROM conversation_outputs o WHERE o.chat=f.chat AND o.anchor=f.anchor
                    AND CAST(o.mid AS INTEGER)<?),t.reply) FROM conversation_focus f

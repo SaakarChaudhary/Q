@@ -19,6 +19,7 @@ def schema(c):
       PRIMARY KEY(task,rev,slot));
     CREATE TABLE IF NOT EXISTS proposal_delivery(
       approval TEXT PRIMARY KEY, task TEXT, revision INTEGER, message TEXT, state TEXT, changed INTEGER);
+    CREATE INDEX IF NOT EXISTS proposal_by_state ON proposal_delivery(state,changed);
     """)
 
 
@@ -185,29 +186,62 @@ def prepare(w,row,result):
             return
     staged=w.operations.stage(w,FRONT,dict(proposal,task=row["id"]),job=row)
     result["_prepared"]=bool(staged.get("show_exactly"))
+    if not result["_prepared"] and staged.get("id"):
+        # A matching action may belong to another task. This task's own
+        # receipt list alone cannot rule out an earlier dispatch.
+        result.update(state="blocked",temporary=False,signal="existing action",
+                      summary="I found a matching action. I held this request to avoid a duplicate.",
+                      plan=dict(step="ask",blocker="uncertain_write",reason="Existing action needs reconciliation"))
 
 
-def deliver_previews(w,submit):
+def queued_preview(w,row):
+    """Resume the gap between committing a preview and finishing its worker pass."""
+    if row["details"].get("quantity") or not any(
+            a["state"]=="pending" for a in row["details"]["outcome"]["actions"]):
+        return
+    with w.db(readonly=True) as c:
+        pending=c.execute("""SELECT k.kind FROM approvals a
+            JOIN proposal_delivery d ON d.approval=a.id AND d.task=a.task AND d.revision=a.revision
+            JOIN action_kinds k ON k.approval=a.id
+            WHERE a.task=? AND a.revision=? AND a.state='pending' AND a.expires>?
+              AND d.state='queued' AND a.mid IS NULL LIMIT 1""",
+            (row["id"],row["revision"],time.time())).fetchone()
+    if pending:
+        return dict(state="watch",summary="Awaiting approval.",signal="approval",
+                    evidence="Existing preview in the approval queue.",_prepared=True,
+                    plan=dict(step="propose",proposal=dict(action=pending["kind"])))
+
+
+def deliver_previews(w,submit,*,deadline=None):
     now=int(time.time())
     with w.db() as c:
-        c.execute("UPDATE proposal_delivery SET state='unknown' WHERE state='sending' AND changed<?",(now-180,))
+        stale=c.execute("""UPDATE proposal_delivery SET state='unknown' WHERE state='sending'
+                           AND changed<? RETURNING approval""",(now-180,)).fetchall()
+        c.executemany("UPDATE approvals SET state='cancelled' WHERE id=? AND state='pending'",stale)
         rows=c.execute("""SELECT d.approval,a.preview FROM proposal_delivery d
           JOIN approvals a ON a.id=d.approval JOIN work w ON w.id=d.task
           WHERE d.state='queued' AND a.state='pending' AND a.expires>?
           AND w.revision=d.revision AND w.status='waiting' AND w.expires>? LIMIT 5""",(now,now)).fetchall()
+    attempted=False
     for r in rows:
+        # Stop before reserving another send. Never interrupt a claimed attempt.
+        if attempted and deadline is not None and time.monotonic()>=deadline:break
         with w.db() as c:
+            now=int(time.time())
             if not c.execute("""UPDATE proposal_delivery SET state='sending',changed=? WHERE approval=?
                AND state='queued' AND EXISTS (SELECT 1 FROM approvals a JOIN work w ON w.id=a.task
-                 WHERE a.id=approval AND a.state='pending' AND w.revision=a.revision AND w.status='waiting')""",
-                 (now,r["approval"])).rowcount:
+                 WHERE a.id=approval AND a.state='pending' AND a.expires>? AND w.expires>?
+                   AND w.revision=a.revision AND w.status='waiting' AND a.preview=?)""",
+                 (now,r["approval"],now,now,r["preview"])).rowcount:
                 continue
         try:
+            attempted=True
             mid=submit(r["preview"])
         except Exception:
             mid=None
         with w.db() as c:
-            c.execute("UPDATE proposal_delivery SET state=?,message=?,changed=? WHERE approval=?",
-                      ("shown" if mid else "unknown",mid,now,r["approval"]))
+            c.execute("""UPDATE proposal_delivery SET state=?,message=?,changed=?
+                         WHERE approval=? AND state='sending' AND changed=?""",
+                      ("shown" if mid else "unknown",mid,int(time.time()),r["approval"],now))
             if not mid:
                 c.execute("UPDATE approvals SET state='cancelled' WHERE id=? AND state='pending'",(r["approval"],))

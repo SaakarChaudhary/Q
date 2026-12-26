@@ -1,5 +1,5 @@
 """No network. Cross-route and recovery checks use temporary owner stores."""
-from datetime import datetime,timezone
+from datetime import datetime,timezone,timedelta
 import json,shutil,sqlite3,tempfile,time
 from unittest.mock import Mock,patch
 from pathlib import Path
@@ -86,9 +86,11 @@ def exercise(root):
         c.execute("UPDATE deliveries SET status='accepted',receipt='mock-delivery' WHERE task=?",(task,))
     assert call('goal_status',id=task)['status']=='completed'
     print("PASS Deterministic reminders survive repeated delivery ticks without model latency")
-    search=Mock(return_value=dict(success=True,data=dict(web=[{"title":"Example"}])))
+    event={"url":"https://events.example/calendar","title":"Public event calendar","description":"Upcoming public events"}
+    search=Mock(return_value=dict(success=True,data=dict(web=[event])))
     empty='{"success":true,"data":{"web":[]}}'
-    assert json.loads(w.execution.fallback_search(dict(query="public event"),empty,search))["search_fallback"]
+    recovered=json.loads(w.execution.fallback_search(dict(query="public event"),empty,search))
+    assert recovered["search_fallback"] and recovered["data"]["web"]==[dict(event,position=1)]
     for query in ("!yh public event","owner@example.org","token abc123"):
         assert not w.execution.fallback_search(dict(query=query),empty,search)
     assert search.call_count==1
@@ -286,3 +288,153 @@ def structured_mail():
     assert connected.compact(dict(msg,messageText="a"*24001),full_message=True)[0]["truncated"]
     print('PASS Structured and reopened mail agree, and contradictory mail never counts')
 structured_mail()
+
+
+def proactive(root):
+    home=root/".hermes"
+    shutil.copytree(PLUGIN,home/"jarvis-work")
+    (home/".env").write_text("TELEGRAM_HOME_CHANNEL=777\n")
+    w=load("screening_fixture",home/"jarvis-work/work.py")
+    op=w.component("opportunities")
+    now=datetime(2027,1,12,10,tzinfo=op.IST)
+    stamp=int(now.timestamp())
+    day=now.date().isoformat()
+    def event(title,start,end,**kw):
+        def at(minutes):
+            return {"dateTime":(now+timedelta(minutes=minutes)).astimezone(timezone.utc).isoformat()}
+        return dict(summary=title,start=at(start),end=at(end),**kw)
+    def detect(events,items=(),work=(),priorities=()):
+        return op.detect(w,now,[events],items,work,priorities)
+    def kinds(records):
+        return [x["kind"] for x in records.values()]
+
+    review=event("Atlas renewal review",30,90)
+    demo=event("Demo",45,60)
+    blocker=dict(task="a",title="Atlas quotes",state="blocked",changed=stamp-10,decision="Choose a supplier")
+    priority="Atlas renewal"
+    records=detect([review,demo,dict(review,summary=" Atlas  renewal REVIEW ")],
+                   [dict(title="Prepare ticket",id="x",dueDate=day)],
+                   [dict(blocker,title="Quotes")],[priority,"Weekly review"])
+    assert sorted(kinds(records))==["blocked","conflict","deadline","prepare","priority"]
+    conflict=next(r for r in records.values() if r["kind"]=="conflict")
+    assert all(s in conflict["summary"] for s in ("10:45 IST","11:00 IST",priority))
+    assert conflict["expires"]==stamp+3600
+    assert "opening example" in str(records)
+    assert kinds(detect([review],work=[blocker]))==["prepare"]
+    linked=detect([review],work=[blocker],priorities=[priority])
+    assert kinds(linked)==["priority"] and "Choose a supplier" in str(linked)
+    assert linked.keys()==detect([review],work=[dict(blocker,changed=stamp)],priorities=[priority]).keys()
+    assert linked.keys()!=detect([review],work=[dict(blocker,decision="Confirm pricing")],priorities=[priority]).keys()
+    assert "Check progress" in str(detect([review],work=[dict(blocker,state="waiting",due=stamp)]))
+    assert not detect([event("Weekly team review",5,30)],priorities=["Atlas weekly review"])
+    assert not detect([event("Atlasian meeting",5,30)],priorities=["Atlas"])
+    unrelated=detect([event("Beacon supplier review",5,30)],work=[dict(blocker,title="Atlas supplier quotes")],
+                     priorities=["Atlas supplier review"])
+    assert kinds(unrelated)==["blocked"]
+    print("PASS Preparations use relevant open decisions, avoid generic matches and preserve meaningful changes")
+
+    ongoing=event("Planning",-20,25)
+    next_event=event("Catch up",5,30)
+    same_start=event("Another booking",5,30)
+    assert detect([next_event,same_start])==detect([same_start,next_event])
+    noisy=[ongoing,next_event,event("Adjacent",30,45),event("Cancelled interview",9,25,status="cancelled"),
+           event("Free demo",9,15,transparency="transparent"),event("Past",-30,-23),
+           event("Declined",15,25,attendees=[{"self":True,"responseStatus":"declined"}]),
+           dict(summary="Holiday",start=dict(date=day),end=dict(date="2027-01-13")),
+           dict(demo,start=dict(dateTime=day+"T10:55:00")),None,{}]
+    assert kinds(detect(noisy))==["conflict"]
+    original=dict(demo,id="slot",updated="2027-01-12T03:10:00Z")
+    cancelled=dict(id="slot",status="cancelled",updated="2027-01-12T03:20:00Z")
+    assert not detect([cancelled,original])
+    moved=dict(event("Demo",80,110),id="slot",updated="2027-01-12T03:30:00Z")
+    assert detect([moved,original,cancelled])==detect([moved])
+    due=dict(title="Choose venue",id="s",due=day)
+    assert not detect([],[dict(due,completed=True),due])
+    assert not detect([event("Demo token=hidden",30,40),event("Send to name@example.org",40,45)],
+        [dict(title="Very old",due="2026-01-01"),dict(title="Impossible",due="2027-01-00"),
+         dict(title="Finished",due=day,completed=True),dict(title="password=hidden",due=day),None],
+        [dict(blocker,changed=stamp-8*86400),dict(blocker,changed=stamp+60),dict(blocker,expires=stamp),
+         dict(blocker,state="completed"),dict(blocker,state="cancelled")])
+    tasks=[dict(title="First task",raw="📅 "+day),dict(title="Second task",due=day)]
+    assert kinds(detect([],tasks+tasks))==["deadline","deadline"]
+    info=detect([event("Atlas call",10,30)],[dict(title="Atlas terms",due=day)])
+    assert kinds(info)==["prepare"] and "Atlas terms" in str(info) and day in str(info)
+    separate=detect([event("Atlas call",1440,1470)],[dict(title="Atlas terms",due=day)],priorities=["Atlas"])
+    assert sorted(kinds(separate))==["deadline","priority"]
+    late=now.replace(hour=23)
+    early=event("Interview",20*60,21*60)
+    assert not detect([early]) and kinds(op.detect(w,late,[[early]],[],[],[]))==["prepare"]
+    print("PASS Availability, time zones, early starts, private labels and stale or malformed records are handled")
+
+    with patch("time.time",return_value=stamp),w.db() as c:
+        for key,status,chat,expires in [("active","blocked","777",stamp+1200),("done","completed","777",None),
+                                        ("other","blocked","888",None),("expired","blocked","777",stamp)]:
+            c.execute("""INSERT INTO work(id,origin,source,worker,kind,goal,title,status,changed,chat,expires)
+                    VALUES(?,'q',?,'q','watch','Fixture',?,?,?,?,?)""",
+                    (key,key,"Atlas "+key,status,stamp,chat,expires))
+        for body,expires in [(priority,stamp+600),("Demo",stamp-1)]:
+            w.outcomes.save(c,"priority","general",body,"owner",expires)
+    with patch.object(op,"datetime",wraps=datetime) as clock,patch.object(op,"tasks",return_value=tasks) as read_tasks, \
+         patch.object(w.connected,"google",return_value=Mock(accounts=["fixture"])) as google, \
+         patch.object(w.connected,"primary_calendar_window",return_value=dict(events=[review,demo],partial=False)) as read, \
+         patch.object(w.coord,"pg",side_effect=AssertionError) as projection:
+        clock.now.return_value=now
+        when,status,calendars,items,work,priorities=op.agenda_sources(w)
+        google.assert_called_once()
+        read.assert_called_once()
+        read_tasks.assert_called_once()
+        projection.assert_not_called()
+        assert when==now and status==dict(calendar0="ok",tasks="ok",commitments="ok")
+        assert [r["task"] for r in work]==["active"] and list(priorities)==[priority]
+        current=op.detect(w,when,calendars,items,work,priorities)
+        assert next(r for r in current.values() if r["kind"]=="priority")["expires"]==stamp+600
+    with patch("time.time",return_value=stamp):
+        answer=w.continuity.agenda_reply(w,"777","My agenda")
+        assert answer.count("overlaps")==2 and "priority" in answer and "Atlas active" in answer
+        assert all(s not in answer for s in ("Atlas other","Atlas done","Atlas expired"))
+        assert "Atlas" not in w.continuity.agenda_reply(w,"888","My agenda")
+    with patch("time.time",return_value=stamp+601):
+        assert "priority" not in w.continuity.agenda_reply(w,"777","My agenda")
+    with patch("time.time",return_value=stamp+5401):
+        assert "Atlas" not in w.continuity.agenda_reply(w,"777","My agenda")
+    print("PASS Owner-only local commitments, expiring priorities and conflict hints use existing source reads")
+
+    def store(minutes,rows):
+        return op.store(w,now+timedelta(minutes=minutes),status,rows)["untrusted_candidates"]
+    mail={"mail-fixture":dict(kind="reply",summary="Fixture reply")}
+    initial=store(0,{**current,**mail})
+    assert all(r["first_seen"] for r in initial) and initial[0]["kind"]=="reply"
+    assert not any(r["first_seen"] for r in store(1,current))
+    assert "priority" not in [r["kind"] for r in store(12,current)]
+    assert not store(15,{})
+    assert not store(13,current)
+    with w.db() as c:
+        assert list(map(tuple,c.execute("SELECT kind FROM opportunity")))==[("reply",)]
+        assert not c.execute("SELECT 1 FROM deliveries").fetchone()
+        assert not c.execute("SELECT 1 FROM work WHERE kind='reminder'").fetchone()
+    later=now+timedelta(hours=3)
+    replay=op.detect(w,later,[],tasks+[dict(title="First task",due="2027-01-13")],[],[])
+    assert sorted(r["first_seen"] for r in store(180,replay))==[False,False,True]
+    crowded=op.detect(w,later,[[event("Pitch",185,200)]+[event("Booking "+str(i),420,450) for i in range(7)]],[],[],[])
+    brief=op.store(w,later,status,crowded)
+    assert len(brief["untrusted_candidates"])==18 and brief["remaining"]==4
+    assert brief["untrusted_candidates"][0]["kind"]=="prepare"
+    delayed=op.store(w,later,status,crowded,as_of=later+timedelta(minutes=6))
+    assert all(r["kind"]=="conflict" for r in delayed["untrusted_candidates"])
+    print("PASS Replaced and late scans retire stale suggestions, preserve independent mail and dedup across gaps")
+
+    ok=dict(calendar0="ok",tasks="ok")
+    w.continuity.save_agenda(w,later,ok,[noisy],[dict(title="Impossible",due="2027-02-30")],until=later+timedelta(days=2))
+    w.continuity.save_agenda(w,now,dict(calendar0="ok",tasks="ok"),[[review]],tasks)
+    with patch("time.time",return_value=int(later.timestamp())):
+        assert not w.continuity.agenda_reply(w,"777","Anything tomorrow?")
+        assert "Incomplete" in w.continuity.agenda_reply(w,"777","My agenda")
+        with w.db() as c:c.execute("UPDATE agenda_cache SET summary='{'")
+        assert "recent" in w.continuity.agenda_reply(w,"777","My agenda")
+    w.close_db()
+    print("PASS Malformed or superseded snapshots cannot establish availability")
+
+
+with tempfile.TemporaryDirectory() as d,patch.object(Path,"home",return_value=Path(d)), \
+        patch("socket.socket.connect",side_effect=AssertionError),patch("subprocess.Popen",side_effect=AssertionError):
+    proactive(Path(d))

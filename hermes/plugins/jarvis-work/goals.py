@@ -9,6 +9,7 @@ from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
 IST = ZoneInfo("Asia/Kolkata")
+MAX_REVIEW_ATTEMPTS=5
 DETECT = re.compile(
     r"\b(apply(?:\s+to)?|submit|find|source|identify|research|shortlist|collect|verify|reach out to|email|contact)"
     r"\s+(?:at least\s+|another\s+|exactly\s+)?([1-9]\d{0,3})\s+"
@@ -89,7 +90,7 @@ def context(c,task):
     queue=dict(c.execute("SELECT stage,count(*) FROM shortlist WHERE task=? GROUP BY stage",(task,)))
     return dict(queue=queue,started=g["started"],target=g["target"],unit=g["unit"],metric=g["metric"],confirmed=count,
         remaining=max(0,g["target"]-count),items=items,passes=g["passes"],
-        prior_sources=json.loads(g["sources"]),
+        prior_sources=json.loads(g["sources"]),passes_without_confirmation=g["stagnant"],
         obstacle=g["obstacle"])
 
 
@@ -97,6 +98,8 @@ def prompt():
     return """This is one pass of a persistent counted goal. Read details.quantity and its existing items.
 Never count a draft, pending item or employer twice. Try another permitted source immediately if short.
 Decide what to try from prior outcomes, obstacles and remaining time. Pursue outstanding items independently of blocked ones. Preserve eligibility.
+If passes_without_confirmation is rising, identify the missing evidence. Vary the query or use another
+permitted source for that fact. For submitted or uncertain items only check receipts, never resubmit.
 Return additional JSON keys items, sources (list of searched sources), and obstacle (short reason if stuck).
 items is an array of objects with label (canonical employer or unique item), source (direct https URL),
 detail (specific supporting fact or next action), and optionally account and message_id of a genuine
@@ -111,11 +114,15 @@ def text(s,limit):
 
 
 def candidates(w,result):
+    return list(candidate_rows(w,result,150))
+
+
+def candidate_rows(w,result,limit=None):
     rows=result.get("items")
     if not isinstance(rows,list):
-        return []
-    out=[]
-    for x in rows[:150]:
+        return
+    for index,x in enumerate(rows):
+        if limit is not None and index>=limit:break
         if not isinstance(x,dict):
             continue
         label=text(x.get("label"),120)
@@ -129,9 +136,8 @@ def candidates(w,result):
                 source=""
         except ValueError:
             source=""
-        out.append(dict(label=label,source=source,detail=detail,account=text(x.get("account"),180),
-                        message_id=text(x.get("message_id"),150),needs=text(x.get("needs"),60)))
-    return out
+        yield dict(label=label,source=source,detail=detail,account=text(x.get("account"),180),
+                   message_id=text(x.get("message_id"),150),needs=text(x.get("needs"),60))
 
 
 def insert(c,task,item,stage,receipt,now):
@@ -199,9 +205,11 @@ def proof(w,job,result):
             AND current.status IN ('running','waiting')""",(job["id"],))}
     records=[]
     boxes={}
+    receipts={}
     timeout=time.monotonic()+200
-    for item in candidates(w,result):
-        if not item["message_id"] or not item["account"] or time.monotonic()>timeout:
+    for item in candidate_rows(w,result):
+        if time.monotonic()>timeout:break
+        if not item["message_id"] or not item["account"]:
             continue
         try:
             account=item["account"]
@@ -209,10 +217,17 @@ def proof(w,job,result):
             if scoped and (not attempted or attempted["source"]!=item["source"] or attempted["account"]!=account):
                 continue
             if attempted:item=dict(item,label=attempted["label"])
-            if account not in boxes:
-                boxes[account]=w.connected.mailbox(account)
             mid=item["message_id"]
-            receipt=w.campaign.read_receipt(w,*boxes[account],account,mid)
+            key=(account,mid)
+            # Budget distinct messages, not employer matches. Cache failures only
+            # for this pass and recheck each employer against the original evidence.
+            if key not in receipts:
+                if len(receipts)>=150:continue
+                receipts[key]=None
+                if account not in boxes:
+                    boxes[account]=w.connected.mailbox(account)
+                receipts[key]=w.campaign.read_receipt(w,*boxes[account],account,mid)
+            receipt=receipts[key]
             if not receipt:continue
             address,_,when,body=receipt
             sender=address.rpartition("@")[2]
@@ -229,10 +244,24 @@ def proof(w,job,result):
     return records
 
 
+def release_reviews(c,row,now):
+    """A reviewer may exit before recording its results. Keep its siblings' checkpoints."""
+    # Match the backoff in shortlist.review. Unassigned items have already been
+    # released by shortlist.run and must not consume an attempt.
+    lost=c.execute("""UPDATE shortlist SET stage='waiting',claim=NULL,
+        due=?+min(3600,120*(1<<min(attempts,5))),attempts=attempts+1
+        WHERE task=? AND stage='running' AND claim=?""",(now,row["id"],row["claim"])).rowcount
+    # An inaccessible listing is neither a rejection nor evidence of eligibility.
+    exhausted=c.execute("""UPDATE shortlist SET stage='unavailable' WHERE task=? AND stage='waiting'
+                           AND attempts>=?""",(row["id"],MAX_REVIEW_ATTEMPTS)).rowcount
+    return lost,exhausted
+
+
 def progress(c,w,row,result,proofs,now,decision=None):
     decision=decision or {}
     task=row["id"]
     g=get(c,task)
+    interrupted,exhausted=release_reviews(c,row,now)
     before=context(c,task)
     expired=now>=row["expires"]
     count=before["confirmed"]
@@ -282,6 +311,8 @@ def progress(c,w,row,result,proofs,now,decision=None):
             sources.append(s)
     stalled=g["stagnant"]+1 if before["confirmed"]==count else 0
     issue=text(result.get("obstacle"),240)
+    if interrupted and not issue:
+        issue="Some listing checks were interrupted. I kept the completed reviews."
     if result.get("state")=="blocked" and not expired:
         issue=issue or "Source check incomplete"
     if w.SECRET.search(issue):
@@ -304,7 +335,13 @@ def progress(c,w,row,result,proofs,now,decision=None):
         if g["automatic"]:
             due=w.batches.wake(c,row,now,remaining-pending,due,stalled)
             if remaining>pending:
-                due=w.shortlist.next_due(c,task,now,due,result.get("_review_pass"))
+                # A fixed, owner-selected list cannot be replenished. Wait for
+                # its next retry instead of repeatedly running an empty pass.
+                replace=(interrupted or exhausted or result.get("_review_pass")) and not c.execute(
+                    "SELECT 1 FROM displayed_lists WHERE task=?",(task,)).fetchone()
+                due=w.shortlist.next_due(c,task,now,due,replace)
+                if replace and exhausted:
+                    due=min(due,now+1)
     else:
         c.execute("UPDATE approvals SET state='cancelled' WHERE task=? AND state IN ('pending','ready')",(task,))
     label={"applications":"confirmed","sent":"verified in Sent","research":"source-backed"}[g["metric"]]
@@ -317,6 +354,8 @@ def progress(c,w,row,result,proofs,now,decision=None):
     queue=w.shortlist.counts(c,task)
     if queue:
         lines.append(f"{queue.get('waiting',0)} awaiting review · {queue.get('rejected',0)} ruled out")
+        if queue.get("unavailable"):
+            lines.append(f"{queue['unavailable']} unavailable after repeated checks")
     if pending or found:
         lines.append(f"{pending} awaiting confirmation · {found} candidates")
     if held or skipped:
@@ -384,6 +423,60 @@ def progress(c,w,row,result,proofs,now,decision=None):
                      VALUES(?,?,'telegram',?,?,?,?)""",(task,slot,row["chat"],row["revision"],message,now))
 
 
+def sync_mobile(w):
+    """Idempotent import. Mobile observes this ledger, it never runs a second worker."""
+    sessions=w.coord.pg("""SELECT coalesce(json_agg(s),'[]') FROM (
+        SELECT session_id::text sid,status,checkpoint->'goalRequest' request
+        FROM jarvis_work_sessions WHERE checkpoint ? 'goalRequest'
+        AND (status NOT IN ('failed','blocked','completed','cancelled') OR
+          (status='cancelled' AND EXISTS (SELECT 1 FROM jarvis_goal_progress g
+             WHERE g.session=jarvis_work_sessions.session_id::text AND g.state IN ('waiting','running'))))
+        ) s""")
+    if not sessions:return
+    updates=[]
+    owner=w.owner()
+    for session in sessions:
+        sid=session["sid"]
+        with w.db(readonly=True) as c:
+            match=c.execute("SELECT task FROM mobile_goals WHERE session=?",(sid,)).fetchone()
+        if not match:
+            if session["status"]=="cancelled":
+                continue
+            req=session["request"]
+            try:
+                if w.timestamp(req["expires"])<=time.time():
+                    continue
+                args={k:req[k] for k in ("target","metric","unit","expires","minutes")}
+                args.update(title="Goal · "+req["unit"],instructions=req["objective"],source_id="mobile:"+sid)
+                item=w.create("q",args,owner,"mobile:"+sid)
+            except (KeyError,TypeError,ValueError):
+                continue
+            with w.db() as c:
+                c.execute("INSERT OR IGNORE INTO mobile_goals VALUES(?,?)",(sid,item["id"]))
+            task=item["id"]
+        else:
+            task=match["task"]
+        # Mobile only needs counts, not the full ledger, documents and history.
+        with w.db(readonly=True) as c:
+            state=c.execute("""SELECT w.status,w.summary,w.revision,g.target,
+                (SELECT count(*) FROM goal_items WHERE task=w.id AND stage='confirmed') AS confirmed
+                FROM work w JOIN goals g ON g.task=w.id
+                WHERE w.id=? AND w.chat=? AND w.origin='q'""",(task,owner)).fetchone()
+        if not state:continue
+        target,confirmed=state["target"],state["confirmed"]
+        if session["status"]=="cancelled" and state["status"] in ("waiting","running"):
+            state=w.manage("q",owner,"mobile",dict(action="stop",id=task,revision=state["revision"]))
+        updates.append(dict(session=sid,task=task,target=target,confirmed=confirmed,
+                            state=state["status"],summary=state["summary"]))
+    if updates:
+        encoded=json.dumps(updates).encode().hex()
+        w.coord.pg("""INSERT INTO jarvis_goal_progress SELECT * FROM jsonb_populate_recordset(
+            NULL::jarvis_goal_progress,convert_from(decode('"""+encoded+"""','hex'),'UTF8')::jsonb)
+            ON CONFLICT(session) DO UPDATE SET (target,confirmed,state,summary)=
+            (excluded.target,excluded.confirmed,excluded.state,excluded.summary);""")
+
+
+
 def committed(c,task):
     return c.execute("""SELECT count(*) FROM goal_items WHERE task=?
                         AND stage IN ('sending','submitted','uncertain','confirmed')""",(task,)).fetchone()[0]
@@ -424,8 +517,9 @@ def settle(c,w,row,state,ref,now):
     task=attempt["task"]
     g=get(c,task)
     step="uncertain"
-    portal=json.loads(row["payload"])["action"] in ("job_portal","web_form")
-    if state=="held" and portal:
+    action=json.loads(row["payload"])["action"]
+    portal=action in ("job_portal","web_form")
+    if state=="held" and (portal or (action=="email" and not ref and attempt["state"]=="sending")):
         step="review"
     if state=="verified" and ref:
         step="submitted" if g["metric"]=="applications" and not portal else "confirmed"
@@ -435,7 +529,8 @@ def settle(c,w,row,state,ref,now):
     c.execute("UPDATE goal_attempts SET state=? WHERE approval=?",(step,row["id"]))
     c.execute("UPDATE job_cases SET stage=?,receipt=? WHERE id=? AND stage IN ('sending','uncertain')",(step,ref,row["id"]))
     if step=="review":
-        c.execute("UPDATE job_cases SET question='Review the employer portal.' WHERE id=?",(row["id"],))
+        question="Review the employer portal." if portal else "Email not sent. Review before sending."
+        c.execute("UPDATE job_cases SET question=? WHERE id=?",(question,row["id"]))
         c.execute("DELETE FROM job_writes WHERE id=?",(row["id"],))
     c.execute("UPDATE goal_items SET stage=?,receipt=?,updated=? WHERE task=? AND identity=? AND stage IN ('sending','uncertain')",
               (step,receipt,now,task,attempt["identity"]))

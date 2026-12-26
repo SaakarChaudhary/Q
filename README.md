@@ -51,6 +51,12 @@ So I built a Quartermaster of my own. I wanted to hand over a job on Monday, cha
 
 **Take a change of plan in stride.** Reply to Monday’s message on Friday with *“Same brief, but keep it under £150.”* Q revises the original task. Work survives restarts, and when a send times out, Q looks for evidence of delivery before trying again.
 
+**Keep several conversations going.** Q uses Telegram reply IDs, open questions and recently delivered messages to interpret short answers. A temporary reaction shows when Q is working. Reply directly to a message to select a particular thread.
+
+**Build a [Space](hermes/q-mini/README.md).** Ask for a reading list, subscription calendar or another small app. Stateful apps have a save and reopen check. The built-in Reminders view follows chat reminders. You can also move a Space to Trash or restore it.
+
+**Run code.** Choose a temporary Docker workspace for files and previews or a [persistent VM](docs/SERVICES.md) for longer projects. Both require local setup.
+
 ## Connect your tools
 
 Telegram is where you brief Q. Your connections determine what it can look up and act on. Start with a private bot and add the services you actually use.
@@ -77,7 +83,7 @@ mcp_servers:
 
 Run `hermes -p q mcp test composio`, enable the server for Telegram in your profile’s tool settings, then restart the Q gateway. Verify with a read such as *“Which GitHub account is connected?”* If an app is missing, check the session’s enabled toolkits and the account connected under that user ID.
 
-The public preview uses manual session setup. The private build also handles requests such as *“Connect GitHub”* directly in Telegram.
+Once the session is configured, try *“Connect GitHub”* in Telegram. The local action catalog helps Q choose tools. Each connection still requires provider authorization.
 
 [Composio over MCP](https://docs.composio.dev/docs/sessions-via-mcp) · [Hermes MCP configuration](https://hermesagent.com/docs/user-guide/features/mcp)
 
@@ -94,7 +100,7 @@ Hermes can pair with WhatsApp as a linked device through **Baileys**. Q’s task
 2. Select the account mode and restrict access to the intended chats. On your phone, open **WhatsApp → Settings → Linked Devices → Link a Device** and scan the QR code. Run `hermes -p q whatsapp` to open pairing again.
 3. Restart the gateway and run `hermes -p q gateway status` to check the adapter.
 
-Pairing sets up the Hermes messaging channel. Searching past conversations from Telegram, watching for a particular reply and forwarding through Q require additional history and sending bridges. Those bridges are part of the private deployment. Pairing alone does not import your chat archive into Q.
+Pairing connects the channel. The optional [history adapter](hermes/plugins/whatsapp-history) and [sender](hermes/plugins/whatsapp-send) require separate setup. Read the [service notes](docs/SERVICES.md) before enabling them.
 
 [Hermes WhatsApp setup](https://hermesagent.com/docs/user-guide/messaging/whatsapp)
 
@@ -137,7 +143,7 @@ Reminders and local tasks work with the base installation. The fictional sleeper
 
 **Privacy and permissions.** Q stores task history locally in SQLite. Your model provider may receive relevant parts of the conversation. Review [how Q handles your data](docs/ARCHITECTURE.md) and [which actions require approval](SECURITY.md) before connecting accounts.
 
-**Developer preview.** This release includes the Telegram extension and background workers. The private Vault service, mobile app, hosted database and messaging bridges are separate projects. Some sign-ins and online forms still require your input.
+**Developer preview.** This release includes the Telegram extension and background workers. The [optional services](docs/SERVICES.md) include Spaces, Vault, the desktop VM and WhatsApp adapters. The portable installer leaves these services off. Some sign-ins and online forms still require your input.
 
 ## Try it offline
 

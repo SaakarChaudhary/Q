@@ -1,0 +1,421 @@
+import { gzip, gzipSync } from 'node:zlib';
+import { createServer } from 'node:http';
+import { createHash, createPublicKey, randomBytes, verify } from 'node:crypto';
+import {
+  closeSync, constants, fstatSync, mkdirSync, openSync, readFileSync, readdirSync,
+  realpathSync, renameSync, unlinkSync, writeFileSync
+} from 'node:fs';
+import { join } from 'node:path';
+
+const telegramKey = createPublicKey({
+  key: Buffer.from('302a300506032b6570032100' +
+    'e7bf03a2fa4602af4580703d88dda5bb59f32ed8b02a56c187fe7d34caed242d', 'hex'),
+  type: 'spki', format: 'der'
+});
+const origin = process.env.Q_PUBLIC_ORIGIN || 'https://q.example.invalid';
+if (new URL(origin).origin !== origin || !origin.startsWith('https://')) throw Error('Invalid Q_PUBLIC_ORIGIN');
+const reminderId = '00000000000000000000000000000001';
+const reminderScript = readFileSync(new URL('./reminders.js', import.meta.url));
+const reminderStyle = readFileSync(new URL('./reminders.css', import.meta.url));
+const loader = readFileSync(new URL('./loader.css', import.meta.url));
+const shell = readFileSync(new URL('./index.html', import.meta.url));
+const client = readFileSync(new URL('./client.js', import.meta.url));
+const maxState = 64 * 1024;
+const seconds = () => Math.floor(Date.now() / 1000);
+const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+const digest = value => createHash('sha256').update(value).digest('hex');
+
+// The isolated document inherits these directives. Only static assets enter the parent DOM.
+// The child's additional policy removes same-origin script, style and API access.
+const policy = [
+  "default-src 'none'", "script-src 'self' 'unsafe-inline'", "style-src 'self' 'unsafe-inline'",
+  "img-src data:", "font-src data:", "connect-src 'self'", "frame-src blob:",
+  "base-uri 'none'", "form-action 'none'", "frame-ancestors https://web.telegram.org " + origin
+].join('; ');
+
+function proof(raw, bot, owner, key, now) {
+  const fields = new URLSearchParams(raw);
+  const names = [...fields.keys()];
+  if (new Set(names).size !== names.length ||
+      names.some(name => !/^\w+$/.test(name) || /[\r\n]/.test(fields.get(name)))) return;
+  const date = fields.get('auth_date');
+  const signature = fields.get('signature');
+  if (!/^\d{1,12}$/.test(date) || now - Number(date) > 300 || Number(date) > now + 30 ||
+      !/^[\w-]{86}(?:==)?$/.test(signature ?? '')) return;
+  const signed = bot + ':WebAppData\n' + names.filter(k => k !== 'hash' && k !== 'signature')
+    .sort().map(k => k + '=' + fields.get(k)).join('\n');
+  if (!verify(null, Buffer.from(signed), key, Buffer.from(signature, 'base64url'))) return;
+  let user;
+  try { user = JSON.parse(fields.get('user')); } catch { return; }
+  if (!object(user) || user.is_bot || !Number.isSafeInteger(user.id) || String(user.id) !== owner) return;
+  return digest(signed);
+}
+
+function readJSON(path, limit, cache, project) {
+  const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const stat = fstatSync(fd, { bigint: true });
+    if (!stat.isFile() || stat.size > limit) throw Error('Invalid file');
+    // Validate the open descriptor even on hits. Publication replaces files atomically.
+    const stamp = cache && [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(':');
+    const hit = cache?.get(path);
+    if (hit && hit.stamp === stamp) return hit.value;
+    const parsed = JSON.parse(readFileSync(fd, 'utf8'));
+    const value = project ? project(parsed) : parsed;
+    if (cache && value && cache.admit(value)) {
+      cache.delete(path);
+      if (cache.size >= cache.limit) cache.delete(cache.keys().next().value);
+      cache.set(path, { stamp, value });
+    }
+    return value;
+  } finally { closeSync(fd); }
+}
+
+function readApp(dir, id, cache) {
+  try {
+    const app = readJSON(join(dir, id + '.json'), 2 * 1024 * 1024, cache, record => {
+      if (!object(record) || (record.id !== undefined && record.id !== id) ||
+          !Number.isSafeInteger(record.expires) || typeof record.title !== 'string' ||
+          !record.title.trim() || typeof record.html !== 'string') return;
+      const updated = record.updated ?? 0;
+      if (!Number.isSafeInteger(updated) || updated < 0 || updated > 8640000000000) return;
+      return { title: record.title, updated, expires: record.expires, html: cache ? undefined : record.html };
+    });
+    if (!app || app.expires <= seconds()) return;
+    return { id, title: app.title, updated: app.updated, html: app.html };
+  } catch { return; }
+}
+
+function library(dir, cache) {
+  const cards = [];
+  for (const name of readdirSync(dir)) {
+    if (!/^[a-f0-9]{32}\.json$/.test(name)) continue;
+    const app = readApp(dir, name.slice(0, 32), cache);
+    if (app) cards.push({ id: app.id, title: app.title, updated: app.updated });
+  }
+  return cards.sort((a, b) => b.updated - a.updated || a.id.localeCompare(b.id));
+}
+
+function readState(path) {
+  try {
+    const state = readJSON(path, maxState + 128);
+    if (!object(state) || !/^[a-f0-9]{32}$/.test(state.revision) || !object(state.value) ||
+        Buffer.byteLength(JSON.stringify(state.value)) > maxState) throw Error('Invalid state');
+    return { revision: state.revision, value: state.value };
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+    return { revision: null, value: null };
+  }
+}
+
+function replaceState(path, value) {
+  const revision = randomBytes(16).toString('hex');
+  const temp = path + '.' + revision + '.tmp';
+  // Node's permission model blocks fsync(fd), including writeFileSync({flush:true}).
+  // Request synchronous writes when opening the exclusive, same-directory temp file.
+  const flags = constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_SYNC;
+  const fd = openSync(temp, flags, 0o600);
+  try {
+    try { writeFileSync(fd, JSON.stringify({ revision, value })); }
+    finally { closeSync(fd); }
+    renameSync(temp, path);
+    const saved = readState(path);
+    if (saved.revision !== revision || JSON.stringify(saved.value) !== JSON.stringify(value)) {
+      throw Error('State readback failed');
+    }
+    return revision;
+  } catch (error) {
+    try { unlinkSync(temp); } catch {}
+    throw error;
+  }
+}
+
+async function body(req, limit) {
+  const chunks = [];
+  let size = 0;
+  for await (const chunk of req) {
+    size += chunk.length;
+    if (size > limit) return;
+    chunks.push(chunk);
+  }
+  return Buffer.concat(chunks).toString('utf8');
+}
+
+export function miniServer({ bot, owner, appDir, stateDir, key = telegramKey }) {
+  if (![bot, owner].every(id => typeof id === 'string' && /^[1-9]\d*$/.test(id)) ||
+      !appDir || !stateDir) throw Error('Set Q_BOT_ID, Q_OWNER_ID, Q_APP_DIR and Q_STATE_DIR');
+  appDir = realpathSync(appDir);
+  mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+  stateDir = realpathSync(stateDir);
+  if (appDir === stateDir) throw Error('Use separate state and app directories');
+  // Fail before listening if this runtime cannot persist and replace a record.
+  const probe = join(stateDir, '.probe-' + randomBytes(16).toString('hex'));
+  try {
+    replaceState(probe, { test: 1 });
+    replaceState(probe, { test: 2 });
+  } finally {
+    try { unlinkSync(probe); } catch (error) { if (error.code !== 'ENOENT') throw error; }
+  }
+  const metadata = Object.assign(new Map(), { limit: 512, admit: app => app.title.length <= 1024 });
+  const reminders = Object.assign(new Map(), { limit: 1, admit: () => true });
+  const sessions = new Map();
+  const used = new Map();
+
+  return createServer({ requestTimeout: 15000 }, async (req, res) => {
+    res.setHeader('Cache-Control', 'private, no-store');
+    res.setHeader('Content-Security-Policy', policy);
+    res.setHeader('Referrer-Policy', 'no-referrer');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-DNS-Prefetch-Control', 'off');
+    res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
+    res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=(), fullscreen=(), payment=(), display-capture=()');
+    // One recent interaction for private follow-ups. No titles, form values, tokens or screenshots.
+    let interaction;
+    function send(status, data, type = 'application/json') {
+      if (interaction) {
+        const record = { ...interaction, at: seconds(), status };
+        try {
+          const latest = join(stateDir, '.last-interaction');
+          const temp = latest + '.' + randomBytes(10).toString('hex');
+          writeFileSync(temp, JSON.stringify(record), { flag: 'wx', mode: 0o600 });
+          try { renameSync(temp, latest); } catch { unlinkSync(temp); }
+        } catch { /* Diagnostics must never change a save result. */ }
+      }
+      res.statusCode = status;
+      if (data === undefined) return res.end();
+      res.setHeader('Content-Type', type + '; charset=utf-8');
+      const bytes = type === 'application/json' ? Buffer.from(JSON.stringify(data)) : data;
+      if (bytes.length < 1024 || type !== 'application/json') return res.end(bytes);
+      res.setHeader('Vary', 'Accept-Encoding');
+      if (!acceptsGzip(req)) return res.end(bytes);
+      gzip(bytes, { level: 4 }, (error, compressed) => {
+        if (error || compressed.length >= bytes.length) return res.end(bytes);
+        res.setHeader('Content-Encoding', 'gzip');
+        res.end(compressed);
+      });
+    }
+    try {
+      if (req.method === 'GET') {
+        const asset = /^\/q-app\/(spaces|[a-f0-9]{32})$/.test(req.url) ? page : assets.get(req.url);
+        if (asset) {
+          res.setHeader('Vary', 'Accept-Encoding');
+          if (asset !== page) {
+            res.setHeader('Cache-Control', 'private, no-cache');
+            res.setHeader('ETag', asset.tag);
+            if (req.headers['if-none-match'] === asset.tag) return send(304);
+          }
+          if (!acceptsGzip(req)) return send(200, asset.bytes, asset.type);
+          res.setHeader('Content-Encoding', 'gzip');
+          return send(200, asset.compressed, asset.type);
+        }
+        return send(404);
+      }
+      if (req.method !== 'POST' || req.headers.origin !== origin ||
+          req.headers['x-q-spaces'] !== '1' ||
+          (req.headers['sec-fetch-site'] && req.headers['sec-fetch-site'] !== 'same-origin')) return send(403);
+
+      const now = seconds();
+      for (const cache of [used, sessions]) {
+        for (const [id, until] of cache) if (until <= now) cache.delete(id);
+      }
+      if (req.url === '/q-app/session') {
+        const raw = await body(req, 16384);
+        const launch = raw && proof(raw, bot, owner, key, seconds());
+        if (!launch || used.has(launch)) return send(403);
+        used.set(launch, seconds() + 332);
+        const token = randomBytes(32).toString('base64url');
+        sessions.set(digest(token), seconds() + 3600);
+        return send(200, { token });
+      }
+      const auth = /^Bearer ([\w-]{43})$/.exec(req.headers.authorization || '');
+      const until = auth && sessions.get(digest(auth[1]));
+      if (!until || until <= seconds()) return send(403);
+      // Only the authenticated, trusted library can request reminder records.
+      // Do not hand them to generated HTML or accept writes through QState.
+      if (req.url === '/q-app/reminders') {
+        if (!readApp(appDir, reminderId, metadata)) return send(404);
+        try {
+          const { snapshot, tag } = readJSON(join(appDir, '.reminders'), 2 * 1024 * 1024, reminders,
+            snapshot => ({ snapshot, tag: digest(JSON.stringify(snapshot)) }));
+          if (!Array.isArray(snapshot.items)) return send(503);
+          res.setHeader('X-Q-Snapshot', tag);
+          if (req.headers['x-q-snapshot'] === tag) return send(204);
+          return send(200, snapshot);
+        } catch { return send(503); }
+      }
+      if (req.url === '/q-app/library') return send(200, library(appDir, metadata));
+      const match = /^\/q-app\/(open|state)\/([a-f0-9]{32})$/.exec(req.url);
+      if (!match) return send(404);
+      const [, action, id] = match;
+      interaction = { id, action };
+      let input;
+      if (action === 'state') {
+        const raw = await body(req, maxState + 128);
+        if (raw === undefined) return send(413);
+        try { input = JSON.parse(raw); } catch { return send(400); }
+        if (!object(input) || !object(input.value)) return send(400);
+        if (Buffer.byteLength(JSON.stringify(input.value)) > maxState) return send(413);
+      }
+      if (until <= seconds()) return send(403);
+      const app = readApp(appDir, id, action === 'state' ? metadata : undefined);
+      if (!app) return send(404);
+      if (id===reminderId) return action==='open'
+        ? send(200,{id,title:'Reminders',native:'reminders'}) : send(403);
+      // Single listener, no await between compare and atomic same-directory rename.
+      const path = join(stateDir, id + '.json');
+      const state = readState(path);
+      if (action === 'open') return send(200, { ...app, ...state });
+      if (state.revision !== input.revision) return send(409);
+      return send(200, { revision: replaceState(path, input.value) });
+    } catch { send(500); }
+  });
+}
+
+if (import.meta.main) {
+  const { Q_BOT_ID: bot, Q_OWNER_ID: owner, Q_APP_DIR: appDir, Q_STATE_DIR: stateDir } = process.env;
+  const server = miniServer({ bot, owner, appDir, stateDir });
+  if (!process.argv.includes('--check-storage')) server.listen(18786, '127.0.0.1');
+}
+
+const css = `
+:root {
+  color-scheme: dark;
+  --ink: #f5f5f5;
+  --muted: #a7a7a7;
+  --accent: #f5f5f5;
+  --line: #323232;
+  --surface: #191919;
+  background: #0b0b0b;
+  color: var(--ink);
+  font: 100%/1.45 -apple-system, system-ui, sans-serif;
+  -webkit-text-size-adjust: 100%;
+}
+* { box-sizing: border-box }
+[hidden] { display: none }
+body {
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  height: 100vh;
+  height: min(100dvh, var(--viewport, 100dvh));
+  padding: max(env(safe-area-inset-top, 0px), var(--top, 0px))
+           max(env(safe-area-inset-right, 0px), var(--right, 0px))
+           max(env(safe-area-inset-bottom, 0px), var(--bottom, 0px))
+           max(env(safe-area-inset-left, 0px), var(--left, 0px));
+}
+svg { flex: none; stroke: currentColor; stroke-linecap: round; stroke-linejoin: round; stroke-width: 2; fill: none }
+button {
+  background: transparent;
+  color: var(--accent);
+  border: 0;
+  border-radius: 12px;
+  display: inline-flex;
+  justify-content: center;
+  align-items: center;
+  min-height: 44px;
+  min-width: 44px;
+  padding: 0;
+  font: inherit;
+  cursor: pointer;
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+}
+button:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px }
+button:disabled { color: var(--muted); cursor: wait }
+button:active { background: var(--accent); color: #101010 }
+main {
+  width: min(100%, 40rem);
+  margin-inline: auto;
+  padding: 0 24px 24px;
+  overflow: auto;
+}
+.heading, header, li { display: flex; align-items: center; gap: 16px }
+.heading { justify-content: space-between; margin: 32px 0 24px }
+h1, h2 { margin: 0 }
+h1 { display: flex; align-items: baseline; gap: 8px; font-size: 2rem; font-weight: 650; letter-spacing: -.045em; line-height: 1.2 }
+.mark { font: normal 1.18em/1 Georgia, 'Times New Roman', serif; color: var(--accent) }
+#refresh { margin-right: -8px; color: var(--muted) }
+#refresh:active { color: #101010 }
+ul { list-style: none; margin: 0; padding: 0; background: var(--surface); border-radius: 16px }
+li { position: relative; padding: 16px 48px 16px 16px; min-height: 72px }
+li + li::before { content: ''; position: absolute; top: 0; inset-inline: 60px 0; height: 1px; background: var(--line) }
+.icon { color: var(--accent); stroke-width: 1.5 }
+li div { min-width: 0 }
+h2 { font-size: 1.0625rem; font-weight: 500; letter-spacing: -.02em; line-height: 1.3; overflow-wrap: anywhere }
+time { display: block; color: var(--muted); font-size: .8125rem; margin-top: 4px }
+time:empty { display: none }
+li button { position: absolute; inset: 0; width: 100%; height: 100%; justify-content: flex-end; padding-right: 16px; color: var(--muted) }
+li button:active { background: #ffffff0d; color: var(--accent) }
+@media (hover: hover) {
+  button:enabled:hover:not(:active) { color: var(--accent) }
+  li button:hover:not(:active) { background: #ffffff08 }
+}
+@media (max-width: 420px) {
+  main { padding-inline: 16px }
+  .heading { margin: 24px 0 16px }
+  li { gap: 12px }
+  li + li::before { left: 56px }
+}
+header { flex: none; min-height: 44px; padding-inline: 8px }
+#back { gap: 4px; padding-right: 8px }
+#title { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap }
+p {
+  margin: 0 auto;
+  padding: 12px 24px;
+  max-width: 24rem;
+  overflow: auto;
+  color: var(--muted);
+  text-align: center;
+  font-size: .9375rem;
+  white-space: pre-line;
+}
+p:empty { display: none }
+body:not(:has(iframe)) p { margin-block: auto }
+.empty::first-line { color: var(--ink); font-size: 1.25rem; font-weight: 600; line-height: 2 }
+body:not(:has(iframe)) p.q-loader {margin:auto;padding:0;font-size:0}
+iframe { flex: 1; min-height: 0; width: 100%; border: 0; background: #0b0b0b }
+
+:root {--glass:rgba(55,55,55,.62);--rim:#ffffff2b;--shine:#ffffff38;--base:#0b0b0b}
+body {background:var(--base)}
+#back,#refresh {
+  background:var(--surface);border:1px solid var(--rim);border-radius:100px;
+  box-shadow:inset 0 1px 0 var(--shine),0 3px 12px #00000014;color:var(--ink)}
+#back {padding:0 14px 0 9px;font-size:1rem}
+#refresh {margin:0}
+header {padding:6px 12px}
+.heading {position:sticky;top:0;z-index:1;padding:10px 0;margin-block:12px;
+  background:linear-gradient(var(--base) 72%,transparent)}
+@media(min-width:760px){
+ main{width:min(100%,980px);padding:0 40px 40px}
+ ul{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));column-gap:24px}
+ li.vault{grid-column:1/-1}
+ li:nth-child(3)::before{left:60px}
+ .heading{margin-block:24px 16px}}
+@media(prefers-color-scheme:light){
+ :root{color-scheme:light;--ink:#161616;--muted:#5c5c5c;--accent:#191919;
+ --line:#d9d9d9;--surface:#fff;--base:#f2f2f2;--glass:#ffffffba;--rim:#0001;--shine:white;background:var(--base)}
+ li button:hover:not(:active){background:#00000006}
+ iframe{background:var(--base)}}
+@supports ((backdrop-filter:blur(1px)) or (-webkit-backdrop-filter:blur(1px))){
+ #refresh,#back{background:var(--glass);backdrop-filter:blur(22px) saturate(165%);-webkit-backdrop-filter:blur(22px) saturate(165%)}}
+@media(prefers-reduced-transparency:reduce),(prefers-contrast:more){
+ #refresh,#back{background:var(--surface);backdrop-filter:none;-webkit-backdrop-filter:none;box-shadow:none;border-color:currentColor}}
+`;
+
+function acceptsGzip(req) {
+  return req.headers['accept-encoding']?.split(',').some(entry =>
+    /^\s*gzip\s*(?:;\s*q=(?:1(?:\.0*)?|0\.\d*[1-9]\d*))?\s*$/i.test(entry));
+}
+
+// Built once per process. Only generic scripts and styles may be revalidated.
+function asset(bytes, type) {
+  return { bytes, type, compressed: gzipSync(bytes), tag: 'W/"' + digest(bytes) + '"' };
+}
+const page = asset(shell, 'text/html');
+const assets = new Map([
+  ['/q-app/client.js', asset(client, 'text/javascript')],
+  ['/q-app/client.css', asset(Buffer.from(css), 'text/css')],
+  ['/q-app/loader.css', asset(loader, 'text/css')],
+  ['/q-app/reminders.js', asset(reminderScript, 'text/javascript')],
+  ['/q-app/reminders.css', asset(reminderStyle, 'text/css')]
+]);

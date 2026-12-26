@@ -4,22 +4,26 @@ from datetime import datetime, timedelta
 import hashlib
 import re
 import sqlite3
+import json
+from pathlib import Path
 
-INBOX = "q-inbox"
+INBOX = "921c6ff81309"
+_host_file=Path(__file__).with_name('.q-host.json')
+_host=json.loads(_host_file.read_text()) if _host_file.is_file() else {}
+INBOX=_host.get("inbox_job",INBOX)
+if not re.fullmatch("[a-f0-9]{12}",INBOX):raise ValueError("Invalid inbox job")
+
 VOICE = (
-    "Write like you're texting someone you know. Use plain words and contractions. "
-    "Start with the answer or the one thing that changed. Say why it matters to the owner, "
-    "then give your take or the next step. If a real choice is open, ask one short, specific "
-    "question he can answer in a few words. If it's settled, stop there. "
-    "Skip checklists of what you inspected, routine caveats, generic offers and bot instructions. "
-    "Keep necessary warnings, material uncertainty, exact approvals and requested detail."
+    "Use Q’s Quartermaster voice. Text like a teammate. Match his English or Hinglish. Use contractions and short sentences. "
+    "Avoid em dashes, canned praise, process logs and closing offers. Lead with what changed. "
+    "Add advice only when useful. Ask one specific question only for a real decision. "
+    "Keep requested detail, uncertainty, warnings, quotes and exact approvals."
 )
 SCHEDULED = ("## How to message the owner\n\n" + VOICE +
-    " Keep a routine update to one or two short sentences. For a scheduled briefing, keep the "
-    "requested coverage and group related stories into short paragraphs. Lead with the most "
-    "useful news. Don't repeat an unchanged warning, an unanswered question or a reminder "
-    "he dismissed. Only bring it back if the facts, deadline or consequences materially change "
-    "or he asked for another reminder. Preserve the job's silence rule.")
+    " One or two short sentences for routine news. Group related briefing items without losing coverage. "
+    "Attribute sensitive reports to the speaker. Never infer kinship from a group, greeting or reply. "
+    "Repeat a warning, open question or dismissed reminder only on request or a material change "
+    "in facts, deadline or impact. Preserve the job's silence rule.")
 
 
 def archive_checks(folder):
@@ -121,6 +125,65 @@ def filter_alerts(folder, run, body):
         return '\n\n'.join(keep) or '[SILENT]'
 
 
+_KINSHIP = re.compile(
+    r"(?i)\b(?P<source>(?:a|your) family member)(?= (?:says|reports|said|reported|wrote|shared)\b)|"
+    r"(?P<family>(?<=\bwith )your family)\b|"
+    r"(?<!\bnot )(?<!\bisn't )(?<!\bisn’t )\b(?P<whose>your|aap(?:ka|ki|ke)|tumhar[aei]|ter[aei]) +"
+    r"(?P<role>grandfather|grandmother|grandpa|grandma|father|mother|dad|mom|mum|"
+    r"brother|sister|uncle|aunt(?:y|ie)?|cousin|son|daughter|husband|wife|partner|"
+    r"parents?|grandparents?|papa|mummy|maa|bhai|behen|didi|dadaji|dadiji|nanaji|naniji)\b"
+)
+_HEALTH = re.compile(
+    r"(?i)\b(?:hospitals?|hospitali[sz]\w*|illness|surgery|medical|diagnosis|bleed\w*|dementia|"
+    r"injur\w*|unwell|emergency|died|passed away|intensive care|icu|stroke|heart attack|"
+    r"cancer|critical condition|funeral|death|fell ill|is sick|was admitted|tabiyat|bimaar|beemar)\b")
+# Leave source language intact, including inner apostrophes and quoted punctuation.
+_VERBATIM = re.compile(
+    r"""(?m)^[ \t]*>.*$|https?://\S+|`[^`]*`|"[^"]*"|“[^”]*”|"""
+    r"""(?<!\w)'(?:[^']|(?<=\w)'(?=\w))*'(?!\w)|‘[\s\S]*?’(?!\w)""")
+
+
+def cautious_attribution(body):
+    """Neutralize inferred kinship without changing who said what or whom to contact."""
+    if not _HEALTH.search(body) or not _KINSHIP.search(body):
+        return body
+    # Match only the narrator's words. Equal-length masks keep the original
+    # offsets even when a quotation spans paragraphs. A blank line resets
+    # the follow-up check before the next independent alert.
+    visible = _VERBATIM.sub(lambda m: "_" * len(m[0]), body)
+    out = []
+    start = last = 0
+    previous_guarded = False
+    for sentence in re.split(r"""(?<=[.!?])(?=[ \t])|(?<=[.!?]["'”’])(?=[ \t])|(?<=\n)""", body):
+        end = start + len(sentence)
+        sensitive = _HEALTH.search(sentence)
+        guarded = False
+        if sensitive or previous_guarded:
+            first = end - len(sentence.lstrip(" \t\n-*•"))
+            for match in _KINSHIP.finditer(visible, start, end):
+                initial = match.start() == first
+                if match["family"]:
+                    # Never silently redirect a check to the sender.
+                    replacement = "the family"
+                elif not sensitive:
+                    continue
+                elif match["source"]:
+                    if not initial:
+                        continue  # A named speaker may be reporting someone else's words.
+                    replacement = "The sender"
+                elif match["whose"].lower() == "your":
+                    replacement = ("According to the message, " if initial else "") + "the " + match["role"]
+                else:
+                    replacement = ("Message ke mutabik, " if initial else "") + match["role"]
+                out.extend((body[last:match.start()], replacement))
+                last = match.end()
+                guarded = True
+        previous_guarded = guarded and sensitive
+        start = end
+    out.append(body[last:])
+    return "".join(out)
+
+
 def transform(*, response_text, platform='', **kwargs):
     if platform!='cron' or not isinstance(response_text,str):
         return
@@ -132,7 +195,8 @@ def transform(*, response_text, platform='', **kwargs):
         try:
             filtered = filter_alerts(home/'cron',run,response_text)
         except (sqlite3.Error,OSError,ValueError):
-            return  # A missing receipt must never hide a new alert.
+            filtered = response_text  # Missing receipts must never hide new alerts.
+        filtered = cautious_attribution(filtered)
         if filtered!=response_text:
             return filtered
 
@@ -140,4 +204,65 @@ def transform(*, response_text, platform='', **kwargs):
 def schedule(job, prompt):
     """Apply to existing private reports idempotently, keeping each job's own scope."""
     prompt=re.split(r"(?m)^## How to message [^\n]+$",prompt,maxsplit=1)[0].rstrip()
+    if job=="67eeab518256":
+        prompt=prompt.replace("Aim for two or three distinct stories per publication. Put the headline on one line, what happened on the next, and why it matters on the next.",
+                              "Give each publication one short sentence on its strongest story and why it matters. Combine overlaps.")
+    if job=="81c4c2cf4553":
+        prompt=prompt.replace("Then short emoji-led sections for:", "Use a few short lines in ordinary language for:")
     return prompt+"\n\n"+SCHEDULED
+
+
+# Acknowledge delegated work without echoing sensitive material or promising a result.
+_REQUEST = re.compile(
+    r"^(?:(?:hey\s+)?q[ ,]+)?(?:(?:please|pls|plz|just|now|also|go ahead and|"
+    r"(?:can|could|would|will) you|i (?:need|want)(?: you)? to|let['’]?s)\s+)*"
+    r"(?P<verb>look (?:up|into|for)|check|search|research|compare|find|verify|review|read|"
+    r"analyse|analyze|summari[sz]e|pull|fetch|get|investigate|show|scan|"
+    r"build|make|create|write|draft|prepare|design|redesign|edit|rewrite|convert|generate|"
+    r"send|reply|forward|email|schedule|book|organize|plan|run|test|update|fix|deploy|"
+    r"connect|set up|install|change|add|move|cancel|delete|export|upload|download)\b", re.I)
+_QUIET = re.compile(
+    r"\b(?:silently|quietly|without (?:any )?(?:updates?|acknowledg\w*)|no (?:updates?|preamble|acknowledg\w*)|"
+    r"(?:just|only) (?:the )?(?:answer|result|output|code|final|text)|(?:json|answer|code|output) only|"
+    r"don['’]?t (?:reply|respond|message|acknowledge|send updates?)|do not (?:reply|respond|message|acknowledge))\b", re.I)
+
+
+def acknowledgement(text):
+    if not isinstance(text,str) or _QUIET.search(text):
+        return
+    msg=text.strip()
+    match=_REQUEST.match(msg)
+    if not match and re.search(r"(?i)\b(?:check|search|compare|find|build|bana|dhundh|dekh|draft) (?:kar|karo|do|de|lo|karna)\b",msg):
+        return "Haan, dekh raha hoon."
+    if not match or not msg[match.end():].strip(' .?!') or re.match(
+            r"(?i)^(?:me )?(?:a )?(?:joke|fun fact|high five|break|second|minute)[ .!?]*$",
+            msg[match.end():].strip()):
+        return
+    verb=match['verb'].lower()
+    if verb in ('get','show') and not re.search(r'\b(my|me|the latest|today|all)\b',msg,re.I):
+        return
+    if re.search(r"(?i)\b(?:bhai|yaar|karo|kar do|kar de|karke|mujhe|mera|meri)\b",msg):
+        return "Haan, dekh raha hoon."
+    if verb in ('build','create','make','design','redesign','prepare','generate'):
+        return "Okay, I’m working on it."
+    if verb in ('write','draft','rewrite','edit'):
+        return "I’m drafting that now."
+    if verb=='compare':
+        return "I’m comparing them now."
+    if verb in ('check','verify','find','research','search','review','scan','look into','look up','look for','fetch','investigate'):
+        return "I’m checking that now."
+    return "Okay, I’m on it."
+
+
+def natural_reply(text):
+    """Clean conversational separators only. Preserve literal data and verbatim previews."""
+    if not isinstance(text,str) or not re.search(r'—|\s–\s',text):
+        return text
+    if re.search(r'(?im)^(?:\s*[{\[>]|.*\b(?:approve|approval|preview|verbatim|exact text|subject:|MEDIA:))',text):
+        return text
+    parts=re.split(r'(```[\s\S]*?(?:```|\Z)|`[^`\n]*`|“[^”]*”|"[^"\n]*"|https?://\S+|\[[^\]]*\]\([^)]*\))',text)
+    for i in range(0,len(parts),2):
+        parts[i]=re.sub(r'(?<=[^\s\d])(?:[ \t]*—[ \t]*|[ \t]+–[ \t]+)(?=[^\s\d])',
+            lambda m: ' ' if m.string[m.start()-1] in '.!?,:' else
+                ('. ' if m.string[m.end()].isupper() else ', '),parts[i])
+    return ''.join(parts)

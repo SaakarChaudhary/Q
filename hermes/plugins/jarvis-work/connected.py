@@ -4,6 +4,8 @@ import re
 import json
 import runpy
 from functools import cache
+from contextlib import contextmanager
+from contextvars import ContextVar
 import urllib.parse
 import urllib.request
 from datetime import datetime
@@ -15,33 +17,94 @@ def _google_class():
     return runpy.run_path(str(Path(__file__).with_name("google_super.py")))["GoogleSuper"]
 
 
+_screening = ContextVar("google_screening_session", default=None)
+
+
+@contextmanager
+def screening_reads():
+    """Reuse account discovery only inside one read-only scheduled pass."""
+    token = _screening.set({})
+    try:
+        yield
+    finally:
+        _screening.reset(token)
+
+
 def google():
-    return _google_class()()
+    scope = _screening.get()
+    if scope is None:
+        return _google_class()()
+    if "client" not in scope:
+        scope["client"] = _google_class()(cache_profiles=True)
+    return scope["client"]
+
+
+def _calendar_page(data):
+    if not isinstance(data, dict):
+        raise ValueError("Malformed calendar page")
+    page = data.get("event", data.get("event_data", data))
+    if not isinstance(page, dict) or not isinstance(page.get("items"), list):
+        raise ValueError("Missing calendar items")
+    for event in page["items"]:
+        if (not isinstance(event, dict) or not isinstance(event.get("id"), str)
+                or not event["id"].strip()):
+            raise ValueError("Malformed calendar event")
+    # A wrapped response can carry pagination alongside the event data.
+    token = page.get("nextPageToken")
+    outer = data.get("nextPageToken")
+    if token is None:
+        token = outer
+    if token is not None and (not isinstance(token, str) or not token.strip()):
+        raise ValueError("Malformed calendar page token")
+    if outer is not None and outer != token:
+        raise ValueError("Malformed calendar page token")
+    incomplete = any(p.get("partial") or p.get("truncated") for p in (data, page))
+    return page["items"], token, incomplete
+
+
+def primary_calendar_window(client, acct, window):
+    """Read this active connection's primary calendar, without selecting by address."""
+    start,end=window
+    x,y=map(datetime.fromisoformat,window)
+    if not x.tzinfo or not y.tzinfo or not 0<(y-x).total_seconds()<=31*86400:
+        raise ValueError("Use a window up to 31 days with timezone offsets")
+    events, seen_ids, seen_tokens = [], set(), set()
+    partial = False
+    page = {}
+    for _ in range(5):
+        data=client.run(acct,"EVENTS_LIST",calendarId="primary",timeMin=start,timeMax=end,
+                 singleEvents=True,orderBy="startTime",maxResults=15,
+                 fields="items(id,summary,start,end,location,status,updated),nextPageToken",**page)
+        items, token, incomplete = _calendar_page(data)
+        partial = partial or incomplete
+        for event in items:
+            if event["id"] in seen_ids:
+                partial = True
+                continue
+            seen_ids.add(event["id"])
+            events.append(event)
+        if token is None:
+            return {"events": events, "partial": partial}
+        if token in seen_tokens:
+            break
+        seen_tokens.add(token)
+        page = {"pageToken": token}
+    return {"events":events,"partial":True}
 
 
 def calendar_on(client,acct,account,event_id,changes=None,*,create=False,window=None):
+    if (create or changes) and getattr(client, "_profile_cache", None) is not None:
+        raise ValueError("Screening connections are read-only")
     cal=client.run(acct,"GET_CALENDAR",calendar_id="primary")
-    if cal.get("calendar_data",cal).get("id","").casefold()!=account.strip().casefold():
+    calendar = cal.get("calendar_data", cal)
+    identity = calendar.get("id") if isinstance(calendar, dict) else None
+    if not isinstance(identity, str) or identity.casefold() != account.strip().casefold():
         raise ValueError("Calendar identity mismatch")
     def run(slug,**args):
         data=client.run(acct,slug,**args)
         return data.get("event",data.get("event_data",data))
     if window:
-        start,end=window
-        x,y=map(datetime.fromisoformat,window)
-        if not x.tzinfo or not y.tzinfo or not 0<(y-x).total_seconds()<=31*86400:
-            raise ValueError("Use a window up to 31 days with timezone offsets")
-        events=[]
-        page={}
-        for _ in range(5):
-            data=run("EVENTS_LIST",calendarId="primary",timeMin=start,timeMax=end,
-                     singleEvents=True,orderBy="startTime",maxResults=15,
-                     fields="items(id,summary,start,end,location,status,updated),nextPageToken",**page)
-            events.extend(data["items"])
-            if not data.get("nextPageToken"):
-                return {"events":events,"partial":False}
-            page={"pageToken":data["nextPageToken"]}
-        return {"events":events,"partial":True}
+        return primary_calendar_window(client, acct, window)
     if not event_id:
         return True
     if not re.fullmatch(r"[a-zA-Z0-9_]{4,180}",event_id):
@@ -57,7 +120,7 @@ def calendar_on(client,acct,account,event_id,changes=None,*,create=False,window=
 
 
 def google_calendar(account,event_id,changes=None,*,create=False,window=None):
-    client,acct=mailbox(account)
+    client, acct = _write_mailbox(account) if create or changes else mailbox(account)
     address=client.address(acct) if account==acct and "@" not in account else account
     return calendar_on(client,acct,address,event_id,changes,create=create,window=window)
 
@@ -88,6 +151,15 @@ def mailbox(account):
     return client,client.select(account)
 
 
+def _write_mailbox(account):
+    """Keep both discovery and identity verification fresh even during screening."""
+    token = _screening.set(None)
+    try:
+        return mailbox(account)
+    finally:
+        _screening.reset(token)
+
+
 def preview_address(account):
     """A provider ID is a selector, never the address shown for approval."""
     if not isinstance(account,str) or "@" in account:
@@ -97,15 +169,23 @@ def preview_address(account):
 
 
 def compact(data,full_message=False):
+    # Formatting also serves ID-less previews and runs standalone in the workbench.
+    if not isinstance(data, dict):
+        raise ValueError("Malformed mail response")
     keys=["labelIds","messageId","messageTimestamp","threadId","sender","subject","to","messageText"]
     rows=data.get("messages",[data])
-    if not rows or data.get("nextPageToken"):
+    if (not isinstance(rows, list) or not rows or data.get("nextPageToken") is not None
+            or data.get("partial") or data.get("truncated")):
         raise ValueError("Incomplete thread")
-    def files(part):
-        if part.get("filename") and part.get("body",{}).get("attachmentId"):
-            yield [part["filename"],part.get("mimeType"),part["body"].get("size")]
+    if any(not isinstance(row, dict) for row in rows):
+        raise ValueError("Malformed mail message")
+    def files(part,attachments):
+        # Visit the entire tree so malformed trailing parts still fail.
+        if part.get("filename") and part.get("body",{}).get("attachmentId") and len(attachments)<20:
+            attachments.append([part["filename"],part.get("mimeType"),part["body"].get("size")])
         for child in part.get("parts") or []:
-            yield from files(child)
+            files(child,attachments)
+        return attachments
     def snippet(m):
         preview=m.get("preview")
         if isinstance(preview,dict):preview=preview.get("body")
@@ -113,7 +193,18 @@ def compact(data,full_message=False):
     limit=24000 if full_message else 1400
     return [dict({k:(m.get(k) or "")[:limit if k=="messageText" else 1400] for k in keys},
                  truncated=len(m.get("messageText") or "")>limit,preview=snippet(m),
-                 attachments=list(files(m.get("payload") or {}))[:20]) for m in rows[-5:]]
+                 attachments=files(m.get("payload") or {},[])) for m in rows[-5:]]
+
+
+def _mail_rows(rows):
+    """Only provider reads require message identities, including exported results."""
+    if not isinstance(rows, list) or not rows:
+        raise ValueError("Incomplete mail read")
+    for row in rows:
+        if (not isinstance(row, dict) or not isinstance(row.get("messageId"), str)
+                or not row["messageId"].strip()):
+            raise ValueError("Malformed mail message")
+    return rows
 
 
 def read(mail,acct,ident,thread=True):
@@ -121,18 +212,22 @@ def read(mail,acct,ident,thread=True):
     slug="GOOGLESUPER_FETCH_MESSAGE_BY_THREAD_ID" if thread else "GOOGLESUPER_FETCH_MESSAGE_BY_MESSAGE_ID"
     args={"thread_id" if thread else "message_id":ident,"user_id":"me"}
     result=mail.multi(slug,[(acct,args)],save=True)
-    item=result["results"][0]["response"]
-    if not item.get("successful"):
+    results = result.get("results") if isinstance(result, dict) else None
+    if not isinstance(results, list) or len(results) != 1 or not isinstance(results[0], dict):
+        raise ValueError("Incomplete mail read")
+    item = results[0].get("response")
+    if not isinstance(item, dict) or item.get("successful") is not True or item.get("error"):
         raise ValueError("Mail read unavailable")
     if "data" in item:
-        return compact(item["data"],full_message=not thread)
-    path=result["remote_file_info"]["file_path"]
-    if not re.fullmatch(r"/mnt/files/mex/[A-Za-z0-9_.-]+\.json",path):
+        return _mail_rows(compact(item["data"],full_message=not thread))
+    info = result.get("remote_file_info")
+    path = info.get("file_path") if isinstance(info, dict) else None
+    if not isinstance(path, str) or not re.fullmatch(r"/mnt/files/mex/[A-Za-z0-9_.-]+\.json",path):
         raise ValueError("Unexpected export path")
     code=("import json\n"+inspect.getsource(compact)+f"\nwith open({path!r}) as f: data=json.load(f)['results'][0]['response']['data']\n"
           +f"print(json.dumps(compact(data,full_message={not thread})))")
     out=mail.call("COMPOSIO_REMOTE_WORKBENCH",dict(code_to_execute=code,session_id=mail.session))
-    return json.loads(out["data"]["stdout"])
+    return _mail_rows(json.loads(out["data"]["stdout"]))
 
 
 def sensitive_notice(message):
@@ -203,7 +298,7 @@ def send(a,*,pdf=None):
     args=dict(user_id="me",recipient_email=a["to"],subject=a["subject"],
               body=a["body"],is_html=False,include_signature=False)
     try:
-        mail,acct=mailbox(a["account"])
+        mail,acct=_write_mailbox(a["account"])
         if pdf is not None:
             args["attachment"]=upload_pdf(mail,a["cv_pdf"]["name"],pdf)
     except OSError as exc:

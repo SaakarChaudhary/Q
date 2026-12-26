@@ -181,6 +181,74 @@ def exercise(tmp):
             assert not w.campaign.responses(w)[0]
         assert {x["kind"] for x in call("job_status")["reply_signals"]}=={"acknowledgement","rejection","interview","screening"}
         print("PASS No duplicate reply notices, excluded unrelated senders and verification messages")
+        finish=now[0]+30
+        pages=[]
+        late=dict(messages[2],messageId="later",messageTimestamp=datetime.fromtimestamp(finish+1,timezone.utc).isoformat())
+        def inbox(acct,action,**opts):
+            assert action=="FETCH_EMAILS" and opts["max_results"]==50 and not opts["include_payload"]
+            n=int(opts.get("page_token","0"))
+            pages.append((n,opts["query"]))
+            if n<5:
+                return dict(messages=[dict(messages[-1],messageId=f"noise-{n}-{i}") for i in range(50)],
+                            **{("nextPageToken" if n%2 else "next_page_token"):str(n+1)})
+            return dict(messages=[dict(messages[2],messageId="deep",sender="jobs@hr.alpha.example"),
+                                  late,
+                                  dict(messages[2],messageId="sent",labelIds=["SENT"]),
+                                  dict(messages[2],messageId="similar",sender="jobs@notalpha.example")])
+        now[0]=finish
+        with patch.object(w.connected,"mailbox",return_value=(mail,"fixture")),patch.object(
+                w.campaign,"urlsplit",wraps=w.campaign.urlsplit) as parse:
+            mail.run.side_effect=inbox
+            assert w.campaign.responses(w)==({},"partial")
+            assert len(pages)==5 and parse.call_count==2
+            w.close_db()
+            now[0]+=3700
+            with w.db() as c:
+                assert c.execute("SELECT stamp FROM job_scans").fetchone()[0]==finish-30
+            events,coverage=w.campaign.responses(w)
+            assert coverage=="ok" and list(events)==[w.key(args["account"],"deep")]
+            assert [n for n,q in pages]==list(range(6)) and len({q for n,q in pages})==1
+            assert f"before:{finish+1} " in pages[0][1]
+            with w.db() as c:
+                assert c.execute("SELECT stamp FROM job_scans").fetchone()[0]==finish
+                assert not c.execute("SELECT 1 FROM job_scan_pages").fetchone()
+            mail.run.side_effect=None
+            mail.run.return_value=dict(messages=[late])
+            assert list(w.campaign.responses(w)[0])==[w.key(args["account"],"later")]
+            assert "page_token" not in mail.run.call_args.kwargs
+            now[0]+=10
+            mail.run.side_effect=[dict(messages=[],nextPageToken=str(i)) for i in range(5)]
+            assert w.campaign.responses(w)==({},"partial")
+            query=mail.run.call_args.kwargs["query"]
+            for error in (TimeoutError,ValueError):
+                mail.run.side_effect=error
+                try:w.campaign.responses(w)
+                except error:pass
+                else:raise AssertionError("Failed page marked complete")
+                assert mail.run.call_args.kwargs["page_token"]=="4"
+            now[0]+=10
+            mail.run.side_effect=None
+            mail.run.return_value=dict(messages=[],nextPageToken="loop")
+            assert w.campaign.responses(w)==({},"partial")
+            retry=mail.run.call_args_list[-2].kwargs
+            assert retry["query"]==query and "page_token" not in retry
+            with w.db() as c:
+                assert c.execute("SELECT stamp FROM job_scans").fetchone()[0]==now[0]-20
+            # Another scanner finishes this window before the older page returns.
+            def concurrent(*args,**kwargs):
+                assert f"before:{now[0]+1}" in kwargs['query'], "Loop excluded recent arrivals"
+                mail.run.side_effect=None
+                mail.run.return_value=dict(messages=[])
+                assert w.campaign.responses(w)==({},"ok")
+                return dict(messages=[],nextPageToken="stale")
+            mail.run.side_effect=concurrent
+            assert w.campaign.responses(w)==({},"partial")
+            with w.db() as c:
+                assert c.execute("SELECT stamp FROM job_scans").fetchone()[0]==now[0]
+                assert not c.execute("SELECT 1 FROM job_scan_pages").fetchone()
+        print("PASS Transient errors retain progress, expired and repeated tokens restart safely, stale scans cannot rewind")
+        assert send.call_count==2
+        print("PASS 250 unrelated messages, restart, fixed bounds, domain indexing and next-window delivery")
         res=call("job_profile",daily=True,target=2)
         consent(res)
         settings=call("job_status")["profile"]

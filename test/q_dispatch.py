@@ -1,0 +1,528 @@
+"""Network-free integration tests through the private Telegram gateway entry point."""
+import asyncio
+from datetime import datetime, timedelta
+import json
+from pathlib import Path
+import shutil
+import tempfile
+import threading
+import time
+from types import SimpleNamespace as Obj
+import unittest
+from unittest.mock import AsyncMock, patch
+
+from jarvis_work_audit import load, PLUGIN
+
+
+class Gateway(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        root = Path(directory.name)
+        self.enterContext(patch.object(Path, 'home', return_value=root))
+        self.enterContext(patch('socket.socket.connect', side_effect=AssertionError("network")))
+        self.enterContext(patch('subprocess.Popen', side_effect=AssertionError("external process")))
+        self.home = root / '.hermes'
+        self.profile = self.home / 'profiles/q'
+        (self.profile / 'state').mkdir(parents=True)
+        (self.profile / 'config.yaml').touch()
+        (self.home / '.env').write_text('TELEGRAM_HOME_CHANNEL=777\n')
+        shutil.copytree(PLUGIN, self.home / 'jarvis-work')
+        self.plugin = load('gateway_fixture', PLUGIN / '__init__.py')
+        self.work = self.plugin.work
+        self.addCleanup(self.work.close_db)
+        self.apps = self.plugin.app_connections()
+        self.apps.DIRECTORY.write_text(json.dumps({'github':'github', 'linear':'linear'}))
+        self.telegram = Obj(send=AsyncMock(side_effect=self.deliver),_set_reaction=AsyncMock())
+        self.gateway = Obj(_delivery_adapter_for=lambda source:self.telegram,
+                           _is_user_authorized_for_source=lambda *a,**k:True)
+        self.answers = []
+        self.reads = []
+
+    def deliver(self,chat,content,reply_to=None,**kwargs):
+        self.assertEqual(chat,'777')
+        self.answers.append((reply_to,content))
+        return Obj(success=True,message_id=str(int(reply_to)+1))
+
+    def event(self,mid,text,reply=None,**extra):
+        source=Obj(platform=Obj(value='telegram'),chat_type='dm',chat_id='777',user_id='777',
+                   profile='q',is_bot=False)
+        return Obj(source=source,internal=False,message_id=str(mid),text=text,
+                   reply_to_message_id=str(reply) if reply else None,reply_to_text="",
+                   reply_to_is_own_message=bool(reply),**extra)
+
+    async def ask(self,*a,**k):
+        return await self.plugin.dispatch_turn(self.event(*a,**k),self.gateway)
+
+    async def test_proactive_delivery_precedes_stale_chat(self):
+        recent="One invitation needs a time.\n\nA second request needs clarification."
+        path=self.profile / 'state/rich_sent_index.json'
+        data={'777:40':dict(t="Older release window",ts=time.time()-600),
+              '777:41':dict(t=recent,ts=time.time()),'888:41':dict(t='Other chat',ts=time.time())}
+        path.write_text(json.dumps(data))
+        await self.ask(42,"Got it for both")
+        self.telegram._set_reaction.assert_awaited_once_with('777','42','👍')
+        self.assertFalse(self.answers)
+        event=self.event(43,"What about the second one?")
+        self.plugin.incoming(event,self.gateway)
+        self.assertFalse(getattr(event,'_q_recall',False))
+        with patch.object(self.plugin,'identity',return_value=('q','777','43')):
+            context=self.plugin.before_turn(platform='telegram',user_message=event.text,session_id='s',turn_id='t')['context']
+        self.assertIn('second request needs clarification',context)
+        self.assertNotIn('Older release window',context)
+        self.assertNotIn('Other chat',context)
+
+    async def test_interrupted_two_part_notification(self):
+        data={'777:80':dict(t='First alert.\n\nSecond alert.',ts=time.time()-200),
+              '777:83':dict(t='Other discussion.',ts=time.time())}
+        with patch.object(self.plugin,'sent',return_value=data):
+            lookup=lambda:self.plugin.delivery_reference('777',84,'the 2 reminders you sent me')
+            self.assertEqual(lookup()[0],'80')
+            data['777:82']=dict(t='Another one.\n\nAnother two.',ts=time.time())
+            self.assertIsNone(lookup())
+
+    async def test_two_concurrent_threads(self):
+        path=self.profile / 'state/rich_sent_index.json'
+        question="I couldn't find the contact in WhatsApp. Which chat did he send it in?"
+        data={'777:71':dict(t=question,ts=time.time()-5),
+              '777:73':dict(t='Understood, the reminders.',ts=time.time())}
+        path.write_text(json.dumps(data))
+        for mid,text in [(72,'personal'),(74,'personally')]:
+            if mid==74:
+                data["777:72"]=data.pop("777:71")
+                path.write_text(json.dumps(data))
+            event=self.event(mid,text)
+            self.assertIsNone(self.plugin.incoming(event,self.gateway))
+            self.assertFalse(getattr(event,'_q_recall',False))
+            with patch.object(self.plugin,'identity',return_value=('q','777',str(mid))):
+                context=self.plugin.before_turn(platform='telegram',user_message=text,session_id='s',turn_id=str(mid))['context']
+            self.assertIn('Which chat did he send it in?',context)
+            self.assertNotIn('the reminders.',context)
+            self.assertIn('one-to-one',context)
+            self.plugin._delivery_refs.clear()  # alternate ordering, independent run
+        self.assertFalse(self.plugin.delivery_reference('777',70,'personal'))
+        self.assertFalse(self.plugin.delivery_reference('777',74,'yes'))
+        self.assertFalse(self.plugin.delivery_reference('777',74,'personal reminders'))
+
+    async def test_general_interleaving(self):
+        for question,answer in [
+            ('Which export format, CSV or PDF?', 'PDF'),
+            ('Which colour, ochre or indigo?', 'Indigo please'),
+            ('When should the session start?', '7:30 pm'),
+            ('Which exhibition should I look up?', 'The history of textiles in South Asia'),
+            ('Which city?', 'São Paulo'),
+            ('Which environment?', 'staging'),
+            ('What title should I use?', 'हिंदी साहित्य'),
+        ]:
+            with self.subTest(answer=answer):
+                data={'777:90':dict(t=question,ts=time.time()),
+                      '777:91':dict(t='Another task finished.',ts=time.time()),
+                      '777:93':dict(t='Later reply?',ts=time.time())}
+                with patch.object(self.plugin,'sent',return_value=data):
+                    match=self.plugin.delivery_reference('777',92,answer)
+                    self.assertTrue(match)
+                    self.assertEqual(match[0],'90')
+
+    async def test_competing_questions_and_queued_turns(self):
+        data={'777:201':dict(t='Which export format, PDF or SVG?',ts=time.time()),
+              '777:203':dict(t='Which city for the forecast?',ts=time.time())}
+        with patch.object(self.plugin,'sent',return_value=data):
+            self.plugin.incoming(self.event(202,'Find a forecast'),self.gateway)
+            def route(mid,text):
+                self.plugin.incoming(self.event(mid,text),self.gateway)
+                with patch.object(self.plugin,'identity',return_value=('q','777',str(mid))):
+                    return self.plugin.before_turn(platform='telegram',user_message=text,session_id='s',turn_id=str(mid))['context']
+            answer=route(204,'SVG')
+            self.assertIn('export format',answer)
+            self.assertNotIn('city for',answer)
+            answer=route(205,'Tokyo')
+            self.assertIn('city for',answer)
+            self.assertNotIn('export format',answer)
+            data['777:206']=dict(t='Which version of the brochure?',ts=time.time())
+            data['777:207']=dict(t='Which version of the poster?',ts=time.time())
+            answer=route(208,'the blue one')
+            self.assertIn('brochure',answer)
+            self.assertIn('poster',answer)
+            self.assertIn('ask',answer)
+            self.assertIsNone(self.plugin.delivery_reference('777',208,'delete it'))
+
+    async def test_three_threads_in_every_order(self):
+        from itertools import permutations
+        pairs=[("Export as PDF or CSV?", "CSV"),("Meet in Lisbon or Paris?", "Paris"),("Use cedar or oak?", "oak")]
+        for asks in permutations(pairs):
+            for answers in permutations(pairs):
+                self.plugin._delivery_refs.clear()
+                data={f'777:{i}':dict(t=q,ts=time.time()) for i,(q,_) in enumerate(asks,1)}
+                with patch.object(self.plugin,'sent',return_value=data):
+                    for i,(q,a) in enumerate(answers,4):
+                        self.plugin.incoming(self.event(i,a),self.gateway)
+                        with patch.object(self.plugin,'identity',return_value=('q','777',str(i))):
+                            ctx=self.plugin.before_turn(platform='telegram',user_message=a,session_id='s',turn_id=str(i))['context']
+                        self.assertIn(q,ctx)
+                        for other,_ in pairs:
+                            if other!=q:self.assertNotIn(other,ctx)
+
+    async def test_lists_with_different_lengths(self):
+        data={'777:300':dict(t='Options:\n1. North\n2. South\n3. West',ts=time.time()),
+              '777:301':dict(t='Finished a different job.',ts=time.time())}
+        with patch.object(self.plugin,'sent',return_value=data):
+            self.assertEqual(self.plugin.delivery_reference('777',302,'the three options you sent me')[0],'300')
+
+    async def test_delivery_reference_boundaries(self):
+        for body,age in [('An old update',4000),('Password: example',1),('Approve or cancel',1)]:
+            with patch.object(self.plugin,'sent',return_value={'777:50':dict(t=body,ts=time.time()-age)}):
+                self.assertFalse(self.plugin.delivery_reference('777',51,'What about both?'))
+        with patch.object(self.plugin,'sent',return_value={'777:50':dict(t='Two updates',ts=time.time())}):
+            self.assertFalse(self.plugin.delivery_reference('777',53,'What about both?'))
+            self.assertFalse(self.plugin.delivery_reference('777',51,'Compare both engines'))
+            self.plugin.incoming(self.event(51,'What about both?',reply=48),self.gateway)
+            self.assertNotIn(('777','51'),self.plugin._delivery_refs)
+
+    async def test_private_spaces(self):
+        for name in ('spaces','Open my Spaces','Show me my spaces!'):
+            decision=self.plugin.incoming(self.event(911,name),self.gateway)
+            self.assertEqual(decision.get('_quick'),'spaces')
+        self.assertNotEqual((self.plugin.incoming(self.event(912,'Build a space for gym tracking'),self.gateway) or {}).get('_quick'),'spaces')
+        event=self.event(913,'Open Spaces')
+        event.source.chat_type='group'
+        self.assertEqual(self.plugin.incoming(event,self.gateway)['action'],'skip')
+
+    async def test_slow_task_ack_is_interim_only(self):
+        self.telegram._set_reaction.return_value=False
+        self.plugin.ACK_DELAY=.01
+        original_send=self.telegram.send
+        request="Build me a space to track my reading"
+        await self.ask(801,request)
+        await asyncio.sleep(.06)
+        self.assertEqual(self.answers,[('801','Okay, I’m working on it.')])
+        self.assertTrue(original_send.await_args.kwargs['metadata']['_interim_send'])
+        self.assertIn('801',self.telegram._q_reply_clocks)
+        await self.telegram.send('777','Ready',reply_to='801')
+        self.assertNotIn('801',self.telegram._q_reply_clocks)
+        self.assertFalse(self.telegram._q_ack_tasks)
+
+    async def test_fast_task_and_progress_cancel_ack(self):
+        self.plugin.ACK_DELAY=.04
+        for mid in (803,805):
+            await self.ask(mid,'Find current laptop prices online')
+            await self.telegram.send('777','Existing reply',reply_to=str(mid),
+                                     metadata={'_interim_send':mid==805})
+        await asyncio.sleep(.07)
+        self.assertEqual(len(self.answers),2)
+        self.assertFalse(self.telegram._q_ack_tasks)
+
+    async def test_working_reactions_follow_out_of_order_replies(self):
+        self.plugin.ACK_DELAY=.01
+        react=self.telegram._set_reaction
+        react.return_value=True
+        for mid,text in [(8001,'A reset was announced. Check his X'),(8002,'Draft my summary')]:
+            await self.ask(mid,text)
+        await asyncio.sleep(.05)
+        self.assertEqual(self.answers,[])
+        self.assertEqual([c.args for c in react.await_args_list],
+                         [('777','8001','👀'),('777','8002','✍')])
+        first=self.telegram._q_reactions['8001']['task']
+        second=self.telegram._q_reactions['8002']['task']
+        await self.telegram.send('777','Checking',reply_to='8001',metadata={'_interim_send':True})
+        await self.telegram.send('777','Other',reply_to='8099')
+        await self.telegram.send('777','Draft ready',reply_to='8002')
+        await asyncio.wait_for(second,.5)
+        self.assertFalse(first.done())
+        await self.telegram.send('777','Here it is',reply_to='8001')
+        await asyncio.wait_for(first,.5)
+        self.assertEqual([c.args for c in react.await_args_list[2:]],
+                         [('777','8002',[]),('777','8001',[])])
+        self.assertFalse(self.telegram._q_reactions)
+
+    async def test_late_reaction_and_cancel(self):
+        self.telegram.on_processing_complete=original=AsyncMock()
+        started=asyncio.Event()
+        finish=asyncio.Event()
+        async def slow(chat,mid,emoji):
+            if emoji:
+                started.set()
+                await finish.wait()
+            return True
+        self.telegram._set_reaction.side_effect=slow
+        ev=self.event(8051,'Compare these two itineraries')
+        await self.plugin.dispatch_turn(ev,self.gateway)
+        await asyncio.wait_for(started.wait(),.5)
+        job=self.telegram._q_reactions['8051']['task']
+        await self.telegram.on_processing_complete(ev,'cancelled')
+        finish.set()
+        await asyncio.wait_for(job,.5)
+        self.assertEqual([c.args[2] for c in self.telegram._set_reaction.await_args_list],['🤔',[]])
+        original.assert_not_awaited()
+        ev.source.chat_id='888'
+        await self.telegram.on_processing_complete(ev,'success')
+        original.assert_awaited_once()
+        self.assertFalse(self.telegram._q_ack_tasks)
+
+    async def test_private_reaction_boundaries(self):
+        for mid,text,raw in [(8061,'Check this quietly',None),(8062,'/stop',None),
+                             (8063,'Check a message',Obj(forward_origin=True))]:
+            await self.ask(mid,text,raw_message=raw)
+        self.assertFalse(self.telegram._q_reactions)
+        self.assertEqual(self.plugin.working_emoji('Build me a calendar'),'👍')
+        self.assertEqual(self.plugin.working_emoji('Hi Q can you summerise the outlook'),'✍')
+
+    async def test_voice_and_quiet_requests(self):
+        voice=self.work.voice
+        for msg in ('Hey','Okay', 'Can you check this silently?', 'Do not send anything',
+                    'Write a draft, no updates', 'What is a compiler?', '/stop'):
+            self.assertFalse(voice.acknowledgement(msg))
+        self.assertEqual(voice.acknowledgement('Could you please check my calendar?'),'I’m checking that now.')
+        self.assertEqual(voice.acknowledgement('Meri calendar check kar do'),'Haan, dekh raha hoon.')
+        self.assertEqual(voice.natural_reply('Yes—I found it.'),'Yes. I found it.')
+        for msg in ('3–5 PM','“Yes—I found it.”','`a—b`','https://example.org/a—b','Preview: hello—world'):
+            self.assertEqual(voice.natural_reply(msg),msg)
+        with patch.object(self.plugin,'identity',return_value=('q','777','808')):
+            self.assertEqual(self.plugin.reply_voice(platform='telegram',response_text='Done — I checked.'),'Done. I checked.')
+            self.plugin._literal_turns['777','808']=True
+            self.assertIsNone(self.plugin.reply_voice(platform='telegram',response_text='Done — I checked.'))
+
+    def space_fixture(self,status=500):
+        folder=self.profile/'spaces'
+        folder.mkdir(exist_ok=True)
+        key='c'*32
+        (folder/(key+'.json')).write_text(json.dumps(dict(id=key,title='Example Space',updated=1,
+                                                   version='v1',html='<main>Test</main>')))
+        meta=self.profile/'space-state'
+        meta.mkdir(exist_ok=True)
+        (meta/'.last-interaction').write_text(json.dumps(dict(id=key,action='state',at=int(time.time()),status=status)))
+        return key
+
+    async def test_space_screenshot_and_retry(self):
+        key=self.space_fixture()
+        for mid,text,extra in [(1101,'',dict(media_types=['image/png'])),(1102,'This didnt work',{}),
+                                (1103,'Fix it...',{}),(1104,'',dict(media_urls=['local.png']))]:
+            self.assertIsNone(await self.ask(mid,text,**extra))
+            self.plugin.identity=lambda:('q','777',str(mid))
+            content=text or [dict(type='image',data='synthetic')]
+            result=self.plugin.before_turn(platform='telegram',user_message=content,session_id='s',turn_id=str(mid))
+            self.assertIn('q_spaces diagnose',result['context'])
+            self.assertIn(key,result['context'])
+            self.assertNotIn('synthetic.png',result['context'])
+        await self.ask(1105,'Describe this picture',media_types=['image/png'])
+        self.assertFalse(self.plugin.space_context('777','1105'))
+        self.assertFalse(self.plugin.space_context('999','1104'))
+        await self.ask(1106,'My email failed')
+        self.assertFalse(self.plugin.space_context('777','1106'))
+        await self.ask(1107,'',media_types=['image/png'],raw_message=Obj(forward_origin=True))
+        self.assertFalse(self.plugin.space_context('777','1107'))
+        with patch('time.time',return_value=time.time()+1300):
+            self.assertIsNone(self.work.component('spaces').recent_interaction(self.work))
+
+    async def test_local_space_followup(self):
+        self.space_fixture(200)
+        self.assertIn('Example Space',self.plugin.last_space_answer('Did my Space changes save?'))
+        self.assertIn('Example Space',self.plugin.last_space_answer('Which Space was I just using?'))
+        for other in ('Did it save?', 'Did my Space save and share it?', 'What changed in GitHub?', 'Which Space did I just open?'):
+            self.assertIsNone(self.plugin.last_space_answer(other))
+        self.space_fixture(500)
+        self.assertIsNone(self.plugin.last_space_answer('Did my Space save?'))
+        with patch('time.time',return_value=time.time()+1300):
+            self.assertIsNone(self.plugin.last_space_answer('Which Space was I just using?'))
+
+    async def test_space_removal(self):
+        key=self.space_fixture(200)
+        state=self.profile/'space-state'/(key+'.json')
+        state.write_text('{"value":{"demo":1}}')
+        item=self.profile/'spaces'/(key+'.json')
+        await self.ask(1161,'remove Example Space',media_types=['image/png'])
+        self.assertTrue(item.exists())
+        await self.ask(1162,'remove Example Space')
+        self.assertFalse(item.exists())
+        self.assertIn('Trash',self.answers[-1][1])
+        await self.ask(1163,'list deleted spaces')
+        self.assertIn('Example Space',self.answers[-1][1])
+        await self.ask(1164,'restore Example Space')
+        self.assertTrue(item.exists())
+        self.assertEqual(json.loads(state.read_text())['value'],{'demo':1})
+        await self.ask(1162,'remove Example Space')
+        self.assertTrue(item.exists())
+        with self.work.db() as c:
+            c.execute('CREATE TABLE space_launches(chat TEXT,mid TEXT,space TEXT,version TEXT)')
+            c.execute('INSERT INTO space_launches VALUES(?,?,?,?)',('777','1000',key,'v1'))
+        await self.ask(1166,'delete it',reply='1000')
+        self.assertFalse(item.exists())
+        await self.ask(1167,'restore the space called Example Space')
+        self.assertTrue(item.exists())
+        await self.ask(1165,'remove Vault')
+        self.assertIn('protected',self.answers[-1][1])
+
+    async def test_live_reminder_link(self):
+        w=self.work
+        folder=self.profile/'spaces'
+        key=w.space_links.REMINDERS
+        snapshot=lambda:json.loads((folder/'.reminders').read_text())['items']
+        now=int(time.time())
+        with patch('time.time',return_value=now):
+            for _ in range(2):
+                self.assertTrue(w.continuity.direct(w,'777','801','Remind me in five minutes to check the itinerary'))
+        self.assertEqual(len(snapshot()),1)
+        first=snapshot()[0]
+        self.assertEqual(first['status'],'waiting')
+        self.assertEqual(first['title'],'check the itinerary')
+        self.assertTrue((folder/(key+'.json')).exists())
+        self.assertEqual(w.space_links.connect(w,'777')['id'],key)
+        with w.db() as c:
+            c.execute("INSERT INTO work(id,origin,source,worker,kind,goal,title,due,status,chat,changed) VALUES('foreign','q','x','q','reminder','x','other',?,'waiting','888',?)",(now+600,now))
+        self.assertEqual(len(snapshot()),1)
+        with patch('time.time',return_value=now+301):
+            for _ in range(2):w.continuity.reminders(w)
+        self.assertEqual(snapshot()[0]['status'],'queued')
+        with w.db() as c:
+            rows=c.execute('SELECT rowid FROM deliveries WHERE task=?',(first['id'],)).fetchall()
+        self.assertEqual(len(rows),1)
+        w.record_delivery(dict(seq=rows[0][0],channel='telegram'),'accepted','test')
+        self.assertEqual(snapshot()[0]['status'],'delivered')
+        self.assertEqual(snapshot()[0]['due'],first['due'])
+        w.continuity.save_reminders(w,'777','901',[(now+900,'call home')])
+        self.assertTrue(w.continuity.direct(w,'777','902','Cancel my last reminder'))
+        self.assertIn('cancelled',[x['status'] for x in snapshot()])
+        await self.ask(903,'delete Reminders')
+        self.assertFalse((folder/(key+'.json')).exists())
+        w.continuity.save_reminders(w,'777','904',[(now+1500,'check calendar')])
+        self.assertFalse((folder/(key+'.json')).exists())
+        await self.ask(905,'restore Reminders')
+        self.assertIn('check calendar',[x['title'] for x in snapshot()])
+
+    async def test_next_step_context(self):
+        self.plugin.identity=lambda:('q','777','800')
+        ctx=self.plugin.before_turn(platform='telegram',user_message='Build a subscription tracker',session_id='s',turn_id='t')
+        self.assertIn('plus one',ctx['context'])
+        self.assertIn('next_step',ctx['context'])
+        self.assertEqual(self.plugin.incoming(self.event(814,'Create a reminders app'),self.gateway),dict(_quick='spaces',linked=True))
+
+    async def test_dated_and_model_reminders(self):
+        w=self.work
+        for text in ('Remind me tomorrow at 4 pm to call Dad','Remind me to call Dad tomorrow at 4 pm'):
+            stamp,body=w.continuity.dated_reminder(w,text,None,int(time.time()))
+            self.assertEqual(body,'call Dad')
+            self.assertEqual(datetime.fromtimestamp(stamp,w.continuity.ZONE).hour,16)
+        self.assertIsNone(w.continuity.dated_reminder(w,'Remind me tomorrow at 4 to call Dad',None,time.time()))
+        await self.ask(1301,'Remind me tomorrow at 4 pm to call Dad')
+        self.assertIn('Spaces',self.answers[-1][1])
+        self.plugin.identity=lambda:('q','777','1302')
+        args=dict(action='set_reminders',reminders=[dict(title='other',at=w.continuity.instant(stamp+3600))])
+        self.assertEqual(json.loads(self.plugin.handle(args))['created'],1)
+        self.assertTrue(json.loads(self.plugin.handle(args))['duplicate'])
+        self.assertEqual(len(json.loads((self.profile/'spaces/.reminders').read_text())['items']),2)
+
+    def test_search_config_and_cli_preflight(self):
+        cfg=self.profile/'config.yaml'
+        cfg.write_text("web:\n  search_backend: searxng\nterminal:\n  backend: local\n")
+        hint=self.plugin.public_lookup_hint
+        with patch("shutil.which",return_value=None):
+            self.assertIn("site:x.com",hint(self.profile,'Check X for public launch updates'))
+            self.assertFalse(hint(self.profile,'Search X for my private messages'))
+            self.assertFalse(hint(self.profile,'What is X plus Y?'))
+            with patch.object(Path,'read_text',side_effect=AssertionError('repeated config parse')):
+                self.assertTrue(self.plugin.uses_local_search(self.profile))
+            cfg.write_text("web:\n  search_backend: plainxx\nterminal:\n  backend: local\n")
+            self.assertFalse(hint(self.profile,'Check X for public launch updates'))
+            self.assertFalse(self.plugin.uses_local_search(self.profile))
+        cfg.write_text("web:\n  search_backend: searxng\nterminal:\n  backend: local\n")
+        with patch("shutil.which",return_value="/bin/xurl"):
+            self.assertFalse(hint(self.profile,'Check X for public launch updates'))
+
+    def provider(self,path,method,body):
+        self.assertEqual(method,"POST")
+        slug=body["tool_slug"]
+        self.reads.append(slug)
+        if slug=="GITHUB_GET_THE_AUTHENTICATED_USER":
+            return {"data":{"login":"studio"}}
+        self.assertEqual(slug,"GITHUB_LIST_COMMITS")
+        repo=body['arguments']['repo']
+        self.assertEqual(body['arguments']['owner'],'studio')
+        return {"data":{"commits":[{"sha":("a" if repo=="Q" else "b")*40,
+                    "author":{"login":repo+"Editor"},"commit":{"message":"Launch",
+                    "committer":{"date":"2026-12-20T00:00:00Z"}}}]}}
+
+    async def test_anchored_resource(self):
+        router=Obj(path='mock',request=self.provider)
+        with patch.object(self.apps,'Router',return_value=router):
+            await self.ask(501,"what’s the latest commit on the Q repo and who made it?")
+            self.assertIn("@QEditor",self.answers[-1][1])
+            self.assertEqual(len(self.reads),2)
+            await self.ask(503,"who made it?")
+            self.assertEqual(len(self.reads),2)
+            self.assertIn("@QEditor", self.answers[-1][1])
+            await self.ask(505,"What's the latest commit on studio/Other?")
+            self.assertIn("@OtherEditor",self.answers[-1][1])
+            self.work.close_db()
+            await self.ask(507,"who wrote this?",502)
+            self.assertIn("@QEditor",self.answers[-1][1])
+            self.assertEqual(len(self.reads),3)
+            await self.ask(509,"What's the latest commit on it?",506)
+            self.assertIn("@OtherEditor",self.answers[-1][1])
+            self.assertEqual(len(self.reads),4)
+            await self.ask(511,"link?",502)
+            self.assertIn("studio/Q/commit/",self.answers[-1][1])
+            self.assertEqual(len(self.reads),4)
+            self.assertFalse(self.apps.command("last commit on the Q repo and publish it"))
+            self.assertFalse(self.apps.command("who pushed it to production?"))
+            self.assertFalse(self.apps.command("latest commit on https://github.com.evil.example/acme/Q"))
+            with self.work.db(readonly=True) as c:
+                self.assertIsNone(self.work.conversation.referenced_read(c,"778",513,502))
+                self.assertIsNone(self.work.conversation.referenced_read(c,"777",501,502))
+                self.assertIsNone(self.work.conversation.referenced_read(c,"777",513,500))
+                self.assertEqual(c.execute("SELECT count(*) FROM approvals").fetchone()[0],0)
+
+    async def test_bounded_profile_and_catalog(self):
+        with patch.object(self.apps,'Router',return_value=Obj(path="stub",request=self.provider)):
+            await self.ask(501,"What can you do with GitHub?")
+            self.assertIn('repositories',self.answers[-1][1])
+            self.assertEqual(self.reads,[])
+            await self.ask(503,"Which GitHub account is connected?")
+            self.assertIn('studio',self.answers[-1][1])
+            self.assertEqual(self.reads,["GITHUB_GET_THE_AUTHENTICATED_USER"])
+            await self.ask(505,"kya haal hai bhai?")
+            self.assertIn("badhiya",self.answers[-1][1])
+            self.assertIsNone(self.apps.command("what can you do with github and create a repo"))
+
+    async def test_owner_dispute(self):
+        stamp=time.time()
+        notice="Your interview has moved to Tuesday and the office will send a link."
+        (self.profile/"state/rich_sent_index.json").write_text(json.dumps({
+            '777:412':{'t':notice,'ts':stamp-3120}}))
+        with self.work.db() as c:
+            c.execute("""INSERT INTO work(id,origin,worker,chat,kind,status,title,changed,source,goal)
+              VALUES('x','q','q','777','watch','waiting','Unrelated quote',?,'fixture','check')""",(stamp,))
+            self.work.conversation.pointer(c,"777",398,"x")
+        text="its his interview and not mine"
+        self.assertIsNone(await self.ask(420,text))
+        self.plugin.identity=lambda:("q","777","420")
+        context=self.plugin.before_turn(platform="telegram",user_message=text,session_id="s",turn_id="t")["context"]
+        self.assertNotIn("Unrelated quote",context)
+        self.assertIn("corrects an attribution",context)
+        self.assertIn(notice,context)
+
+    async def test_shared_agenda_refresh(self):
+        begin=threading.Event()
+        release=threading.Event()
+        def refresh(chat):
+            begin.set()
+            release.wait(2)
+            here=datetime.now(self.work.continuity.ZONE)
+            self.work.continuity.save_agenda(self.work,here,dict(tasks="ok",calendar0="ok"),
+                                             [[]],[],until=here+timedelta(days=8))
+            self.work.close_db()
+        with patch.object(self.plugin,"refresh_agenda",side_effect=refresh) as fetch:
+            first=asyncio.create_task(self.ask(701,"What do I have today?"))
+            self.assertTrue(await asyncio.to_thread(begin.wait,1))
+            other=asyncio.create_task(self.ask(703,"Show my agenda for tomorrow"))
+            await asyncio.sleep(0)
+            release.set()
+            await asyncio.gather(first,other)
+            self.assertEqual(len(self.answers),2)
+            self.assertTrue(all("checked" in body for _,body in self.answers))
+            await self.ask(705,"What's on my plate?")
+            self.assertEqual(fetch.call_count,1)
+            self.assertIsNone(self.plugin.agenda_request("What's on my plate and email me the list"))
+            self.assertIsNone(self.plugin.agenda_request("Show my reminders for tomorrow"))
+            self.assertFalse(self.plugin.agenda_request("What time is it?"))
+
+if __name__=="__main__":
+    unittest.main()

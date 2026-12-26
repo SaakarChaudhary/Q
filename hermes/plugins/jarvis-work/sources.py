@@ -1,7 +1,11 @@
 """Expose selected Jarvis reads to one-shot research workers."""
 import json
+import os
+import selectors
+import subprocess
 import sys
 import connected
+from pathlib import Path
 
 
 def read_tool(name,desc,*fields):
@@ -36,7 +40,8 @@ def read(name,a):
             for m in data["messages"] if not connected.sensitive_notice(m)]}
     raise ValueError("Read unavailable")
 
-
+READS = {
+         "obsidian_obsidian_search","obsidian_obsidian_read","obsidian_obsidian_task_list"}
 
 
 LOCAL_READS=frozenset(t["name"] for t in EXTRA)
@@ -68,5 +73,43 @@ def standalone():
         print(json.dumps(out),flush=True)
 
 
+def main():
+    if os.environ.get("Q_STANDALONE")=="1" or Path(__file__).with_name("portable").exists():
+        return standalone()
+    with subprocess.Popen(["docker","exec","-i","jarvis-reliability-agent","node","--import","tsx",
+                           "/app/server/hermes-mcp-stdio.ts"],text=True,stdin=subprocess.PIPE,
+                          stdout=subprocess.PIPE,stderr=subprocess.DEVNULL) as proc:
+        try:
+            with selectors.DefaultSelector() as s:
+                s.register(proc.stdout,selectors.EVENT_READ)
+                for raw in sys.stdin:
+                    req=json.loads(raw)
+                    name=req.get("method")
+                    if "id" not in req:
+                        continue
+                    if name=="tools/call" and req["params"]["name"] in LOCAL_READS:
+                        response=local_result(req["params"])
+                        print(json.dumps({"jsonrpc":"2.0","id":req["id"],"result":response}),flush=True)
+                        continue
+                    if name not in ("initialize","tools/list","ping") and not (
+                        name=="tools/call" and req["params"]["name"] in READS):
+                        print(json.dumps({"id":req["id"],"jsonrpc":"2.0",
+                              "error":{"code":-32601,"message":"Read-only worker"}}),flush=True)
+                        continue
+                    proc.stdin.write(raw)
+                    proc.stdin.flush()
+                    if not s.select(40):
+                        return
+                    resp=json.loads(proc.stdout.readline())
+                    if resp.get("id")!=req["id"]:
+                        return
+                    if name=="tools/list" and "result" in resp:
+                        resp["result"]["tools"]=[t for t in resp["result"]["tools"] if t["name"] in READS]+EXTRA
+                    print(json.dumps(resp),flush=True)
+        finally:
+            proc.stdin.close()
+            proc.terminate()
+
+
 if __name__=="__main__":
-    standalone()
+    main()

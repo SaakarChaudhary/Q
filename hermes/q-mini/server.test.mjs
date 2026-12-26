@@ -1,0 +1,275 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { generateKeyPairSync, sign } from 'node:crypto';
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { once } from 'node:events';
+import { miniServer } from './server.mjs';
+
+const { privateKey, publicKey } = generateKeyPairSync('ed25519');
+const bot = '123456789';
+const owner = '987654321';
+const a = 'ab'.repeat(16);
+const b = 'cd'.repeat(16);
+const now = Math.floor(Date.now() / 1000);
+const origin = 'https://q.example.invalid';
+let sequence = 0;
+
+function signed({ id = +owner, date = now, botId = bot, is_bot = false, key = privateKey } = {}) {
+  const user = JSON.stringify({ id, first_name: 'A & B', is_bot });
+  const query = 'test-' + ++sequence;
+  const bytes = Buffer.from(`${botId}:WebAppData\nauth_date=${date}\nquery_id=${query}\nuser=${user}`);
+  const signature = sign(null, bytes, key).toString('base64url');
+  return new URLSearchParams({ user, signature, query_id: query, hash: 'unused', auth_date: date }).toString();
+}
+
+async function fixture(t) {
+  const root = mkdtempSync(join(tmpdir(), 'q-mini-'));
+  const appDir = join(root, 'apps');
+  const stateDir = join(root, 'state');
+  mkdirSync(appDir);
+  const publish = (id, changes) => writeFileSync(join(appDir, id + '.json'), JSON.stringify({
+    id, title: 'Private title', html: '<p>Private body</p>', updated: now, expires: 4102444800, ...changes
+  }));
+  publish(a);
+  const options = { bot, owner, appDir, stateDir, key: publicKey };
+  const server = miniServer(options);
+  t.after(async () => {
+    server.closeAllConnections();
+    await new Promise(resolve => server.close(resolve));
+    rmSync(root, { recursive: true, force: true });
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const base = 'http://127.0.0.1:' + server.address().port + '/q-app/';
+  const get = path => fetch(base + path);
+  const post = (path, token, body = '', extra = {}) => fetch(base + path, {
+    method: 'POST', body, headers: {
+      origin, 'X-Q-Spaces': '1', ...(token && { authorization: 'Bearer ' + token }), ...extra
+    }
+  });
+  const login = async () => {
+    const result = await post('session', null, signed());
+    assert.equal(result.status, 200);
+    return (await result.json()).token;
+  };
+  const save = (token, id, revision, value) => post('state/' + id, token, JSON.stringify({ revision, value }));
+  return { options, server, base, get, post, login, save, publish, appDir, stateDir };
+}
+
+test('public routes serve an identical generic shell and separate assets only', async t => {
+  const { get, post, options } = await fixture(t);
+  assert.throws(() => miniServer({ ...options, bot: '' }));
+  assert.throws(() => miniServer({ ...options, owner: 'abc' }));
+  assert.throws(() => miniServer({ ...options, stateDir: options.appDir }));
+  const result = await get(a);
+  assert.match(result.headers.get('cache-control'), /no-store/);
+  assert.match(result.headers.get('content-security-policy'), /frame-src blob:/);
+  const shell = await result.text();
+  assert.doesNotMatch(shell, /Private|tgWebAppData|telegram\.org/);
+  for (const path of ['spaces', b]) assert.equal(await (await get(path)).text(), shell);
+  for (const path of ['client.js', 'client.css']) assert.equal((await get(path)).status, 200);
+  for (const path of [a.toUpperCase(), a + '.json', a + '/', a.slice(1), 'library', 'open/' + a, 'state/' + a]) {
+    assert.equal((await get(path)).status, 404);
+  }
+  for (const path of ['library', 'open/' + a, 'state/' + a]) {
+    for (const token of [null, 'z'.repeat(43)]) assert.equal((await post(path, token)).status, 403);
+  }
+});
+
+test('only fresh signed owner data for this bot works, once', async t => {
+  const { post } = await fixture(t);
+  const good = signed();
+  for (const data of ['', 'user=oops', signed({ id: 22 }), signed({ is_bot: true }),
+    signed({ botId: '999' }), signed({ date: now - 301 }), signed({ date: now + 120 }),
+    signed({ key: generateKeyPairSync('ed25519').privateKey }), good + '&user=duplicate',
+    good.replace('test-', 'forged-'), good.replace('signature=', 'signature=%0A')]) {
+    assert.equal((await post('session', null, data)).status, 403);
+  }
+  for (const headers of [{ origin: 'null' }, { origin: 'https://evil.invalid' },
+    { 'X-Q-Spaces': '0' }, { 'Sec-Fetch-Site': 'cross-site' }]) {
+    assert.equal((await post('session', null, good, headers)).status, 403);
+  }
+  const result = await post('session', null, good);
+  assert.equal(result.status, 200);
+  const { token } = await result.json();
+  assert.equal((await post('session', null, good.replace('unused', 'replay'))).status, 403);
+  assert.equal((await post('open/' + a, token, '', { origin: 'null' })).status, 403);
+  assert.equal((await post('state/' + a, token, '', { origin: 'null' })).status, 403);
+});
+
+test('library orders live cards, omits HTML and blocks expired, malformed and linked files', async t => {
+  const { login, publish, post, appDir, save } = await fixture(t);
+  const token = await login();
+  publish(b, { title: 'Newest', updated: now + 1 });
+  const expired = '0'.repeat(32);
+  const linked = '1'.repeat(32);
+  const mismatch = '2'.repeat(32);
+  publish(expired, { expires: now });
+  publish(mismatch, { id: a });
+  symlinkSync(join(appDir, a + '.json'), join(appDir, linked + '.json'));
+  writeFileSync(join(appDir, '3'.repeat(32) + '.json'), '{');
+  assert.deepEqual(await (await post('library', token)).json(), [
+    { id: b, title: 'Newest', updated: now + 1 }, { id: a, title: 'Private title', updated: now }
+  ]);
+  for (const id of [expired, linked, mismatch, a.toUpperCase(), '%2e%2e%2f' + a]) {
+    assert.equal((await post('open/' + id, token)).status, 404);
+    assert.equal((await save(token, id, null, {})).status, 404);
+  }
+});
+
+test('two devices race safely, state survives an edit and stays scoped to one app', async t => {
+  const { login, post, publish, save, stateDir } = await fixture(t);
+  const one = await login();
+  const two = await login();
+  publish(b);
+  const open = async (token, id) => (await post('open/' + id, token)).json();
+  assert.equal((await open(one, a)).value, null);
+  const race = await Promise.all([save(one, a, null, { count: 1 }), save(two, a, null, { count: 2 })]);
+  assert.deepEqual(race.map(r => r.status).sort(), [200, 409]);
+  const { revision } = await race.find(r => r.ok).json();
+  publish(a, { html: 'Edited' });
+  const app = await open(two, a);
+  assert.equal(app.html, 'Edited');
+  assert.equal(app.revision, revision);
+  assert.equal(app.value.count, race.findIndex(r => r.ok) + 1);
+  assert.equal((await open(one, b)).value, null);
+  assert.equal((await save(two, b, revision, {})).status, 409);
+  const value = { html: '</script>', list: [42, { done: true }] };
+  assert.equal((await save(two, a, revision, value)).status, 200);
+  assert.deepEqual((await open(one, a)).value, value);
+  assert.deepEqual(JSON.parse(readFileSync(join(stateDir, a + '.json'))).value, value);
+  assert.equal((await save(one, a, revision, {})).status, 409);
+});
+
+test('rejects invalid, oversized or corrupted state without resetting it', async t => {
+  const { login, post, save, stateDir } = await fixture(t);
+  const token = await login();
+  for (const value of [null, 'string', [], 1]) assert.equal((await save(token, a, null, value)).status, 400);
+  assert.equal((await save(token, a, null, { x: 'é'.repeat(32768) })).status, 413);
+  assert.equal((await save(token, a, null, { x: 'x'.repeat(80000) })).status, 413);
+  assert.equal((await save(token, a, null, { x: 'x'.repeat(65528) })).status, 200);
+  const path = join(stateDir, a + '.json');
+  writeFileSync(path, '{');
+  assert.equal((await post('open/' + a, token)).status, 500);
+  assert.equal((await save(token, a, null, {})).status, 500);
+  assert.equal(readFileSync(path, 'utf8'), '{');
+});
+
+test('missing state loads as null while a saved empty object remains an object', async t => {
+  const { login, post, save } = await fixture(t);
+  const token = await login();
+  const load = async () => (await (await post('open/' + a, token)).json()).value;
+  assert.equal(await load(), null);
+  assert.equal((await save(token, a, null, {})).status, 200);
+  assert.deepEqual(await load(), {});
+});
+
+test('owner-only activity reports the actual action and status without form data', async t => {
+  const {login,post,save,stateDir}=await fixture(t);
+  const latest=join(stateDir,'.last-interaction');
+  const token=await login();
+  await post('open/'+a,token);
+  const read=()=>JSON.parse(readFileSync(latest,'utf8'));
+  assert.equal(read().action,'open');
+  await save(token,a,null,{name:'synthetic value'});
+  assert.equal(read().status,200);
+  await save(token,a,null,{name:'not recorded'});
+  const failure=read();
+  assert.deepEqual(failure,{id:a,action:'state',status:409,at:failure.at});
+  assert.ok(Number.isInteger(failure.at));
+  await post('open/'+b,'untrusted');
+  assert.deepEqual(read(),failure);
+});
+
+test('reminders are private, read-only, and immediately unavailable after removal', async t=>{
+  const {login,post,save,publish,appDir}=await fixture(t);
+  const id='0'.repeat(31)+'1';
+  const token=await login();
+  assert.equal((await post('reminders',token)).status,404);
+  publish(id);
+  assert.equal((await post('reminders',null)).status,403);
+  assert.equal((await post('reminders',token)).status,503);
+  assert.equal((await (await post('open/'+id,token)).json()).native,'reminders');
+  assert.equal((await save(token,id,null,{items:[]})).status,403);
+  const path=join(appDir,'.reminders');
+  writeFileSync(path,JSON.stringify({items:[{title:'fixture'}],asOf:now}));
+  assert.equal((await (await post('reminders',token)).json()).items[0].title,'fixture');
+  writeFileSync(path,JSON.stringify({items:[],asOf:now}));
+  assert.deepEqual((await (await post('reminders',token)).json()).items,[]);
+  rmSync(join(appDir,id+'.json'));
+  assert.equal((await post('reminders',token)).status,404);
+});
+
+test('gzip preserves all assets and only generic styles and scripts revalidate', async t => {
+  const { base, login, post, publish } = await fixture(t);
+  let raw = 0, compressed = 0, repeat = 0;
+  for (const path of ['spaces', 'loader.css', 'client.js', 'client.css', 'reminders.js', 'reminders.css']) {
+    const plain = await fetch(base + path, { headers: { 'accept-encoding': 'gzip;q=0' } });
+    assert.equal(plain.headers.get('content-encoding'), null);
+    const response = await fetch(base + path, { headers: { 'accept-encoding': 'gzip' } });
+    assert.equal(response.headers.get('content-encoding'), 'gzip');
+    assert.equal(response.headers.get('vary'), 'Accept-Encoding');
+    const bytes = Buffer.from(await plain.arrayBuffer());
+    assert.deepEqual(Buffer.from(await response.arrayBuffer()), bytes);
+    raw += bytes.length;
+    compressed += Number(response.headers.get('content-length'));
+    const tag = response.headers.get('etag');
+    if (path === 'spaces') {
+      assert.equal(tag, null);
+      repeat += Number(response.headers.get('content-length'));
+      continue;
+    }
+    assert.ok(tag);
+    const hit = await fetch(base + path, { headers: { 'if-none-match': tag } });
+    assert.equal(hit.status, 304);
+    assert.match(hit.headers.get('cache-control'), /private, no-cache/);
+    assert.equal(await hit.text(), '');
+  }
+  t.diagnostic(JSON.stringify({ raw, compressed, repeat }));
+  assert.ok(compressed > 0 && compressed < raw);
+  const token = await login();
+  const html = 'fixture'.repeat(10000);
+  publish(a, { html });
+  const app = await post('open/' + a, token);
+  assert.match(app.headers.get('cache-control'), /no-store/);
+  assert.equal(app.headers.get('content-encoding'), 'gzip');
+  assert.equal((await app.json()).html, html);
+});
+
+test('conditional reminders check authorization, publication and contents even with equal asOf', async t => {
+  const { login, post, publish, appDir } = await fixture(t);
+  const token = await login();
+  const id = '0'.repeat(31) + '1';
+  publish(id);
+  const path = join(appDir, '.reminders');
+  const update = title => writeFileSync(path, JSON.stringify({ asOf: now, items: [{ title }] }));
+  update('Before');
+  const first = await post('reminders', token);
+  const headers = { 'x-q-snapshot': first.headers.get('x-q-snapshot') };
+  const poll = auth => post('reminders', auth, '', headers);
+  assert.equal((await poll(null)).status, 403);
+  const same = await poll(token);
+  assert.equal(same.status, 204);
+  assert.equal(await same.text(), '');
+  update('Edited');
+  assert.equal((await (await poll(token)).json()).items[0].title, 'Edited');
+  publish(id, { expires: now });
+  assert.equal((await poll(token)).status, 404);
+});
+
+test('warm library respects edits, deletion and symlink replacement', async t => {
+  const { login, post, publish, appDir } = await fixture(t);
+  const token = await login();
+  const list = async () => (await (await post('library', token)).json()).map(app => app.title);
+  assert.deepEqual(await list(), ['Private title']);
+  publish(a, { title: 'Changed title' });
+  assert.deepEqual(await list(), ['Changed title']);
+  const path = join(appDir, a + '.json');
+  rmSync(path);
+  assert.deepEqual(await list(), []);
+  publish(b);
+  symlinkSync(join(appDir, b + '.json'), path);
+  assert.deepEqual(await list(), ['Private title']);
+});

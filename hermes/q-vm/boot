@@ -1,0 +1,11 @@
+#!/bin/sh
+set -eu
+if [ ! -e /disk/work.raw ]; then
+ truncate -s 1G /disk/preparing.raw
+ mkfs.ext4 -q -F /disk/preparing.raw
+ mv /disk/preparing.raw /disk/work.raw
+fi
+exec qemu-system-x86_64 -machine pc,accel=tcg -cpu max -smp 1 -m 1536 -nodefaults -no-reboot \
+ -display none -monitor none -nic none -serial unix:/tmp/desk.sock,server=on,wait=off \
+ -kernel /kernel -initrd /root.gz -append 'console=ttyS0,115200 rootfstype=ramfs quiet panic=5 rdinit=/init' \
+ -drive file=/disk/work.raw,format=raw,if=virtio,cache=writeback

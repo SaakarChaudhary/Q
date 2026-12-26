@@ -1,4 +1,4 @@
-"""Signed-in fixture. No internet traffic and no real user session."""
+"""Synthetic fixtures. Use --host-only for real IPC without Docker or third-party packages."""
 from pathlib import Path
 import os
 import tempfile,sys,time,base64,importlib.util
@@ -15,6 +15,189 @@ host="https://example.org"
 def reply(html,code=200):
     return dict(status=code,headers={"content-type":"text/html"},
                 body=base64.b64encode(html.encode()).decode())
+
+
+# A tiny JSON-lines peer exercises the actual host pipes, timeouts, restarts
+# and authority checks without executing the browser or touching the network.
+peer=r'''
+import base64,json,sys
+def exchange(**message):
+    print(json.dumps(message),flush=True)
+    return json.loads(input())
+spec=json.loads(input())
+origin=spec["origin"]
+url=spec["url"]
+assert spec["state"]=={"cookies":[],"origins":[]}
+def get(dest,resource="document",main=True):
+    return exchange(request=dict(method="GET",url=dest,body="",resource=resource,main=main and resource=="document",
+        headers={"Cookie":"fixture","Authorization":"fixture","accept":"text/html","accept-language":"en"}))
+if url.endswith("/oversize"):
+    print("x"*800000,flush=True)
+    sys.exit()
+if url.endswith("/timeout"):
+    print(json.dumps({"error":"timeout"}),flush=True)
+    sys.exit()
+if url.endswith("/partial"):
+    print('{"result":',end="",flush=True)
+    sys.exit()
+document=get(url)
+assert document["status"]==200
+if url.endswith("/assets"):
+    assert get(origin+"/missing.css","stylesheet")=={"deny":True}
+    assert get(origin+"/offline.js","script")=={"deny":True}
+    assert get(origin+"/panel",main=False)=={"deny":True}
+    assert get("https://external.example/app.js","script")=={"deny":True}
+    assert get(origin+"/data","xhr")["status"]==200
+    assert exchange(request=dict(method="POST",url=url,headers={},body=""))=={"deny":True}
+if spec.get("post"):
+    assert exchange(ready=True)=={"ready":True}
+    post=dict(method="POST",url=spec["post"],resource="document",
+              headers={"content-type":"application/x-www-form-urlencoded"},body=base64.b64encode(b"note=Test").decode())
+    assert exchange(request=post)["status"]==200
+    assert exchange(request=post)=={"deny":True}
+    print(json.dumps({"pause":"challenge"}),flush=True)
+else:
+    print(json.dumps({"result":{"text":"read","url":url},"state":{"cookies":[{"domain":"example.org"}]}}),flush=True)
+'''
+
+
+def expect(error,call,kind=None):
+    try:call()
+    except error as exc:
+        if kind:assert exc.kind==kind,(kind,exc)
+        return exc
+    raise AssertionError("Expected "+error.__name__)
+
+
+def host_checks(root):
+    import gzip,io
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    for url in (host,host+"/articles?q=hello%20world&page=2",host+"/jobs?jobId=A-33",host+"/?q=caf%C3%A9"):
+        assert site.public_origin(url)==host
+    for url in ("http://example.org/","https://example.org:443/","https://@example.org/",
+                "https://a..org/","https://a.local/","https://127.0.0.1/","https://[::1]/",
+                host+"/#"," "+host+"/",host+"/?token=bad",host+"/?q=ok&session=x",host+"/?q=a&q=b",
+                host+"/?q=a%26token%3Dx",host+"/?jobId=1&page=2",host+"/a%0d%0a",host+"/%2e%2e/path",
+                host+"/%2fexternal.example",host+"/\\external.example",host+"/?page=-1",host+"/?q="+"a"*600,
+                host+"/docs;jsessionid=fixture",host+"/%74oken/private",host+"/?q=%ff"):
+        expect(ValueError,lambda:site.public_origin(url))
+    expect(ValueError,lambda:site.origin(host+"/?page=1"))
+    expect(ValueError,lambda:site.run(root,dict(public="false",url=host+"/")))
+    addresses=[(2,1,6,"",(ip,443)) for ip in ("93.184.216.34","127.0.0.1")]
+    with patch.object(site.socket,"getaddrinfo",return_value=addresses),patch.object(site.socket,"socket",side_effect=AssertionError):
+        expect(site.PageError,lambda:site.request(host,dict(url=host+"/",method="GET",headers={}),b""),"destination")
+    for ip in ("::1","224.0.0.1","::ffff:127.0.0.1","169.254.169.254","100.64.0.1","fc00::1"):
+        assert not site._public_address(ip)
+    def compressed(limit):
+        raw=gzip.compress(b"fixture"*100)
+        stream=io.BytesIO(raw)
+        return site._response_body(SimpleNamespace(length=None,read1=stream.read1,getheader=lambda *a:"gzip"),
+                                   limit,time.monotonic()+5)
+    assert compressed(700)==b"fixture"*100
+    expect(site.ResourceLimit,lambda:compressed(699))
+    # Real HTTP framing with synthetic sockets. No second resolution, and
+    # connection failover ends before any request bytes are written.
+    addresses[1]=(2,1,6,"",("93.184.216.35",443))
+    failed,connected=Mock(),Mock()
+    failed.connect.side_effect=TimeoutError()
+    tls=Mock()
+    tls.wrap_socket.return_value=connected
+    payload=gzip.compress(b"served")
+    connected.makefile.return_value=io.BytesIO(b"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: "+
+                                               str(len(payload)).encode()+b"\r\n\r\n"+payload)
+    with patch.object(site.socket,"getaddrinfo",return_value=addresses) as dns, \
+            patch.object(site.socket,"socket",side_effect=[failed,connected]), \
+            patch.object(site.ssl,"create_default_context",return_value=tls):
+        result=site.request(host,dict(url=host+"/docs?q=read",method="GET",headers={}),b"")
+    assert dns.call_count==1 and base64.b64decode(result["body"])==b"served"
+    assert "content-encoding" not in result["headers"] and not failed.sendall.called
+    connected.connect.assert_called_once_with(addresses[1][4])
+    assert tls.wrap_socket.call_args.kwargs["server_hostname"]=="example.org"
+    assert b"Host: example.org\r\n" in connected.sendall.call_args.args[0]
+    print("PASS Public URL and DNS boundaries, pinned connection failover, bounded gzip expansion")
+
+    popen=site.subprocess.Popen
+    launches=[]
+    def spawn(command,**options):
+        assert {"--network=none","--read-only","--cap-drop=ALL","--security-opt=no-new-privileges"}<=set(command)
+        assert not {"--privileged","--mount","-v"} & set(command)
+        launches.append(1)
+        return popen([sys.executable,"-I","-B","-c",peer],**options)
+    events=[]
+    def read(path,*responses,**options):
+        launches.clear()
+        events.clear()
+        def transport(origin,req,body):
+            assert origin==host
+            if not options.get("post"):
+                assert req["method"]=="GET" and not body
+                assert req["headers"]=={"accept":"text/html","accept-language":"en"},req["url"]
+            events.append((req["method"],req["url"]))
+            answer=responses[len(events)-1]
+            if isinstance(answer,Exception):raise answer
+            return answer
+        return site.run(root,dict(public=True,url=host+path,**options),transport,before_post=lambda:True)
+    def redirect(location):
+        return dict(status=302,headers={"location":location,"set-cookie":"fixture=1"},body="")
+    ok=reply("OK")
+    with patch.object(site.subprocess,"Popen",side_effect=spawn),patch.object(site,"read_state",side_effect=AssertionError), \
+            patch.object(site,"vault_request",side_effect=AssertionError),patch.object(site,"write_state",side_effect=AssertionError):
+        assert read("/old",redirect("new"),redirect("/articles?page=2"),ok)["url"]==host+"/articles?page=2"
+        assert len(events)==len(launches)==3
+        for target in ("//other.example/","http://example.org/","/old","/bad?token=fixture","/bad\\path","/%6cogout"):
+            expect(site.PageError,lambda:read("/old",redirect(target)),"redirect")
+            assert len(events)==len(launches)==1
+        expect(site.PageError,lambda:read("/old",*[redirect("/"+str(i)) for i in range(5)]),"redirect")
+        assert len(events)==5
+        assert read("/assets",ok,reply("",404),TimeoutError(),reply("",401),ok)["text"]=="read"
+        assert len(events)==5 and len(launches)==1
+        assert not (root/"private-web").exists()
+        expect(site.PageError,lambda:read("/start",redirect("/other"),follow=[host+"/end"]),"redirect")
+        print("PASS Bounded same-origin redirects, optional failures, no private state, offsite requests or unarmed writes")
+        for transient in (TimeoutError(),reply("",408),reply("",502),reply("",503)):
+            assert read("/",transient,ok)["text"]=="read" and len(events)==2
+        for status,kind in ((403,"forbidden"),(404,"not_found"),(410,"gone"),(429,"rate_limit")):
+            error=site.RateLimited if status==429 else site.PageError
+            exc=expect(error,lambda:read("/",reply("private fixture",status)),kind)
+            assert exc.status==status and len(events)==1 and "fixture" not in str(exc)
+        expect(site.HumanStep,lambda:read("/",reply("Verify you are human",503)),"challenge")
+        assert len(events)==1
+        later=dict(reply("",503),headers={"retry-after":"120"})
+        expect(site.TemporaryFailure,lambda:read("/",later),"retry_after")
+        assert len(events)==1
+        expect(site.TemporaryFailure,lambda:read("/",reply("",503),reply("",503)),"http")
+        assert len(launches)==2
+        for path,kind in (("/timeout","timeout"),("/partial","worker")):
+            expect(site.TemporaryFailure,lambda:read(path),kind)
+            assert len(launches)==2
+        expect(site.ResourceLimit,lambda:read("/oversize"))
+        assert len(launches)==1
+        with patch.object(site,"_MAX_BYTES",3):
+            expect(site.ResourceLimit,lambda:read("/assets",ok,ok))
+        with patch.object(site,"_MAX_REQUESTS",1):
+            expect(site.ResourceLimit,lambda:read("/assets",ok))
+        print("PASS Transient retry, challenge and HTTP types, partial and oversized IPC, aggregate budgets")
+        submit=dict(post=host+"/send",verify_url=host+"/receipt",application="fixture",values={"note":"Test"})
+        for response in (TimeoutError(),redirect("/receipt"),reply("",503),ok):
+            expect(site.Uncertain,lambda:read("/form",ok,response,**submit))
+            assert events==[("GET",host+"/form"),("POST",host+"/send")] and len(launches)==1
+        expect(site.PageError,lambda:read("/form",redirect("/elsewhere"),**submit),"redirect")
+        expect(site.PageError,lambda:read("/receipt",redirect("/elsewhere"),receipt_only=True,verify_url=host+"/receipt"),"redirect")
+        print("PASS No redirect of bound forms or receipts and no replay after any dispatched write")
+    with patch.object(site,"request",side_effect=[redirect("/docs"),reply("<p>Public docs</p>")]):
+        assert site.public_page(host+"/")["untrusted_text"]=="Public docs"
+    with patch.object(site,"browser_page",side_effect=ValueError),patch.object(site,"inspect",side_effect=AssertionError), \
+            patch.object(site,"request",return_value=reply("Sign in<input type=password>")):
+        assert site.job_source(None,{},host+"/")["unavailable"]
+    print("PASS Markup fallback stays anonymous even on login prompts")
+
+
+with tempfile.TemporaryDirectory() as d:
+    host_checks(Path(d))
+if "--host-only" in sys.argv:
+    sys.exit(0)
+
 with tempfile.TemporaryDirectory() as d:
     root=Path(d)
     site.write_state(root,host,dict(cookies=[dict(domain="example.org",name="qtest",value="placeholder",
@@ -22,6 +205,23 @@ with tempfile.TemporaryDirectory() as d:
     state=site.locations(root,host)[1]
     assert b"placeholder" not in state.read_bytes()
     print("PASS encrypted site session")
+    saved=state.read_bytes()
+    seen=[]
+    def ordinary(origin,req,body):
+        assert origin==host and req["method"]=="GET" and not body
+        assert not {"authorization","cookie"} & {k.lower() for k in req["headers"]}
+        path=urlsplit(req["url"]).path
+        seen.append(path)
+        if path=="/start":
+            return dict(status=308,headers={"location":"/docs/index?page=2"},body="")
+        if path=="/docs/index":
+            return reply('<main>Public guide</main><link rel="stylesheet" href="missing.css"><a href="next">Next</a>')
+        assert path=="/docs/missing.css",path
+        return reply("",404)
+    guide=site.run(root,dict(public=True,url=host+"/start"),ordinary)
+    assert "Public guide" in guide["text"] and [host+"/docs/next","Next"] in guide["links"]
+    assert seen==["/start","/docs/index","/docs/missing.css"] and state.read_bytes()==saved
+    print("PASS Redirect keeps the correct base for relative links, optional CSS can fail, saved login untouched")
     calls=[]
     def mock(host,r,b):
         assert r["headers"].get("cookie")=="qtest=placeholder"

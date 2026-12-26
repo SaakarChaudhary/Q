@@ -4,6 +4,7 @@ from contextlib import closing
 from pathlib import Path
 from threading import Event, Lock, Thread
 from datetime import datetime
+from functools import cached_property
 import hashlib
 import json
 import logging
@@ -28,7 +29,7 @@ your have has did today again just need more same some please tell show give rem
 and are was were with from you for does can any who the our now previously last earlier said
 want next why its got still already also but had will into here their these thing all one
 we've check much many where other like know make see details update latest""".split())
-_FOLLOW = re.compile(r"(?i)^(?:and\b|also\b|what about\b|how about\b)|\b(?:it|that|those|them|there|their|its|the same|this one|that one)\b")
+_FOLLOW = re.compile(r"(?i)^(?:and\b|also\b|what about\b|how about\b)|\b(?:it|that|those|them|there|their|its|the same|this|he|she|him|her|his|hers|they)\b")
 _WRITE = re.compile(r"(?i)\b(?:send|post|email|forward|share|schedule|remind|book|cancel|approve|edit|add|create|change|start|stop|apply|buy|order|please|delete|update|move|set|run|save|latest|live|today|current\w*|now|pending|status|new|fresh|check|search|find)\b")
 
 
@@ -67,6 +68,210 @@ def terms(text):
     words=re.findall(r"[^\W_]+",text.casefold())
     plain={v for v in words if len(v)>=3 and v not in _IGNORE}
     return plain | {a+b for a,b in zip(words,words[1:]) if a in plain and b in plain and len(a+b)>=7}
+
+
+# Keep attributes searchable, but don't infer identity or learn transitions
+# just because two people have the same attribute.
+_WORDS=re.compile(r"[^\W_]+")
+_FILLER=_IGNORE|set("""she him his her hers user please previous prior mentioned mention
+discussed discuss picked pick decide decided called named ask asked wanted needed
+again include included report reported check find look list compare recap both
+corrected correction actually instead changed revised updated wrong meant""".split())
+_DETAILS=set("""time date deadline due expiry expires before until location address place venue
+room price cost amount total number count years experience tickets seats requirement requirements
+role job position title company name born birthplace age birthday city lives live based work
+colour color cover backup start end opening closing hours schedule status forecast weather
+progress news result results report pickup contact email phone salary""".split())
+_NON_NAME=_FILLER|_DETAILS|set("""is do of in on at my me it he we by an to if so no yes
+new back review let summarize summarise updated cancelled canceled moved extended""".split())
+_REVISION=re.compile(r"(?i)\b(?:correction|corrected|incorrect|actually|i meant|instead|revised|"
+                     r"superseded|outdated|no longer|not mine|changed|moved|extended|cancelled|canceled|withdrawn)\b")
+_OWNERSHIP=re.compile(r"(?i)^\s*(?:(?:no|actually|correction)[, :]+)?(?:it|that|this)(?:['’]?s| is| was) "
+                      r"(?:his|her|their)\s+([\w -]{2,80}?)(?: +and)?[, .!–—-]+not mine[.! ]*$")
+
+
+def _notice_for(text,docs,now):
+    """Identify the disputed notice, never infer who the pronoun refers to."""
+    match=_OWNERSHIP.fullmatch(text)
+    if not match:return
+    topic=_topics(match[1])
+    if not topic or not topic-{'own','one','thing','other','same','personal','first','second','last'}:return
+    # A direct denial can arrive after a later hourly alert. Only associate
+    # an older notice when it explicitly assigns the same subject to the owner.
+    asserted=re.compile(r"(?i)\byour\s+"+re.escape(match[1].strip())+r"\b")
+    candidates=[d for d in docs if d[0]=='previous Telegram reply'
+                and 0<=now-d[1]<(7200 if asserted.search(d[2]) else 900)
+                and topic<=_topics(d[2])]
+    if len(candidates)!=1:return
+    notice=candidates[0]
+    body=notice[2]
+    if asserted.search(body):
+        # The source is disputed as a unit. The correction provides no
+        # affirmative identity, especially in a group conversation.
+        return notice
+    labels=re.findall(r"\b[A-Z][\w-]*(?: +[A-Z][\w-]*)*",_DATE.sub('',body))
+    names={name for label in labels if (name:=_names(label)) and name[0] not in
+           ('monday','tuesday','wednesday','thursday','friday','saturday','sunday','tomorrow','yesterday','pm','am')}
+    if (len(body)>500 or _REVISION.search(body) or not _one_subject('',body)
+            or len(names)>1
+            or re.search(r"(?i)\b(?:and|or|versus|while|whereas|either|both)\b|[;&]",body)):return
+    return notice
+
+
+def _topics(text):
+    return {word for word in _WORDS.findall(text.casefold()) if len(word)>=3 and word not in _FILLER}
+
+
+def _names(text):
+    """Use the first contiguous name, including short surnames."""
+    names=[]
+    for match in _WORDS.finditer(text):
+        word=match[0]
+        key=word.casefold()
+        if len(key)>=2 and word[0].isupper() and key not in _NON_NAME:
+            names.append(key)
+        elif names:break
+    return tuple(names)
+
+
+def _name_pattern(scope):
+    return re.compile(r"(?<!\w)"+r"[\W_]*".join(map(re.escape,scope))+r"(?!\w)",re.I)
+
+
+def _matches(scope,words,body):
+    if not scope:return True
+    if len(scope)==1 and len(scope[0])>=3:return scope[0] in words
+    # Match 'Blue Finch' and 'BlueFinch', never 'Blue ... Red Finch'.
+    return bool(_name_pattern(scope).search(body))
+
+
+class _ArchiveFacts:
+    """Lazy text analysis owned by one snapshot. Never cache live rows or query decisions."""
+    def __init__(self,doc):
+        self.body=doc[2]
+
+    @cached_property
+    def name(self):
+        return _names(self.body)
+
+    @cached_property
+    def revised(self):
+        return bool(_REVISION.search(self.body))
+
+    @cached_property
+    def fields(self):
+        return _fields(self.body)
+
+
+def _doc_name(doc,facts):
+    return facts[doc].name if facts and doc in facts else _names(doc[2])
+
+
+def _doc_fields(doc,facts):
+    return facts[doc].fields if facts and doc in facts else _fields(doc[2])
+
+
+def _scope(text,docs,facts=None):
+    names=_names(text)
+    if names:return names
+    # A lower-case query may still name someone in the index. Require the
+    # whole name even if a surname or the requested detail is very common.
+    candidates=_topics(text)-_DETAILS
+    if not candidates:return ()
+    best=()
+    for doc in docs:
+        name=_doc_name(doc,facts)
+        if len(name)>len(best) and name[0] in candidates and _matches(name,candidates,text):best=name
+    return best
+
+
+def _scoped_rows(scope,text,docs,sets,facts=None):
+    """Keep project qualifiers with their person. A shared first name alone
+    cannot select between two distinct full names."""
+    if not scope:return range(len(docs))
+    if len(scope)==1 and len(scope[0])>=3:
+        rows=[i for i,words in enumerate(sets) if scope[0] in words]
+    else:
+        pattern=_name_pattern(scope)
+        rows=[i for i,doc in enumerate(docs) if pattern.search(doc[2])]
+    if len(scope)==1:
+        names={name for i in rows if len(name:=_doc_name(docs[i],facts))>1 and name[0]==scope[0]}
+        if len(names)>1:return []
+    extra=_topics(text)-_DETAILS-set(scope)
+    if extra:
+        qualified=[i for i in rows if extra<=sets[i]]
+        if qualified:return qualified
+    return rows
+
+
+def _fields(text):
+    words=_topics(text)
+    fields=words&_DETAILS
+    if _DUE.search(text):fields.add('deadline')
+    if 'experience' in words:fields.add('years')
+    if 'born' in words or {'birth','place'}<=words:fields.add('birthplace')
+    if 'colour' in words:fields.add('color')
+    return fields
+
+
+def _corrections(query,scope,docs,sets,*,scoped=False,facts=None):
+    """Identify revisions before truncating the ranked list. Never retract
+    another subject's claims or treat a lookup snippet as a correction."""
+    topics=_topics(query)-_DETAILS
+    fields=_fields(query)
+    revisions=set()
+    latest={}
+    for i,(source,stamp,body) in enumerate(docs):
+        if source not in ('past chat','past answer','previous Telegram reply','disputed notice'):continue
+        if scope:
+            if not scoped and not _matches(scope,sets[i],body):continue
+        elif not topics or not topics<=sets[i]:continue
+        cached=facts.get(docs[i]) if facts else None
+        if not (cached.revised if cached else _REVISION.search(body)):continue
+        attrs=_doc_fields(docs[i],facts)
+        for attr in attrs:latest[attr]=max(stamp,latest.get(attr,0))
+        if not fields or not attrs or fields&attrs:revisions.add(i)
+    if not latest:return revisions,set()
+    stale=set()
+    for j,(source,stamp,body) in enumerate(docs):
+        if (source not in ('past chat','past answer','previous Telegram reply','previous lookup')
+                or (not scoped and not _matches(scope,sets[j],body)) or (not scope and not topics<=sets[j])):continue
+        if any(latest.get(attr,0)>stamp for attr in _doc_fields(docs[j],facts)):stale.add(j)
+    return revisions-stale,stale
+
+
+def _revised(text,items):
+    """Don't give a definitive shortcut across a correction, even a user-only turn."""
+    scope=_names(text)
+    for item in items:
+        if item.get('source')=='disputed notice':return True
+        body=item.get('text','')
+        if not _REVISION.search(body):continue
+        if scope and _names(body) and not _matches(scope,terms(body),body):continue
+        fields,attrs=_fields(text),_fields(body)
+        if not fields or not attrs or fields&attrs:return True
+    return False
+
+
+_ACTOR=re.compile(r"\b([A-Z][\w-]*(?: +[A-Z][\w-]*){0,3})(?:['’]s\b| +(?:is|was|were|has|had|"
+                  r"needs?|needed|wants?|wanted|requires?|required|asked|requested|lives?|lived|works?|worked)\b)")
+
+
+def _one_subject(question,answer):
+    """Do not treat an entire paragraph (or the paired question) as one claim."""
+    scope=_names(question)
+    actors={name for match in _ACTOR.finditer(answer) if (name:=_names(match[1]))}
+    if len(actors)>1:return False
+    if not actors or not scope:return True
+    actor=next(iter(actors))
+    return actor==scope or ''.join(actor)==''.join(scope)
+
+
+def _read_question(ask):
+    return (len(ask)<=200 and not _REVISION.search(ask)
+            and not re.search(r"(?i)\b(?:send|approve|apply|delete|buy|book|cancel|pay|post|publish|forward|submit|schedule a|remind me)\b",ask)
+            and (ask.rstrip().endswith('?') or re.match(
+                r"(?i)^(?:what|which|when|where|how|who|any|is|are|did|do|show|tell)\b",ask)))
 
 
 def encode_server():
@@ -149,6 +354,7 @@ def similarities(w,query,docs,warm=False):
 
 
 def history(w,chat,anchor,*,indexed=False):
+    if chat!=w.owner() or not str(anchor).isdigit():return []
     db=w.home('q')/'state.db'
     if not db.is_file():return []
     # Keep original compacted turns, never hidden, discarded, tool, group or cron messages.
@@ -177,17 +383,22 @@ def history(w,chat,anchor,*,indexed=False):
 
 
 def archive(w,chat,anchor,turns,ids=None):
+    if chat!=w.owner() or not str(anchor).isdigit():return []
     docs=[]
     def add(source,stamp,body):
         if safe(w,body):
             docs.append((source,int(stamp),' '.join(body.split())[:1150]))
-    for _,(stamp,ask,answer) in turns:
+    disputes=[]
+    for mid,(stamp,ask,answer) in turns:
+        if not str(mid).isdigit() or int(mid)>=int(anchor):continue
+        if _OWNERSHIP.fullmatch(ask) and safe(w,ask):disputes.append((int(mid),stamp,ask))
         add('past chat',stamp,'User: '+ask+(' / Q: '+answer if answer else ''))
     # Gateway-delivered updates and short direct replies can bypass the agent transcript.
     index=w.home('q')/'state/rich_sent_index.json'
     try:
         recent=json.loads(index.read_text())
         seen={d[2].split(' / Q: ')[-1] for d in docs}
+        deliveries={}
         for key,entry in list(recent.items())[-300:]:
             owner,_,mid=key.partition(':')
             if owner!=chat or not mid.isdigit() or int(mid)>=int(anchor) or not isinstance(entry,dict):continue
@@ -197,12 +408,22 @@ def archive(w,chat,anchor,turns,ids=None):
             if re.search(r'(?i)approve|allow once|approval|send this|ready to send|^⚠|^⌛',body):continue
             if not isinstance(entry.get('ts'),(int,float)):continue
             add('previous Telegram reply',entry['ts'],body)
+            deliveries[len(docs)-1]=int(mid)
+        # Rebuild the link only from earlier deliveries in this owner's
+        # snapshot. A disputed notice cannot supply a quote or agenda hint.
+        for mid,stamp,ask in disputes:
+            earlier=[docs[i] for i,outgoing in deliveries.items() if outgoing<mid]
+            notice=_notice_for(ask,earlier,stamp)
+            if notice:
+                docs[docs.index(notice)]=('disputed notice',stamp,
+                    ('User: '+ask+' / Earlier notice: '+notice[2])[:1150])
     except (OSError,ValueError,AttributeError):
         pass
     return docs
 
 
 def live(w,chat):
+    if chat!=w.owner():return []
     docs=[]
     def add(source,stamp,body):
         if safe(w,body):
@@ -223,6 +444,7 @@ def live(w,chat):
 
 
 def records(w,chat,anchor):
+    if chat!=w.owner() or not str(anchor).isdigit():return []
     ready=current(w,chat,anchor)
     if ready:
         docs=list(ready['archive'])
@@ -237,7 +459,7 @@ def records(w,chat,anchor):
         for (owner,mid),(stamp,subject,parts) in _related.items():
             if owner==chat and int(mid)<int(anchor) and 0<=time.time()-stamp<900:
                 for source,body in parts:
-                    docs.append((source,int(stamp),(subject+' / '+body)[:1150]))
+                    docs.append((source,int(stamp),(subject.replace(' / ',' ')+' / '+body)[:1150]))
     return docs
 
 
@@ -251,7 +473,7 @@ def signature(w):
     def version(p):
         try:
             st=p.stat()
-            return st.st_ino,st.st_size,st.st_mtime_ns
+            return st.st_dev,st.st_ino,st.st_size,st.st_mtime_ns,st.st_ctime_ns
         except OSError:return None
     return tuple(version(folder/f) for f in ('state.db','state.db-wal','state/rich_sent_index.json'))
 
@@ -261,58 +483,106 @@ def routines(w,turns,now):
     zone=w.continuity.ZONE
     local=datetime.fromtimestamp(now,zone)
     days={}
-    for _,(stamp,ask,_) in turns:
-        if not 0<=now-stamp<42*86400 or len(ask)>220:continue
+    for _,(stamp,ask,answer) in turns:
+        if not (0<=now-stamp<42*86400 and safe(w,ask) and _read_question(ask)
+                and safe(w,answer) and not _REVISION.search(answer)):continue
         when=datetime.fromtimestamp(stamp,zone)
         delta=abs(local.hour-when.hour)
         near=min(delta,24-delta)<=2
         weight=(1+int(near)+.3*(local.weekday()==when.weekday()))/(1+(now-stamp)/1209600)
-        for term in terms(ask):
-            if len(term)<4 or not term.isalpha() or term not in ask.casefold():continue
-            by_day=days.setdefault(term,{})
+        names=_names(ask)
+        topics=_topics(ask)
+        for term in topics-_DETAILS or topics:
+            if len(term)<3 or not term.isalpha():continue
+            by_day=days.setdefault((term,names),{})
             by_day[when.date()]=max(weight,by_day.get(when.date(),0))
-    return sorted(((k,sum(ds.values())) for k,ds in days.items() if len(ds)>=2),
-                  key=lambda x:(-x[1],x[0]))[:12]
+    weights={}
+    for (term,_),dates in days.items():
+        if len(dates)>=2:weights[term]=max(weights.get(term,0),sum(dates.values()))
+    return sorted(weights.items(),key=lambda x:(-x[1],x[0]))[:12]
 
 
 def followup_weights(w,turns,now):
     """Learn likely next subjects only from repeated owner question sequences."""
-    recent=sorted((stamp,ask) for _,(stamp,ask,_) in turns if 0<=now-stamp<42*86400)
+    recent=sorted(((stamp,ask) for _,(stamp,ask,_) in turns if 0<=now-stamp<42*86400),
+                  key=lambda pair:pair[0])
     if not recent or now-recent[-1][0]>1800:return {}
     def subjects(ask):
-        return {v for v in terms(ask) if len(v)>=4 and v in ask.casefold() and v.isalpha()}
+        if not safe(w,ask) or not _read_question(ask):return set()
+        return {v for v in _topics(ask)-_DETAILS if v.isalpha()}
     here=subjects(recent[-1][1])
     if not here:return {}
     support={}
     for (start,before),(end,after) in zip(recent,recent[1:]):
         if not 0<end-start<=900 or not after.strip().endswith('?'):continue
-        if not (here & subjects(before)):continue
+        if here!=subjects(before):continue
         for term in subjects(after)-here:
             support.setdefault(term,set()).add(datetime.fromtimestamp(end,w.continuity.ZONE).date())
     return {term:len(days) for term,days in support.items() if len(days)>=2}
 
 
-def anticipate(turns,likely,index):
-    """Warm concrete prior questions that recur at this local time, across different days."""
+def anticipate(turns,likely,index,facts=None):
+    """Prelink only answered questions with evidence for the same subject."""
     weights=dict(likely)
     candidates={}
-    for _,(stamp,ask,_) in turns:
-        if len(ask)>200 or not (ask.endswith('?') or re.match(
-                r"(?i)^(?:what|which|when|where|how|who|any|is|are|did|do|show|tell)\b",ask)):
-            continue
-        keys=terms(ask)
-        # Disregard generic intersections such as a shared word like 'forecast'.
-        significant={t for t in keys if len(t)>=4 and t in ask.casefold()}
+    for _,(stamp,ask,answer) in turns:
+        if not answer or not _read_question(ask) or _REVISION.search(answer):continue
+        keys=_topics(ask)
+        significant=keys-_DETAILS or keys
         matching=significant & weights.keys()
-        if not matching or len(matching)*2<=len(significant):continue
+        if not matching or not set(_names(ask))<=matching:continue
         score=sum(weights[t] for t in matching)/len(significant)
-        candidates[tuple(sorted(significant))]=(score,stamp,ask,keys)
+        candidates[tuple(sorted(keys))]=(score,stamp,ask,keys)
     questions=[]
+    docs=list(index)
+    sets=list(index.values())
     for _,_,ask,keys in sorted(candidates.values(),reverse=True)[:8]:
-        ranked=sorted(((len(keys&words),d[1],d) for d,words in index.items()
-                       if len(keys&words)>=max(1,len(keys)//2+1)),reverse=True)
-        if ranked:questions.append((ask,[d for _,_,d in ranked[:3]]))
+        scope=_names(ask)
+        rows=_scoped_rows(scope,ask,docs,sets,facts)
+        if not rows:continue
+        _,stale=_corrections(ask,scope,docs,sets,facts=facts)
+        support=[docs[i] for i in rows if i not in stale and keys<=sets[i]
+                 and prior_answer(docs[i][0],docs[i][2]) and not _REVISION.search(docs[i][2])]
+        if support:questions.append((ask,sorted(support,key=lambda d:-d[1])[:3]))
     return questions
+
+
+def _activity_topics(w,owner,now):
+    """Only local, confirmed events can boost a previous question. No event payload enters recall."""
+    if not hasattr(w,'recent_activity'):return {}
+    try:
+        events=w.recent_activity(owner,screening=True)
+    except (OSError,sqlite3.Error,ValueError):
+        return {}
+    weights={}
+    for event in events:
+        kind=event.get('kind')
+        if kind not in ('connected','recovered','verified_action'):continue
+        stamp=event.get('verified_at') if kind=='recovered' else event.get('at')
+        if not isinstance(stamp,(int,float)) or not 0<=now-stamp<86400:continue
+        label=event.get('action' if kind=='verified_action' else 'app')
+        if not safe(w,label) or not re.fullmatch(r'[a-z0-9_-]{2,64}',label):continue
+        for term in _topics(label)-{'create','move','form','web'}:
+            weights[term]=max(weights.get(term,0),3/(1+(now-stamp)/21600))
+    return weights
+
+
+def _recent_space_topics(w,owner,now):
+    """Rank only matching prior questions. Never import page HTML or saved records."""
+    if owner!=w.owner():return {}
+    path=w.home('q')/'space-state'/'.last-interaction'
+    try:
+        if path.is_symlink() or path.stat().st_size>400:return {}
+        event=json.loads(path.read_bytes())
+        if event.get('status')!=200 or event.get('action') not in ('state','open'):return {}
+        if not 0<=now-event['at']<600 or not re.fullmatch('[a-f0-9]{32}',event['id']):return {}
+        meta=w.space_links.metadata(w.home('q')/'spaces'/(event['id']+'.json'))
+        if meta['id']!=event['id'] or meta['updated']>event['at'] or meta['expires']<=now:return {}
+        name=meta['title']
+        if not safe(w,name) or len(name)>52:return {}
+        return {t:3 for t in _topics(name)-_DETAILS if t.isalpha() and len(t)>=4}
+    except (OSError,ValueError,KeyError,TypeError,AttributeError):
+        return {}
 
 
 def refresh(w):
@@ -322,22 +592,36 @@ def refresh(w):
     now=int(time.time())
     version=signature(w)
     limit=2**63-1
-    turns=history(w,owner,limit,indexed=True)
-    ids=[int(mid) for mid,_ in turns]
-    docs=archive(w,owner,limit,turns,ids)
+    previous=_ready
+    # Reuse only a short-lived identical archive. Never extend its original age.
+    # Live work, corrections on changed files and urgency are recomputed every pass.
+    same=bool(previous and previous.get('owner')==owner and previous.get('version')==version
+              and previous.get('folder')==w.home('q') and previous.get('turns') is not None
+              and 0<=now-previous['built']<110)
+    if same:
+        turns,docs,high=previous['turns'],previous['archive'],previous['high']
+    else:
+        turns=history(w,owner,limit,indexed=True)
+        ids=[int(mid) for mid,_ in turns]
+        docs=archive(w,owner,limit,turns,ids)
+        high=max(ids,default=0)
     active=live(w,owner)
     weights=Counter(dict(routines(w,turns,now)))
     transitions=followup_weights(w,turns,now)
     weights.update(transitions)
+    activity=_activity_topics(w,owner,now)
+    weights.update(activity)
+    weights.update(_recent_space_topics(w,owner,now))
     likely=weights.most_common(12)
     # Prepare the evidence for repeated subjects and unfinished work ahead of time.
     # Only use live rows after re-reading the current revision on a real request.
     topics={k for k,_ in likely}
     for _,_,body in active:topics.update(terms(body.split(' / ')[0]))
-    index={d:terms(d[2]) for d in docs}
-    packs={k:sorted((d for d in docs if k in index[d]),key=lambda d:-d[1])[:4]
-           for k in topics if len(k)>=4}
-    high=max(ids,default=0)
+    index=previous['index'] if same else {d:terms(d[2]) for d in docs}
+    packs={k:[] for k in topics if len(k)>=4}
+    for doc in sorted(docs,key=lambda d:-d[1]):
+        for term in index[doc] & packs.keys():
+            if len(packs[term])<4:packs[term].append(doc)
     if owner!=w.owner():return
     if version!=signature(w):
         # A concurrent arrival invalidates the snapshot, not its embeddings.
@@ -345,10 +629,15 @@ def refresh(w):
         request_refresh()
         similarities(w,'context',[d[2] for d in docs+active],True)
         return
-    prepared=dict(owner=owner,at=now,version=version,high=high,archive=docs,index=index,
-                  likely=likely,transitions=transitions,active=active,packs=packs,questions=anticipate(turns,likely,index))
+    eligible=[turn for turn in turns if 0<=now-turn[1][0]<42*86400]
+    facts=previous['facts'] if same else {doc:_ArchiveFacts(doc) for doc in index}
+    questions=anticipate(eligible,likely,index,facts)
+    prepared=dict(facts=facts,owner=owner,at=now,version=version,high=high,archive=docs,index=index,
+                  turns=turns,folder=w.home('q'),built=previous['built'] if same else now,
+                  likely=likely,transitions=transitions,active=active,packs=packs,questions=questions)
     _ready=prepared
-    similarities(w,'context',[d[2] for d in docs+active],True)
+    if not same or active!=previous['active'] or questions!=previous['questions']:
+        similarities(w,'context',[d[2] for d in docs+active]+[ask for ask,_ in questions],True)
     return prepared
 
 
@@ -360,8 +649,8 @@ def request_refresh():
 def current(w,chat,anchor):
     loop=getattr(sys,'_private_q_recall_loop',None)
     ready=loop[2]() if loop else _ready
-    if not ready or ready['owner']!=chat or chat!=w.owner() or int(anchor)<=ready['high']:return
-    if not 0<=time.time()-ready['at']<120 or ready['version']!=signature(w):
+    if not ready or ready['owner']!=chat or chat!=w.owner() or not str(anchor).isdigit() or int(anchor)<=ready['high']:return
+    if not 0<=time.time()-ready.get('built',ready['at'])<120 or ready['version']!=signature(w):
         request_refresh()
         return
     return ready
@@ -423,7 +712,7 @@ def remember(chat,anchor,text,items):
 def previous(chat,anchor):
     with _lock:
         return max(((int(mid),text,items) for (owner,mid),(stamp,text,items) in _turns.items()
-                    if owner==chat and int(mid)<int(anchor) and time.monotonic()-stamp<900),
+                    if owner==chat and int(mid)<int(anchor) and 0<=time.monotonic()-stamp<900),
                    default=(0,'',[]))[1:]
 
 
@@ -432,43 +721,76 @@ def retrieve(w,chat,anchor,text,reply=''):
             or text.startswith('/') or w.adaptive.greeting(text)):return []
     if reply:
         # A native quote takes precedence even when the quote isn't in our index.
+        if not str(reply).isdigit() or int(reply)>=int(anchor):return []
         with w.db(readonly=True) as c:
             ref=c.execute('SELECT anchor FROM conversation_outputs WHERE chat=? AND mid=?',(chat,str(reply))).fetchone()
+        if not ref or not str(ref[0]).isdigit() or int(ref[0])>=int(reply):return []
         with _lock:
-            found=_turns.get((chat,str(ref[0]))) if ref else None
-        if not found or time.monotonic()-found[0]>=900:return []
-        with _lock:
+            found=_turns.get((chat,str(ref[0])))
             old=_related.get((chat,str(ref[0])))
-        refs=[] if not old else [dict(source=k,at=w.conversation.clock(old[0]),text=v)
+        if not found or not 0<=time.monotonic()-found[0]<900:return []
+        refs=[] if not old or not 0<=time.time()-old[0]<900 else [dict(source=k,at=w.conversation.clock(old[0]),text=v)
                                  for k,v in old[2]]
         return (refs+found[2])[:4]
     docs=records(w,chat,anchor)
     query=text[:450]
     prior,related=previous(chat,anchor)
-    follow=bool(_FOLLOW.search(query))
+    if re.search(r"(?i)\bnot mine\b",text):
+        notice=_notice_for(text,docs,time.time())
+        items=[] if not notice else [dict(source=notice[0],at=w.conversation.clock(notice[1]),text=notice[2])]
+        remember(chat,anchor,text if notice else '',items)
+        return items
+    attributes=_topics(query)
+    follow=bool(_FOLLOW.search(query) or (attributes and attributes<=_DETAILS))
     keys=terms(query)
     ready=current(w,chat,anchor)
     index=ready['index'] if ready else {}
-    sets=[index.get(d) or terms(d[2]) for d in docs]
-    freq=Counter(v for words in sets for v in words)
-    # A new name after "what about" is a topic switch even when the index
-    # has no hits. Pronouns and details from the last answer can inherit it.
-    if follow and prior:
-        known=terms(prior)
-        for item in related:known.update(terms(item["text"]))
-        explicit=re.match(r"(?i)^(?:what about|how about|and|also)\s+(.+)",query)
-        fresh=keys-known
-        if explicit and fresh and not any(freq[k] for k in fresh):
-            named={v.casefold() for v in re.findall(r"\b[A-Z][\w-]{2,}",explicit[1])}
-            if not (keys & known) or named & fresh:
-                remember(chat,anchor,text,[])
-                return []
-        if not fresh or (not explicit and keys & terms(prior)):
-            query=prior+' / '+query
-            keys.update(terms(prior))
-    if not keys and not follow:
+    facts=ready.get("facts") if ready else None
+    scope=_scope(query,docs,facts)
+    inherited=False
+    pronoun=re.search(r"(?i)\b(?:he|his|him|she|her|hers|they|their|them|its)\b",query)
+    if pronoun and not scope and (dispute:=_OWNERSHIP.fullmatch(prior)):
+        # Carry the correction together with its notice, never the old
+        # wording in isolation or as evidence of the owner's own activity.
+        same=_topics(dispute[1])&_topics(query)
+        items=[dict(source='past chat',text='User: '+prior),*related] if same and related else []
+        remember(chat,anchor,text,items)
+        return items
+    if pronoun and not scope and not prior:
         remember(chat,anchor,text,[])
         return []
+    sets=[index[d] if d in index else terms(d[2]) for d in docs]
+    if follow and prior and not scope:
+        root=prior.partition(' / ')[0]
+        fresh=_topics(query)-_topics(root)-_DETAILS
+        if not fresh or pronoun or any(fresh<=terms(item['text']) for item in related):
+            scope=_scope(root,docs,facts)
+            query=root+' / '+query
+            keys.update(terms(root))
+            inherited=True
+        elif any(not any(k in words for words in sets) for k in fresh):
+            remember(chat,anchor,text,[])
+            return []
+    if not _topics(query) and not scope:
+        remember(chat,anchor,text,[])
+        return []
+    rows=_scoped_rows(scope,query,docs,sets,facts)
+    if not rows:
+        remember(chat,anchor,query,[])
+        return []
+    # IDF uses every record (including duplicates), even for a scoped
+    # answer. Only shared query terms participate in lexical scoring.
+    freq=Counter(k for words in sets for k in keys & words)
+    if scope:
+        docs=[docs[i] for i in rows]
+        sets=[sets[i] for i in rows]
+    # "Which city?" continues a question about someone's birthplace.
+    # Keep that relation local to the follow-up: a work city is independent.
+    focus=text if scope else query
+    if inherited and attributes=={'city'} and 'birthplace' in _fields(root):
+        focus=root
+    detail=_fields(focus)
+    revisions,stale=_corrections(focus,scope,docs,sets,scoped=True,facts=facts)
     sims=similarities(w,query,[d[2] for d in docs]) if docs else []
     # A prediction can break a tie on a subject the user actually mentioned.
     # No implicit intent, unsolicited notifications or actions from a forecast.
@@ -480,25 +802,29 @@ def retrieve(w,chat,anchor,text,reply=''):
             if len(keys&topic)*2>len(keys|topic):anticipated.update(support)
     ranked=[]
     for i,words in enumerate(sets):
+        if i in stale:continue
         shared=words & keys
         lexical=sum(math.log((len(docs)+1)/freq[k]) for k in shared)
         score=min(lexical,10)*.14+sims[i]
-        if docs[i] in anticipated:score+=.30
-        elif docs[i] in expected:score+=.14
+        if shared and docs[i] in anticipated:score+=.30
+        elif shared and docs[i] in expected:score+=.14
         if shared and docs[i][0] in ('work','calendar','task list'):score+=.28
-        if (shared and lexical>=.65) or sims[i]>=.48:
-            ranked.append((score,docs[i][1],i))
+        if scope:score+=.35
+        if scope or (shared and lexical>=.65) or sims[i]>=.48 or i in revisions:
+            relevant=bool(scope and detail and detail&_doc_fields(docs[i],facts))
+            ranked.append((i in revisions,relevant,score,docs[i][1],i))
     ranked.sort(reverse=True)
-    picks=[i for score,_,i in ranked if score>=ranked[0][0]*.5][:4]
-    # Expand one hop through uncommon terms in the best hit, including facts
-    # which appeared only in the answer and were never in the current query.
-    if picks:
-        links={k for k in sets[picks[0]] if len(k)>=6 and 1<freq[k]<=4}
-        if links:
-            extra=sorted((len(links&words),docs[i][1],i) for i,words in enumerate(sets)
-                         if i not in picks and links&words and
-                         (len(links&words)>=2 or any(len(k)>=8 for k in links&words)))
-            picks.extend(i for _,_,i in reversed(extra[-2:]))
+    picks=[i for revised,relevant,score,_,i in ranked
+           if revised or (relevant==ranked[0][1] and (scope or score>=ranked[0][2]*.5))][:4]
+    # An answer can introduce a name the question didn't contain. Expand
+    # once through that name, never through a shared attribute or surname.
+    if picks and not scope and not revisions:
+        source,_,body=docs[picks[0]]
+        link=_names(prior_answer(source,body))
+        if len(link)>=2 or (len(link)==1 and len(link[0])>=8 and sum(link[0] in words for words in sets)<=4):
+            extra=sorted((docs[i][1],i) for i,words in enumerate(sets)
+                         if i not in picks and i not in stale and _matches(link,words,docs[i][2]))
+            picks.extend(i for _,i in reversed(extra[-2:]))
     out=[]
     budget=3200
     for i in picks:
@@ -506,7 +832,6 @@ def retrieve(w,chat,anchor,text,reply=''):
         if budget<100:break
         out.append(dict(source=source,at=w.conversation.clock(stamp),text=body[:budget]))
         budget-=len(body)
-    if follow and related and not out and not keys-terms(prior):out=related
     remember(chat,anchor,query,out)
     return out
 
@@ -516,11 +841,15 @@ def context(w,chat,anchor,text,view):
             or not str(anchor).isdigit() or chat!=w.owner()):return ''
     with _lock:
         saved=_turns.get((chat,str(anchor)))
-    if saved and time.monotonic()-saved[0]<120:
+    if saved and 0<=time.monotonic()-saved[0]<120:
         items=saved[2]
     else:
         items=retrieve(w,chat,anchor,text,view.get('reply'))
-    return ('\n'+_INSTRUCTION+'\n'+json.dumps(items,ensure_ascii=False)) if items else ''
+    if not items:return ''
+    instruction=_INSTRUCTION
+    if _OWNERSHIP.fullmatch(text) or any(item['source']=='disputed notice' for item in items):
+        instruction+=" The owner disputes the attribution in the earlier notice. Do not guess the person's identity."
+    return '\n'+instruction+'\n'+json.dumps(items,ensure_ascii=False)
 
 
 def associate(w,chat,mid,source,body):
@@ -529,7 +858,7 @@ def associate(w,chat,mid,source,body):
     now=time.time()
     with _lock:
         turn=_turns.get(key)
-        if not turn or time.monotonic()-turn[0]>900:return
+        if not turn or not turn[1] or not 0<=time.monotonic()-turn[0]<900:return
         parts=_related.get(key,(None,None,[]))[2]
         part=(source,' '.join(body.split())[:780])
         if part not in parts:parts.append(part)
@@ -540,13 +869,14 @@ def associate(w,chat,mid,source,body):
 
 def capture(w,chat,anchor,tool,result,status):
     """Carry readable, related fields that did not fit the last chat answer."""
-    if status in ('failed','error','denied') or not re.search(
+    if chat!=w.owner() or str(status).lower() in ('failed','error','denied','cancelled','canceled','blocked','timeout') or not re.search(
             r'(?i)(?:^|_)(?:read|fetch|search|lookup|list|get)(?:_|$)',tool):return
     if re.search(r'(?i)auth|credential|vault|password|secret|history|message|whatsapp|health|bank|payment',tool):return
     with _lock:
         turn=_turns.get((chat,str(anchor)))
     if not turn:return
     keys=terms(turn[1])
+    scope=_names(turn[1])
     if not keys:return
     fields={'title','summary','description','snippet','role','location','requirements',
             'responsibilities','subject','deadline','start','end','date','skills','status'}
@@ -557,10 +887,12 @@ def capture(w,chat,anchor,tool,result,status):
             except ValueError:return
         if isinstance(obj,list):
             for x in obj[:12]:scan(x,depth+1)
-        if not isinstance(obj,dict) or obj.get('error') or obj.get('successful') is False:return
+        if (not isinstance(obj,dict) or obj.get('error') or obj.get('successful') is False
+                or obj.get('success') is False or obj.get('ok') is False):return
         parts=[k+': '+s[:450] for k,s in obj.items() if k in fields and safe(w,s)]
         joined=' / '.join(parts)
-        if len(joined)>20 and keys&terms(joined):
+        words=terms(joined)
+        if len(joined)>20 and keys&words and _matches(scope,words,joined):
             associate(w,chat,anchor,'previous lookup',joined)
         for k,v in list(obj.items())[:24]:
             if isinstance(v,(dict,list)) or k=='text':scan(v,depth+1)
@@ -570,6 +902,7 @@ def capture(w,chat,anchor,tool,result,status):
 
 def excerpt(text,items):
     """Reuse a unique supporting sentence when both subject and detail are clear."""
+    if _revised(text,items):return
     query=terms(text)
     words={k for k in query if k in text.casefold() and len(k)>3} - {"include","mention","discuss"}
     if len(words)<2:return
@@ -585,7 +918,7 @@ def excerpt(text,items):
         for sentence in re.split(r'(?<=[.!?]) +',body):
             if not 12<len(sentence)<260 or not sentence.endswith(('.','!')):continue
             if re.search(r"(?i)\b(?:I|me|we|my|today|tomorrow|yesterday|now|here|they|it|sent|applied|verified|confirmed|submitted|approved|paid|cancelled|done)\b",sentence):continue
-            if words<=terms(sentence) and len(terms(sentence)-query)>=2:
+            if words<=terms(sentence) and len(terms(sentence)-query)>=2 and _one_subject(text,sentence):
                 hits.add(sentence)
     if len(hits)==1:return 'From earlier — “'+hits.pop()+'”'
 
@@ -598,7 +931,11 @@ def deadline_hints(w,chat,anchor,first,last):
     """Recall dated notices as historical evidence, without asserting they remain open."""
     if chat!=w.owner() or not str(anchor).isdigit():return []
     ready=current(w,chat,anchor)
-    docs=ready['archive'] if ready else archive(w,chat,anchor,[])
+    if ready:docs=ready['archive']
+    else:
+        try:turns=history(w,chat,anchor,indexed=True)
+        except sqlite3.Error:return []
+        docs=archive(w,chat,anchor,turns)
     seen=set()
     results={}
     now=time.time()
@@ -611,10 +948,11 @@ def deadline_hints(w,chat,anchor,first,last):
         ignored=_IGNORE|{"deadline","form","needs","date","there","earlier","notice","required","submit","before","until","must","expires","details"}
         words=[k for k in re.findall(r'[^\W\d_]{3,}',subject) if k not in ignored]
         if not words:continue
-        if re.search(r"(?i)\b(cancelled|canceled|updated|withdrawn|no longer|completed|confirmed|extended|changed|resolved)\b",line):
-            seen.update(words[:2])
+        key=_names(_DATE.sub(' ',line)) or (words[0],)
+        if _REVISION.search(line) or re.search(r"(?i)\b(updated|completed|confirmed|resolved)\b",line):
+            seen.add(key)
             continue
-        if words[0] in seen or not re.search(r"(?i)\b(deadline|needs?|due|submit\w*|expire\w*|required|must)\b",line):continue
+        if key in seen or not re.search(r"(?i)\b(deadline|needs?|due|submit\w*|expire\w*|required|must)\b",line):continue
         if re.search(r"(?i)\b(if|whether|unless|or|might|not|possibly|would|maybe|could)\b",line):continue
         dates=list(_DATE.finditer(line))
         if len(dates)!=1 or not _DUE.search(line[:dates[0].start()]):continue
@@ -624,7 +962,6 @@ def deadline_hints(w,chat,anchor,first,last):
         month=re.search('[A-Za-z]{3,}',raw)[0][:3].title()
         years=[int(n) for n in numbers if len(n)==4] or sorted({first.year,last.year})
         if not any(first<=date<=last for date in _matching_dates(numbers[0],month,years)):continue
-        key=words[0]
         detail=bool(re.search(r'(?i)\b(?:needs?|required|submit\w*|must)\b',line))
         # A restatement of the same date can be less useful than the original.
         # Never replace a newer date with an older one.
@@ -642,7 +979,7 @@ def _matching_dates(day,month,years):
 
 
 def can_quote(w,body):
-    if not safe(w,body) or len(body)>2400:return False
+    if not safe(w,body) or len(body)>2400 or _REVISION.search(body):return False
     return not re.search(r"(?i)\b(?:approve|approval|allow once|send this|payment|bank|medical|"
                  r"moved|cancelled|updated|correction|actually|revised|extended|changed|instead|superseded)\b",body)
 
@@ -674,7 +1011,7 @@ def quoted_fact(w,question,body):
 
 
 def past_deadline(text,items,*,anchored=False):
-    if not _DUE.search(text):return
+    if not _DUE.search(text) or _revised(text,items):return
     subjects=terms(text)-terms('due deadline before until expires expiry date time')
     subjects={k for k in subjects if k in text.casefold()}
     if anchored:subjects=set()
@@ -682,10 +1019,10 @@ def past_deadline(text,items,*,anchored=False):
     matches=set()
     for item in items:
         if item['source'] not in ('past chat','previous Telegram reply','past answer'):continue
-        body=item['text']
-        if item['source']=='past chat' and ' / Q: ' not in body:continue
-        for line in re.split(r'[.!?;\n]',body.split(' / Q: ')[-1]):
+        body=prior_answer(item['source'],item['text'])
+        for line in re.split(r'[.!?;\n]',body):
             if not subjects<=terms(line) or not _DUE.search(line):continue
+            if not _one_subject(text,line):return
             if re.search(r'(?i)\b(?:not|cancelled|changed|extended|updated|while|but|instead|no longer|or|and|if)\b',line):return
             dates=list(_DATE.finditer(line))
             if len(dates)!=1 or not re.search(r'\d',dates[0][0]):return
@@ -706,14 +1043,13 @@ def past_deadline(text,items,*,anchored=False):
 
 def answer(w,text,items):
     """One small read-only request to Q's configured provider. A miss defers to Hermes."""
-    if not items or not can_answer(w,text):return
+    if not items or not can_answer(w,text) or _revised(text,items):return
     if _DUE.search(text):
         return past_deadline(text,items)
     # A close paraphrase of a recently answered historical question can
     # use its own paired reply. Never replay an answer to a mutable query.
     if (re.search(r"(?i)\b(?:was|were|did)\b",text) and not re.match(r"(?i)^how (many|much|long)",text)
-            and len(terms(text))>=2 and not re.search(r"(?i)\b(it|that|this|there|them|they|he|she)\b",text)
-            and not any(re.search(r"(?i)\b(correction|actually|instead|revised|superseded)\b",x['text']) for x in items)):
+            and len(terms(text))>=2 and not re.search(r"(?i)\b(it|that|this|there|them|they|he|she|him|his|her|their)\b",text)):
         def signature_of(s):
             return tuple(re.findall(r"[^\W_]+",s.casefold().replace(" again","")))
         matching={row['text'].split(" / Q: ",1)[1] for row in items
@@ -722,6 +1058,7 @@ def answer(w,text,items):
         if len(matching)==1:
             old=matching.pop()
             if (len(old)<=160 and safe(w,old) and old.endswith('.') and not _WRITE.search(old)
+                    and _one_subject(text,old)
                     and not re.search(r"(?i)\b(?:today|tomorrow|yesterday|sent|received|approved|failed|submitted|paid|currently|now|sorry|cannot|unable|actually|correction)\b",old)
                     and not any(x['source'] in ('calendar','work','task list') for x in items)):
                 return old
@@ -734,6 +1071,7 @@ def answer(w,text,items):
             if row['source'] not in ('past chat','previous Telegram reply'):continue
             passage=row['text']
             if row['source']=='past chat' and ' / Q: ' not in passage:continue
+            if not _one_subject(text,prior_answer(row['source'],passage)):continue
             if row['source']=='past chat':
                 question,_,response=passage.partition(" / Q: ")
                 question=question.removeprefix("User: ").strip()
@@ -893,6 +1231,7 @@ def warm_client(w):
 
 def supported_answer(question,reply,items):
     """Require one scoped record to support the short answer, including numbers."""
+    if _revised(question,items):return False
     def facts(text):
         return set(re.findall(r"[^\W_]+",text.casefold()))-_IGNORE-{
             "a","an","it","is","he","she","her","him","his","in","at","of","on","as","by","to",
@@ -909,7 +1248,8 @@ def supported_answer(question,reply,items):
         source=item.get("source","")
         body=item.get("text","")
         answer=prior_answer(source,body) if source in ("past chat","past answer") else body
-        if not answer or not claimed<=facts(answer):continue
+        if not answer or not claimed<=facts(answer) or not _one_subject(question,answer):continue
+        if source=='past chat' and not _one_subject(body.partition(' / Q: ')[0],answer):continue
         if asked and not asked<=facts(body):continue
         if re.search(r"(?i)\b(?:corrected|incorrect|actually|instead|superseded|unconfirmed)\b",answer):continue
         return True

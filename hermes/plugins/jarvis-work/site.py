@@ -15,7 +15,33 @@ import ssl
 import subprocess
 import tempfile
 import time
-from urllib.parse import urlsplit,parse_qsl
+import zlib
+from urllib.parse import urljoin,urlsplit,parse_qsl,unquote,quote
+
+
+class PageError(ValueError):
+    """A permanent read failure. Never include remote content in the message."""
+    def __init__(self,kind,message,status=None):
+        self.kind=kind
+        self.status=status
+        super().__init__(message)
+
+
+class TemporaryFailure(OSError):
+    def __init__(self,kind,message,status=None):
+        self.kind=kind
+        self.status=status
+        super().__init__(message)
+
+
+class RateLimited(RuntimeError):
+    kind="rate_limit"
+    status=429
+
+
+class ResourceLimit(PageError):
+    def __init__(self,message):
+        super().__init__("limit",message)
 
 class HumanStep(ValueError):
     def __init__(self,site,kind):
@@ -84,15 +110,31 @@ def matches_pdf(body,headers,spec):
     return file_ok and fields==spec["values"]
 
 
+def _destination(url):
+    # Check raw input before urlsplit strips controls or normalizes the authority.
+    invalid=PageError("url","Use a valid public HTTPS URL without credentials or fragments.")
+    if (not isinstance(url,str) or len(url)>8192 or not url.startswith("https://")
+            or re.search(r"[\s\x00-\x1f\x7f\\#]",url)):
+        raise invalid
+    try:
+        parsed=urlsplit(url)
+        host=parsed.hostname
+    except ValueError:
+        raise invalid from None
+    if (not host or parsed.netloc!=host or len(host)>253
+            or not re.fullmatch(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}",host)
+            or host.endswith((".localhost",".local",".internal",".home.arpa",".onion"))
+            or parsed.path.startswith("//") or re.search(r"%(?![a-fA-F0-9]{2})",url)
+            or re.search(r"(?i)%(?:0[0-9a-f]|1[0-9a-f]|7f|5c)",url)):
+        raise invalid
+    return "https://"+host
+
+
 def origin(url):
-    parsed=urlsplit(url)
-    if (parsed.scheme!="https" or not parsed.hostname or parsed.port not in (443,None)
-          or parsed.username or parsed.password or parsed.fragment or parsed.query
-          or not re.fullmatch(r"[a-z0-9.-]+\.[a-z]{2,}",parsed.hostname) or
-          not url.startswith("https://"+parsed.hostname+"/") or "\\" in url
-          or re.search(r"[\x00-\x20]",url)):
-        raise ValueError("Use a public HTTPS URL on the connected site with no query string")
-    return "https://"+parsed.hostname
+    site=_destination(url)
+    if not url.startswith(site+"/") or "?" in url:
+        raise PageError("url","Use a public HTTPS URL on the connected site with no query string")
+    return site
 
 
 def locations(root,site):
@@ -211,26 +253,95 @@ def prune(root):
             continue
 
 
-def request(site,req,body):
+def _public_address(value):
+    addr=ipaddress.ip_address(value)
+    return (addr.is_global and not addr.is_multicast and not addr.is_reserved
+            and not addr.is_loopback and not addr.is_link_local and not addr.is_unspecified
+            and not (addr.version==6 and (addr.ipv4_mapped or addr.sixtofour or addr.teredo)))
+
+
+def _response_body(res,limit,deadline):
+    if res.length is not None and res.length>limit:
+        raise ResourceLimit("Response exceeds limit")
+    data=bytearray()
+    while len(data)<=limit:
+        if time.monotonic()>=deadline:raise TimeoutError()
+        chunk=res.read1(min(65536,limit+1-len(data)))
+        if not chunk:break
+        data.extend(chunk)
+    if len(data)>limit:raise ResourceLimit("Response exceeds limit")
+    if res.length:raise http.client.IncompleteRead(b"",res.length)
+    encoding=res.getheader("Content-Encoding","identity").strip().lower()
+    if encoding in ("gzip","deflate"):
+        try:
+            decoder=zlib.decompressobj(31 if encoding=="gzip" else 15)
+            data=decoder.decompress(data,limit+1)
+        except zlib.error:
+            raise PageError("encoding","Invalid compressed response.") from None
+        if len(data)>limit:raise ResourceLimit("Response exceeds limit")
+        if not decoder.eof or decoder.unused_data:
+            raise PageError("encoding","Incomplete or ambiguous compressed response.")
+    elif encoding not in ("","identity"):
+        raise PageError("encoding","Unsupported response encoding.")
+    return data
+
+
+def request(site,req,body,*,deadline=None):
+    if _destination(req["url"])!=site or req["method"] not in ("GET","POST") or (req["method"]=="GET" and body):
+        raise PageError("destination","Request outside the permitted site or method.")
     u=urlsplit(req["url"])
     name=urlsplit(site).hostname
-    addresses=socket.getaddrinfo(name,443,type=socket.SOCK_STREAM)
-    if not addresses or any(not ipaddress.ip_address(x[4][0]).is_global for x in addresses):
-        raise ValueError("No public destination")
-    client=http.client.HTTPSConnection(name,timeout=10,context=ssl.create_default_context())
-    client._create_connection=lambda *a,**kw:socket.create_connection((addresses[0][4][0],443),timeout=10)
-    allowed={"cookie","user-agent","accept","content-type","origin","referer","authorization","x-csrf-token","x-xsrf-token"}
-    headers={k:v for k,v in req["headers"].items() if k.lower() in allowed}
+    deadline=min(deadline or float("inf"),time.monotonic()+10)
     try:
-        client.request(req["method"],(u.path or "/")+("?"+u.query if u.query else ""),body or None,headers)
+        addresses=socket.getaddrinfo(name,443,type=socket.SOCK_STREAM)
+    except socket.gaierror as exc:
+        if exc.errno==socket.EAI_NONAME:
+            raise PageError("dns","Site name does not resolve.") from None
+        raise
+    if not addresses or any(not _public_address(x[4][0]) for x in addresses):
+        raise PageError("destination","No public destination")
+    # Fail over only while connecting, before TLS or any HTTP bytes. Keep SNI
+    # and certificate validation bound to the original name, never resolve again.
+    def dial(*args,**kwargs):
+        error=TimeoutError()
+        for family,kind,proto,_,address in addresses[:4]:
+            left=deadline-time.monotonic()
+            if left<=0:break
+            try:
+                sock=socket.socket(family,kind,proto)
+                try:
+                    sock.settimeout(min(3,left))
+                    sock.connect(address)
+                    sock.settimeout(max(.01,deadline-time.monotonic()))
+                    return sock
+                except Exception:
+                    sock.close()
+                    raise
+            except OSError as exc:
+                error=exc
+        raise error
+    client=http.client.HTTPSConnection(name,timeout=10,context=ssl.create_default_context())
+    client._create_connection=dial
+    allowed={"cookie","user-agent","accept","accept-language","content-type","origin","referer","authorization","x-csrf-token","x-xsrf-token"}
+    headers={k:v for k,v in req["headers"].items() if k.lower() in allowed}
+    headers["accept-encoding"]="gzip, deflate"
+    try:
+        target=(u.path or "/")+("?"+u.query if u.query else "")
+        client.request(req["method"],quote(target,safe="/?:@!$&'()*+,;=%-._~[]"),body or None,headers)
         res=client.getresponse()
-        limit=4_000_000 if req.get("static_workday") and name.endswith(".myworkdaycdn.com") else 2_000_000
-        data=res.read(limit+1)
-        if len(data)>limit:
-            raise ValueError("Response exceeds limit")
+        limit=4_000_000 if req.get("resource")=="script" or (req.get("static_workday") and name.endswith(".myworkdaycdn.com")) else 2_000_000
+        if sum(len(k)+len(v) for k,v in res.getheaders())>65536:
+            raise ResourceLimit("Response headers exceed limit")
+        if len(res.headers.get_all("location",[]))>1:
+            raise PageError("redirect","Ambiguous redirect destination.")
+        data=_response_body(res,limit,deadline)
         return dict(status=res.status,headers={k.lower():v for k,v in res.getheaders()
-                  if k.lower() in ("location","content-type","set-cookie","content-security-policy","content-encoding") or (req.get("static_workday") and k.lower()=="access-control-allow-origin")},
+                  if k.lower() in ("location","content-type","set-cookie","content-security-policy",
+                                   "x-content-type-options","x-frame-options","referrer-policy","retry-after")
+                  or (req.get("static_workday") and k.lower()=="access-control-allow-origin")},
                   body=base64.b64encode(data).decode())
+    except ssl.SSLCertVerificationError:
+        raise PageError("tls","Site certificate verification failed.") from None
     finally:
         client.close()
 
@@ -241,10 +352,36 @@ def generation(root,site):
 
 
 def public_origin(url):
+    site=_destination(url)
     parts=urlsplit(url)
-    if parts.query and re.fullmatch(r"(?:jobSeqNo|jobId|job_id|requisitionId)=[A-Za-z0-9_-]{1,90}",parts.query) and not parts.fragment:
-        return origin(url.split("?",1)[0])
-    return origin(url)
+    invalid=PageError("url","Use a direct public page without private or unsupported URL parameters.")
+    try:
+        path=unquote(parts.path,errors="strict")
+    except UnicodeError:
+        raise invalid from None
+    if (len(url)>2048 or re.search(r"(?i)%(?:2f|25|3f|23)",parts.path)
+            or any(segment in (".","..") for segment in path.split("/"))
+            or re.search(r"(?i)(?:^|[/;])(?:jsessionid|sessionid|token|access_token|password|api[_-]?key)[=/]",path)):
+        raise invalid
+    if "?" not in url or re.fullmatch(r"(?:jobSeqNo|jobId|job_id|requisitionId)=[A-Za-z0-9_-]{1,90}",parts.query):
+        return site
+    # A narrow public search/pagination vocabulary. Private reads and all
+    # submission/receipt URLs still go through the query-free origin().
+    if not parts.query or len(parts.query)>512 or parts.query.count("&")>=6:
+        raise invalid
+    seen=set()
+    for field in parts.query.split("&"):
+        key,_,value=field.partition("=")
+        try:
+            value=unquote(value,errors="strict")
+        except UnicodeError:
+            raise invalid from None
+        if (key in seen or key not in {"q","query","search","page","p","sort","order","lang","category","location","limit","offset"}
+                or not value.strip() or not re.fullmatch(r"[\w .+,~-]{1,120}",value)
+                or (key in {"page","p","limit","offset"} and not re.fullmatch(r"[0-9]{1,7}",value))):
+            raise invalid
+        seen.add(key)
+    return site
 
 
 def waiting_challenge(w,url):
@@ -280,111 +417,269 @@ def workday_asset(site,spec,req):
     if match:return match[1]
 
 
-def run(root,spec,transport=request,*,before_post=None,resolve_fields=None):
-    # Only the campaign host can supply a resolver. A page never chooses values.
-    if spec.get("receipt_only") and (spec.get("post") or spec["url"]!=spec.get("verify_url")):
-        raise ValueError("Receipt checks are read-only and bound to one destination")
-    spec=dict(spec,dynamic=resolve_fields is not None)
-    if resolve_fields and not (before_post and spec.get("application") and spec.get("post")):
-        raise ValueError("Missing application scope")
-    site=(public_origin(spec["url"]) if spec.get("public") and not spec.get("post") else origin(spec["url"]))
-    folder,path=locations(root,site)
+_REDIRECTS={301,302,303,307,308}
+_MAX_REQUESTS=75
+_MAX_BYTES=16_000_000
+_MAX_FRAME=750_000
+
+
+def _redirect(site,url,response,seen,public):
+    location=response["headers"].get("location","")
+    try:
+        if (not isinstance(location,str) or not location or location.startswith("///") or len(location)>2048
+                or re.search(r"[\x00-\x20\x7f\\#]",location)):
+            raise ValueError()
+        target=urljoin(url,location)
+        if public_origin(target)!=site or (not public and origin(target)!=site):
+            raise ValueError()
+        if re.search(r"(?i)(?:^|/)(?:log[-_]?out|sign[-_]?out|unsubscribe|delete|revoke|remove|checkout)(?:[/.;]|$)",
+                     unquote(urlsplit(target).path)):
+            raise ValueError()
+    except ValueError:
+        raise PageError("redirect","Blocked an unsafe or off-site redirect.",response["status"]) from None
+    if target==site:target+="/"
+    if target in seen or len(seen)>=5:
+        raise PageError("redirect","Redirect loop or too many redirects.",response["status"])
+    seen.add(target)
+    return target
+
+
+def _check_status(site,outcome,public):
+    status=outcome["status"]
+    if 200<=status<300:return
+    if status in (401,403,429,503):
+        sample=base64.b64decode(outcome.get("body","")[:66668]).lower()
+        if any(t in sample for t in (b"security check",b"verify you are human",b"complete the captcha",
+                                     b"checking your browser",b"just a moment...")):
+            raise HumanStep(site,"challenge")
+    if status==429:
+        raise RateLimited("The site rate-limited this request. Wait before trying again.")
+    if status==401 or (status==403 and not public):
+        raise HumanStep(site,"login")
+    if status in (408,425,500,502,503,504):
+        if outcome.get("headers",{}).get("retry-after"):
+            raise TemporaryFailure("retry_after",f"Site requested a later retry (HTTP {status}).",status)
+        raise TemporaryFailure("http",f"Temporary site error (HTTP {status}).",status)
+    kind={403:"forbidden",404:"not_found",410:"gone"}.get(status,"http")
+    raise PageError(kind,f"Page unavailable (HTTP {status}).",status)
+
+
+class _Budget:
+    """One allowance across browser restarts, redirects and Workday assets."""
+    def __init__(self,transport):
+        self.transport=transport
+        self.deadline=time.monotonic()+50
+        self.requests=0
+        self.frames=0
+        self.remaining=_MAX_BYTES
+
+    def fetch(self,site,req,body):
+        if time.monotonic()>=self.deadline:raise TimeoutError()
+        if self.requests>=_MAX_REQUESTS or self.remaining<=0:
+            raise ResourceLimit("Browser request or download limit reached.")
+        self.requests+=1
+        if self.transport is None:
+            response=request(site,req,body,deadline=self.deadline)
+        else:
+            response=self.transport(site,req,body)
+        encoded=response.get("body","")
+        self.remaining-=len(encoded)//4*3-encoded[-2:].count("=")
+        if self.remaining<0:raise ResourceLimit("Browser download limit reached.")
+        return response
+
+
+@contextlib.contextmanager
+def _worker(command,budget,spec):
+    # Bound both directions, including partial lines and a stalled pipe reader.
+    proc=subprocess.Popen(command,stdin=subprocess.PIPE,stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL,bufsize=0)
+    try:
+        os.set_blocking(proc.stdin.fileno(),False)
+        os.set_blocking(proc.stdout.fileno(),False)
+        with selectors.DefaultSelector() as selector:
+            def exchange(payload):
+                budget.frames+=1
+                if budget.frames>200:raise ResourceLimit("Browser message limit reached.")
+                deadline=min(budget.deadline,time.monotonic()+(32 if spec.get("post") else 18))
+                def wait(stream,event):
+                    selector.register(stream,event)
+                    try:
+                        left=deadline-time.monotonic()
+                        if left<=0 or not selector.select(left):raise TimeoutError()
+                    finally:
+                        selector.unregister(stream)
+                data=memoryview((json.dumps(payload)+"\n").encode())
+                if len(data)>8_000_000:raise ResourceLimit("Browser input exceeds limit.")
+                while data:
+                    wait(proc.stdin,selectors.EVENT_WRITE)
+                    data=data[os.write(proc.stdin.fileno(),data):]
+                line=bytearray()
+                limit=7_500_000 if spec.get("post") and spec.get("pdf_bytes") else _MAX_FRAME
+                while not line.endswith(b"\n"):
+                    wait(proc.stdout,selectors.EVENT_READ)
+                    chunk=os.read(proc.stdout.fileno(),65536)
+                    if not chunk:raise TemporaryFailure("worker","Browser stopped before completing the page.")
+                    line.extend(chunk)
+                    if len(line)>limit:raise ResourceLimit("Browser output exceeds limit.")
+                message=json.loads(line)
+                if not isinstance(message,dict):raise ValueError()
+                if len(line)>_MAX_FRAME and message.get("request",{}).get("method")!="POST":
+                    raise ResourceLimit("Browser output exceeds limit.")
+                return message
+            yield exchange
+    finally:
+        proc.stdin.close()
+        try:
+            proc.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+        proc.stdout.close()
+
+
+def _asset(budget,site,spec,req,cdn):
+    """The only off-origin exception. No cookies, per-page headers or state."""
+    url=req["url"]
+    locale=req.get("resource") in ("fetch","xhr")
+    headers={"origin":site} if locale else {}
+    def get(target):
+        return budget.fetch(cdn,dict(url=target,method="GET",headers=headers,static_workday=True),b"")
+    asset=get(url)
+    if asset["status"] in _REDIRECTS:
+        target=urljoin(url,asset["headers"].get("location",""))
+        if (target==url or workday_asset(site,spec,dict(req,url=target))!=cdn
+                or re.sub(r"/[0-9]+(?:\.[0-9]+){1,4}/","/",urlsplit(target).path)!=urlsplit(url).path):
+            return dict(deny=True)
+        asset=get(target)
+    mime=asset["headers"].get("content-type","").split(";")[0].strip().lower()
+    cors=asset["headers"].get("access-control-allow-origin")
+    if locale and asset["status"]==200 and mime=="application/json" and cors in (site,"*"):
+        return dict(asset,headers={"content-type":mime,"access-control-allow-origin":cors})
+    if not locale and asset["status"]==200 and mime in ("text/css","text/javascript","application/javascript"):
+        return dict(asset,headers={"content-type":mime})
+    return dict(deny=True)
+
+
+@contextlib.contextmanager
+def _session(root,site,spec):
+    # Stateless reads never open a private session. Keep the per-site lock
+    # for submissions and receipt checks even when the form is anonymous.
+    if spec.get("public") and not spec.get("post") and not spec.get("receipt_only") and "generation" not in spec:
+        yield 0,{"cookies":[],"origins":[]}
+        return
+    _,path=locations(root,site)
     with open(str(path)+".lock","a") as lock:
         fcntl.flock(lock,fcntl.LOCK_EX)
-        public=spec.get("public") is True
-        if public and spec.get("post") and not (spec.get("application") and before_post):
-            raise ValueError("Public applications require a live authorization")
-        if public:
-            expires,state=0,{"cookies":[],"origins":[]}
-        else:
-            expires,state=read_state(root,site)
-        vault_binding=state.pop("vault_binding",None)
         if "generation" in spec and spec["generation"]!=generation(root,site):
             raise HumanStep(site,"login")
-        command=["docker","run","--rm","-i","--network=none","--read-only","--cap-drop=ALL",
-            "--security-opt=no-new-privileges","--memory=768m","--cpus=1","--pids-limit=180",
-            "--shm-size=128m","--tmpfs=/tmp:rw,nosuid,nodev,size=192m",
-            "--entrypoint","python","q-private-web:1","-B","-c",
-            Path(__file__).with_name("page_worker.py").read_text()]
-        if spec.get("post") or spec.get("receipt_only"):
-            if any(origin(spec[k])!=site for k in ("post","verify_url") if k in spec):
-                raise ValueError("All form pages must use the connected site")
+        yield (0,{"cookies":[],"origins":[]}) if spec.get("public") else read_state(root,site)
+
+
+def run(root,spec,transport=None,*,before_post=None,resolve_fields=None):
+    # Only the campaign host can supply a resolver. A page never chooses values.
+    if type(spec.get("public",False)) is not bool:
+        raise PageError("scope","Invalid session scope.")
+    public=spec.get("public",False)
+    read_only=not spec.get("post") and not spec.get("receipt_only")
+    if spec.get("receipt_only") and (spec.get("post") or spec["url"]!=spec.get("verify_url")):
+        raise ValueError("Receipt checks are read-only and bound to one destination")
+    if resolve_fields and not (before_post and spec.get("application") and spec.get("post")):
+        raise ValueError("Missing application scope")
+    if public and spec.get("post") and not (spec.get("application") and before_post):
+        raise ValueError("Public applications require a live authorization")
+    site=public_origin(spec["url"]) if public and read_only else origin(spec["url"])
+    if "follow" in spec:
+        steps=spec["follow"]
+        if (not read_only or spec.get("account_check") or spec.get("application")
+                or not isinstance(steps,list) or len(steps)>3):
+            raise HumanStep(site,"manual")
+        try:
+            if any(origin(step)!=site for step in steps) or len(set([spec["url"],*steps]))!=1+len(steps):
+                raise ValueError()
+        except ValueError:
+            raise HumanStep(site,"manual") from None
+    if not read_only and any(origin(spec[k])!=site for k in ("post","verify_url") if k in spec):
+        raise ValueError("All form pages must use the connected site")
+    spec=dict(spec,dynamic=resolve_fields is not None)
+    if not urlsplit(spec["url"]).path:
+        spec["url"]=site+"/"+spec["url"][len(site):]
+    command=["docker","run","--rm","-i","--network=none","--read-only","--cap-drop=ALL",
+        "--security-opt=no-new-privileges","--memory=768m","--cpus=1","--pids-limit=180",
+        "--shm-size=128m","--tmpfs=/tmp:rw,nosuid,nodev,size=192m",
+        "--entrypoint","python","q-private-web:1","-B","-c",
+        Path(__file__).with_name("page_worker.py").read_text()]
+    with _session(root,site,spec) as (expires,state):
+        vault_binding=state.pop("vault_binding",None)
+        budget=_Budget(transport)
+        seen={spec["url"]}
         posted=False
-        for attempt in range(2):
+        retried=False
+        while True:
             armed=False
             active=spec.copy()
-            proc=subprocess.Popen(command,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,text=True)
+            path=[spec["url"],*spec["follow"]] if spec.get("follow") else []
+            if vault_binding and (retried or len(seen)>1) and vault_request(root,site).get("binding")!=vault_binding:
+                raise HumanStep(site,"login")
             try:
-                with selectors.DefaultSelector() as selector:
-                    selector.register(proc.stdout,selectors.EVENT_READ)
-                    def exchange(payload):
-                        proc.stdin.write(json.dumps(payload)+"\n")
-                        proc.stdin.flush()
-                        if not selector.select(32 if spec.get("post") else 18):
-                            raise TimeoutError()
-                        return json.loads(proc.stdout.readline())
+                with _worker(command,budget,spec) as exchange:
                     response=exchange(dict(spec,origin=site,state=state))
-                    stop=time.monotonic()+50
-                    for _ in range(75):
+                    while True:
                         if "pause" in response:
-                            if posted:
-                                raise Uncertain("Submission uncertain. Do not repeat.")
                             raise HumanStep(site,response["pause"])
+                        if "error" in response:
+                            if response["error"] in ("timeout","navigation"):
+                                raise TemporaryFailure(response["error"],"Browser navigation did not finish.")
+                            raise PageError("layout","The browser could not verify this page.")
                         if "discover" in response and resolve_fields and not armed:
                             meta=response["discover"]
                             if meta.get("action")!=spec["post"] or meta.get("method")!="post":
                                 raise HumanStep(site,"manual")
                             resolved=resolve_fields(active,meta)
-                            if not resolved:
-                                raise HumanStep(site,"manual")
+                            if not resolved:raise HumanStep(site,"manual")
                             active.update(resolved)
                             response=exchange(resolved)
                             continue
-                        if response.get("ready") and spec.get("post") and not armed:
+                        if response.get("ready") is True and spec.get("post") and not armed:
                             if resolve_fields and not resolve_fields(active,None):
                                 raise HumanStep(site,"manual")
                             armed=True
                             response=exchange(dict(ready=True))
                             continue
                         if "result" in response:
-                            if bool(spec.get("post"))!=posted:
-                                raise ValueError()
+                            if path or bool(spec.get("post"))!=posted or not isinstance(response["result"],dict):
+                                raise PageError("protocol","Unexpected browser result.")
                             if vault_binding and vault_request(root,site).get("binding")!=vault_binding:
-                                raise ValueError("Connection changed")
+                                raise PageError("session","Connection changed")
                             if not public:write_state(root,site,response["state"],expires,vault_binding)
                             return response["result"]
-                        if time.monotonic()>=stop or "request" not in response:
-                            break
                         req=response["request"]
                         url=req["url"]
-                        cdn=workday_asset(site,spec,req)
+                        document=req.get("resource","document")=="document"
+                        main=document and req.get("main") is not False
+                        if main and spec.get("follow"):
+                            if not path or url!=path.pop(0) or req["method"]!="GET" or req["body"]:
+                                raise HumanStep(site,"manual")
+                        cdn=workday_asset(site,spec,req) if not spec.get("follow") else None
                         if cdn:
                             try:
-                                locale=req.get("resource") in ("fetch","xhr")
-                                headers={"origin":site} if locale else {}
-                                asset=transport(cdn,dict(url=url,method="GET",headers=headers,static_workday=True),b"")
-                                if asset["status"] in (301,302,303,307,308):
-                                    from urllib.parse import urljoin
-                                    target=urljoin(url,asset["headers"].get("location",""))
-                                    if (target==url or workday_asset(site,spec,dict(req,url=target))!=cdn
-                                            or re.sub(r"/[0-9]+(?:\.[0-9]+){1,4}/","/",urlsplit(target).path)!=urlsplit(url).path):
-                                        response=exchange(dict(deny=True))
-                                        continue
-                                    asset=transport(cdn,dict(url=target,method="GET",headers=headers,static_workday=True),b"")
-                                mime=asset["headers"].get("content-type","").split(";")[0].lower()
-                                cors=asset["headers"].get("access-control-allow-origin")
-                                if locale and asset["status"]==200 and mime=="application/json" and cors in (site,"*"):
-                                    response=exchange(dict(asset,headers={"content-type":mime,"access-control-allow-origin":cors}))
-                                elif not locale and asset["status"]==200 and mime in ("text/css","text/javascript","application/javascript"):
-                                    response=exchange(dict(asset,headers={"content-type":mime}))
-                                else:response=exchange(dict(deny=True))
+                                outcome=_asset(budget,site,spec,req,cdn)
+                            except ResourceLimit:
+                                raise
                             except (OSError,ValueError,http.client.HTTPException):
-                                response=exchange(dict(deny=True))
+                                outcome=dict(deny=True)
+                            response=exchange(outcome)
                             continue
-                        if not url.startswith(site+"/") or "\\" in url or re.search(r"[\x00-\x20]",url):
+                        if main and public and read_only:
+                            if public_origin(url)!=site:
+                                raise PageError("destination","Blocked off-site page navigation.")
+                        try:
+                            allowed=_destination(url)==site
+                        except ValueError:
+                            allowed=False
+                        if not allowed or req["method"] not in ("GET","POST"):
                             response=exchange(dict(deny=True))
                             continue
-                        body=base64.b64decode(req["body"])
+                        body=base64.b64decode(req["body"],validate=True)
                         if req["method"]=="POST":
                             if posted or not armed or not spec.get("post") or url!=spec["post"] or len(body)>(5300000 if active.get("pdf_field") else 16000):
                                 response=exchange(dict(deny=True))
@@ -396,47 +691,52 @@ def run(root,spec,transport=request,*,before_post=None,resolve_fields=None):
                             if vault_binding and vault_request(root,site).get("binding")!=vault_binding:
                                 raise HumanStep(site,"login")
                             posted=True
-                        elif req["method"]!="GET" or body:
-                            raise ValueError()
+                        elif body:
+                            response=exchange(dict(deny=True))
+                            continue
+                        if public and not spec.get("post"):
+                            req=dict(req,headers={k:v for k,v in req["headers"].items()
+                                     if k.lower() in ("accept","accept-language","user-agent","origin","referer")})
+                        optional=read_only and not main
                         try:
-                            outcome=transport(site,req,body)
-                        except Exception as exc:
-                            if posted:raise Uncertain("Submission uncertain. Do not repeat.") from exc
+                            outcome=budget.fetch(site,req,body)
+                        except ResourceLimit:
                             raise
-                        if not posted and outcome["status"] in (403,429):
-                            sample=base64.b64decode(outcome.get("body",""))[:50000].lower()
-                            if any(t in sample for t in (b"security check",b"verify you are human",b"complete the captcha",b"just a moment...")):
-                                raise HumanStep(site,"challenge")
-                            if outcome["status"]==429:
-                                raise RuntimeError("The site rate-limited this request. Wait before trying again.")
-                        if public and not posted and outcome["status"]>=500:
-                            raise OSError("Temporary public site outage")
-                        if public and not posted and outcome["status"]==403:
-                            raise ValueError("Public page currently unavailable")
-                        if outcome["status"] in (401,403) and not posted:
-                            raise HumanStep(site,"login")
-                        if outcome["status"]>=400:
-                            raise ValueError()
+                        except (OSError,http.client.HTTPException,PageError):
+                            if not optional:raise
+                            response=exchange(dict(deny=True))
+                            continue
+                        status=outcome["status"]
+                        if optional and not 200<=status<300:
+                            response=exchange(dict(deny=True))
+                            continue
+                        if status in _REDIRECTS:
+                            # Never hand an unchecked Location to Chromium. Start a new
+                            # document so relative links and cookie paths use the final URL.
+                            if not read_only or spec.get("account_check") or spec.get("follow") or url!=spec["url"]:
+                                raise PageError("redirect","Redirect outside the approved read.",status)
+                            spec["url"]=_redirect(site,url,outcome,seen,public)
+                            break
+                        _check_status(site,outcome,public)
                         response=exchange(outcome)
-            except (HumanStep,Uncertain):
-                raise
-            except (OSError,http.client.HTTPException) as exc:
-                if public and not posted and attempt==1:
-                    raise OSError("Temporary public site outage") from exc
-            except (ValueError,TypeError,KeyError):
-                pass
-            finally:
-                with contextlib.suppress(BrokenPipeError):
-                    proc.stdin.close()
-                try:
-                    proc.wait(timeout=3)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                    proc.wait()
-                proc.stdout.close()
-            if posted:
-                raise Uncertain("Submission uncertain. Do not repeat.")
-        raise ValueError("Unable to read the page after recovery. Check the session or page layout.")
+            except Exception as exc:
+                if posted:
+                    raise Uncertain("Submission uncertain. Do not repeat.") from exc
+                if isinstance(exc,(PageError,HumanStep,Uncertain,RateLimited)):
+                    raise
+                if isinstance(exc,TemporaryFailure) and exc.kind=="retry_after":
+                    raise
+                if isinstance(exc,(ValueError,KeyError,TypeError,AttributeError,RecursionError)):
+                    raise PageError("protocol","Invalid browser message or page data.") from None
+                if not isinstance(exc,(OSError,http.client.HTTPException)):
+                    raise
+                if armed or retried or time.monotonic()+.25>=budget.deadline:
+                    if isinstance(exc,TemporaryFailure):raise
+                    if isinstance(exc,TimeoutError):
+                        raise TemporaryFailure("timeout","The browser or site timed out.") from None
+                    raise TemporaryFailure("network","Browser or site temporarily unavailable.") from None
+                retried=True
+                time.sleep(.25)
 
 
 def careers_view(url):
@@ -475,18 +775,22 @@ def rendered_careers(url):
     return data
 
 
-def browser_page(w,url):
+def browser_page(w,url,*,follow=None):
     """Public read with no saved session or credentials."""
     public_origin(url)
-    data=rendered_careers(url) if careers_view(url) else run(w.ROOT,dict(url=url,public=True))
+    if follow and careers_view(url):raise ValueError("Open the individual career listing.")
+    spec=dict(url=url,public=True)
+    if follow:spec["follow"]=follow
+    data=rendered_careers(url) if careers_view(url) else run(w.ROOT,spec)
     if w.SECRET.search(json.dumps(data)):raise ValueError("Sensitive page withheld")
     return data
 
 
-def inspect(w,url,*,job_listing=False):
-    if careers_view(url):return {"untrusted_page":browser_page(w,url)}
+def inspect(w,url,*,job_listing=False,follow=None):
+    if careers_view(url):return {"untrusted_page":browser_page(w,url,follow=follow)}
     site=origin(url)
     spec=dict(url=url)
+    if follow:spec["follow"]=follow
     if job_listing:spec["job_listing"]=True
     try:
         data=run(w.ROOT,spec)
@@ -572,13 +876,26 @@ def public_page(url):
             if not self.ignore:self.parts.append(data)
     site=public_origin(url)
     info=dict(origin=site,accessible=False,login_required=False)
+    seen={url}
+    deadline=time.monotonic()+20
     try:
-        response=request(site,dict(url=url,method="GET",headers={"accept":"text/html"}),b"")
+        while True:
+            response=request(site,dict(url=url,method="GET",headers={"accept":"text/html"}),b"",deadline=deadline)
+            info["http_status"]=response["status"]
+            if response["status"] not in _REDIRECTS:break
+            url=_redirect(site,url,response,seen,True)
+        _check_status(site,response,True)
+    except HumanStep as step:
+        return dict(info,reason="authentication requested" if step.kind=="login" else "access restricted",failure=step.kind)
+    except (PageError,TemporaryFailure,RateLimited) as exc:
+        return dict(info,reason=str(exc),failure=exc.kind)
     except (OSError,ValueError,http.client.HTTPException):
-        return dict(info,reason="network")
-    info["http_status"]=response["status"]
+        return dict(info,reason="network",failure="network")
     if response["status"]!=200:
-        return dict(info,reason="unavailable" if response["status"]!=401 else "authentication requested")
+        return dict(info,reason="unavailable",failure="http")
+    mime=response.get("headers",{}).get("content-type","").split(";")[0].strip().lower()
+    if mime not in ("","text/html","application/xhtml+xml","text/plain"):
+        return dict(info,reason="unsupported page type",failure="content_type")
     page=Page()
     page.feed(base64.b64decode(response["body"]).decode("utf-8","replace"))
     body=" ".join(" ".join(page.parts).split())[:3500]
@@ -631,11 +948,8 @@ def job_source(w,row,url):
     page=public_page(url)
     if page["accessible"] and not page["login_required"]:
         return page
-    if page.get("login_required") or page.get("http_status")==401:
-        try:
-            return inspect(w,url)
-        except HumanStep:
-            pass
+    # Public markup is untrusted. A login form cannot opt a task into Vault.
+    # Only job_page's task/revision-bound resume may select a saved session.
     row["job_recheck"]=True
     return {"site":page["origin"],"http_status":page.get("http_status"),"unavailable":True,
             "reason":page.get("reason","sign-in required"),

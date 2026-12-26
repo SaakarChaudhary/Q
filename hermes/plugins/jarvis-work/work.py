@@ -11,8 +11,22 @@ import threading
 import time
 import uuid
 import importlib.util
+from functools import lru_cache
 
 def component(name):
+    # These helpers contain code and immutable definitions, never live user state.
+    # The cache belongs to this particular work module and plugin generation.
+    if name in ("computer","space_design","next_step","widgets","spaces"):
+        return _shared_helper(name)
+    return _load_component(name)
+
+
+@lru_cache(maxsize=5)
+def _shared_helper(name):
+    return _load_component(name)
+
+
+def _load_component(name):
     spec=importlib.util.spec_from_file_location(name,Path(__file__).with_name(name+".py"))
     mod=importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
@@ -38,10 +52,15 @@ connected=component("connected")
 operations=component("operations")
 
 
+space_links=component("space_links")
 ROOT = Path.home()/".hermes"
 STATE = ROOT/"shared-context"/"work.sqlite3"
 VISIBLE = ("q",)
 ALIASES = {"default":"jarvis","main":"jarvis"}
+_host_file=Path(__file__).with_name('.q-host.json')
+_host=json.loads(_host_file.read_text()) if _host_file.is_file() else {}
+ALIASES.update(_host.get("aliases",{}))
+
 SECRET = re.compile(r"(?i)(?:\b(?:password|token|secret|api[_ -]?key)\s*[:=]\s*\S+|bearer\s+\S+|-----BEGIN .*PRIVATE KEY|[0-9]{8,12}:[\w-]{25,}|\b(?:sk-|ghp_|xoxb-|ya29\.)[\w-]{15,})")
 
 
@@ -129,6 +148,26 @@ def close_db():
             delattr(_local,slot)
 
 
+def _track_reminders(con):
+    """Observe only this writer's changes, including updates made by SQLite triggers."""
+    def dirty():
+        _local.reminder_dirty=True
+        return 1
+    if _local.schema is None:con.create_function("q_reminder_changed",0,dirty)
+    # TEMP triggers disappear with the connection. Older workers can use the same DB.
+    for action,watch in (("INSERT","NEW.kind='reminder'"),("DELETE","OLD.kind='reminder'"),
+                         ("UPDATE","OLD.kind='reminder' OR NEW.kind='reminder'")):
+        con.execute(f"""CREATE TEMP TRIGGER IF NOT EXISTS q_work_{action}
+            AFTER {action} ON main.work WHEN {watch}
+            BEGIN SELECT q_reminder_changed(); END""")
+    for action,row in (("INSERT","NEW"),("DELETE","OLD"),("UPDATE OF task,channel,target,slot,revision,updated,status,receipt","NEW")):
+        match=f"id={row}.task" if row=="OLD" or action=="INSERT" else "id IN (OLD.task,NEW.task)"
+        con.execute(f"""CREATE TEMP TRIGGER IF NOT EXISTS q_delivery_{action.split()[0]}
+            AFTER {action} ON main.deliveries
+            WHEN EXISTS(SELECT 1 FROM work WHERE {match} AND kind='reminder')
+            BEGIN SELECT q_reminder_changed(); END""")
+
+
 @contextmanager
 def db(*,readonly=False):
     con=_connection(readonly)
@@ -138,6 +177,7 @@ def db(*,readonly=False):
         if readonly:
             con.execute("BEGIN")
         else:
+            _local.reminder_dirty=False
             con.execute("BEGIN IMMEDIATE")
             if _local.schema!=con.execute("PRAGMA schema_version").fetchone()[0]:
                 # executescript commits pending transactions. Finish all idempotent
@@ -145,6 +185,7 @@ def db(*,readonly=False):
                 _init_schema(con)
                 con.execute("BEGIN IMMEDIATE")
                 continuity.schema(con)
+                _track_reminders(con)
                 version=con.execute("PRAGMA schema_version").fetchone()[0]
                 con.commit()
                 _local.schema=version
@@ -154,6 +195,138 @@ def db(*,readonly=False):
     except BaseException:
         con.rollback()
         raise
+    if not readonly and (_local.reminder_dirty or getattr(_local,'reminder_pending',False)):
+        # The scheduler commit is authoritative. A failed projection cannot undo it.
+        refresh_reminders(con)
+
+
+def refresh_reminders(con):
+    try:
+        space_links.sync(globals_adapter(),con)
+        _local.reminder_pending=False
+    except Exception as exc:
+        _local.reminder_pending=True
+        import logging
+        logging.getLogger(__name__).warning("Q reminder view deferred (%s)",type(exc).__name__)
+
+
+def record_activity(chat, app, anchor, kind, account, *, started=None, resource=None):
+    """Only trusted handler callbacks can record activity. Never store an OAuth URL."""
+    if str(chat)!=owner() or not re.fullmatch(r"[a-z0-9_-]{1,90}",app):
+        return
+    if kind=="closed":
+        with db() as c:
+            c.execute("DELETE FROM app_activity WHERE chat=? AND app=? AND anchor=? AND kind='requested'",
+                      (str(chat),app,str(anchor)))
+        return
+    if kind not in ("requested","connected","observed","repository") or not account or not str(anchor).isdigit():
+        return
+    now=int(time.time())
+    if kind=="connected" and (not started or not 0<=now-started<=660):
+        return
+    if resource and not re.fullmatch(r"[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+",resource):
+        return
+    with db() as c:
+        c.execute("DELETE FROM app_activity WHERE confirmed<?",(now-86400,))
+        if kind=="connected":
+            c.execute("DELETE FROM app_activity WHERE chat=? AND app=? AND anchor=? AND kind IN ('requested','recovered') AND binding=?",
+                      (str(chat),app,str(anchor),key(chat,app,account)))
+        c.execute("""INSERT OR IGNORE INTO app_activity
+            (chat,app,anchor,kind,binding,started,confirmed,resource) VALUES(?,?,?,?,?,?,?,?)""",
+            (str(chat),app,str(anchor),kind,key(chat,app,account),started or now,now,resource))
+
+
+def recent_activity(chat, *, screening=False):
+    """Read owner-scoped evidence for interactive and hourly work, never authority."""
+    if str(chat)!=owner():
+        return []
+    now=int(time.time())
+    with db(readonly=True) as c:
+        if not c.execute("SELECT 1 FROM sqlite_master WHERE name='app_activity'").fetchone():
+            return []
+        rows=c.execute("""SELECT app,kind,started,confirmed,resource,binding FROM app_activity
+            WHERE chat=? AND confirmed BETWEEN ? AND ? AND kind!='requested'
+            AND (?=0 OR kind IN ('connected','recovered')) ORDER BY confirmed DESC,rowid DESC LIMIT 100""",
+            (str(chat),now-86400,now,int(screening))).fetchall()
+        events=[]
+        seen=set()
+        bindings={}
+        switched=set()
+        for row in rows:
+            if row["kind"] in ("observed","connected","recovered"):
+                current=bindings.setdefault(row["app"],row["binding"])
+                if not screening and current!=row["binding"]:
+                    switched.add(row["app"])
+                    continue
+            if not screening and (row["app"] in switched or (
+                    row["kind"]=="repository" and row["app"] in bindings)):
+                # Only use a repository observed after the most recent account check.
+                # A repository owner is not a connector account ID.
+                continue
+            if not screening and (row["app"],row["kind"]) in seen:
+                continue
+            seen.add((row["app"],row["kind"]))
+            item=dict(app=row["app"],kind=row["kind"],at=row["confirmed"])
+            if not screening and row["kind"] in ("observed","connected","recovered"):
+                item["binding_hash"]=row["binding"]
+            if row["kind"] in ("connected","recovered"):
+                item.update(provider="Composio",requested_at=row["started"])
+                if row["kind"]=="recovered":
+                    item["verified_at"]=item.pop("at")
+                    item["at"]=row["started"]
+            if row["resource"]:
+                item["resource"]=row["resource"]
+            events.append(item)
+        if screening:
+            # Existing receipts are already transactional. Read their state directly.
+            actions=c.execute("""SELECT a.changed,json_extract(a.payload,'$.action') AS action
+                FROM approvals a JOIN work w ON w.id=a.task
+                WHERE a.origin='q' AND w.origin='q' AND w.chat=? AND a.state='verified'
+                AND a.receipt IS NOT NULL AND a.changed BETWEEN ? AND ? AND json_valid(a.payload)
+                ORDER BY a.changed DESC LIMIT 8""",(str(chat),now-86400,now))
+            for row in actions:
+                if row["action"] in ("email","create_event","move_event","web_form","job_portal"):
+                    events.append(dict(kind="verified_action",action=row["action"],at=row["changed"]))
+        return events
+
+
+def recover_connections(router,*,min_age=0):
+    """Reconcile delivered sign-in links if the gateway restarted during consent."""
+    chat=owner()
+    now=int(time.time())
+    with db() as c:
+        c.execute("DELETE FROM app_activity WHERE confirmed<?",(now-86400,))
+        pending=c.execute("""SELECT app,anchor,started,binding FROM app_activity
+            WHERE chat=? AND kind='requested' AND started BETWEEN ? AND ?
+            ORDER BY started DESC LIMIT 8""",(chat,now-86400,now-min_age)).fetchall()
+    if not pending:
+        return
+    from datetime import datetime
+    client=router()
+    checked={}
+    for row in pending:
+        try:
+            if row["app"] not in checked:
+                checked[row["app"]]=client.info(row["app"]).get("connected_account") or {}
+            account=checked[row["app"]]
+            if (account.get("status")!="ACTIVE" or not account.get("id")
+                    or key(chat,row["app"],account["id"])!=row["binding"]):
+                continue
+            created=datetime.fromisoformat(account["created_at"].replace("Z","+00:00"))
+            if not created.tzinfo or not row["started"]-120<=created.timestamp()<=row["started"]+660:
+                continue
+            with db() as c:
+                updated=c.execute("""UPDATE OR IGNORE app_activity SET kind='recovered',confirmed=?
+                    WHERE chat=? AND app=? AND anchor=? AND binding=? AND kind='requested'""",
+                    (now,chat,row["app"],row["anchor"],row["binding"])).rowcount
+                if updated:
+                    # The original Telegram event is gone after a process restart.
+                    # Acknowledge recovery once, never manufacture a new owner turn.
+                    label=row["app"].replace("_"," ")
+                    operations.owner_notice(c,chat,"q",
+                        f"I verified the {label} connection after restarting. If you were waiting on a lookup, send it again.",now)
+        except (KeyError,ValueError,TypeError,OSError,StopIteration):
+            continue
 
 
 def _init_schema(con):
@@ -177,12 +350,20 @@ def _init_schema(con):
       status TEXT DEFAULT 'queued',receipt TEXT,updated INTEGER,
       PRIMARY KEY(task,slot,channel,target));
     CREATE INDEX IF NOT EXISTS pending_delivery ON deliveries(status,task,slot);
+    CREATE INDEX IF NOT EXISTS pending_redaction ON deliveries(updated) WHERE body!='';
     CREATE INDEX IF NOT EXISTS open_work ON work(chat,origin,status,changed DESC);
+    CREATE TABLE IF NOT EXISTS app_activity(
+      chat TEXT NOT NULL, app TEXT NOT NULL, anchor TEXT NOT NULL,
+      kind TEXT NOT NULL, binding TEXT NOT NULL, started INTEGER NOT NULL,
+      confirmed INTEGER NOT NULL, resource TEXT,
+      PRIMARY KEY(chat,app,anchor,kind));
+    CREATE INDEX IF NOT EXISTS recent_app_activity ON app_activity(chat,confirmed DESC);
     CREATE TABLE IF NOT EXISTS anchors(origin TEXT,mid TEXT,reply TEXT,stamp INTEGER,PRIMARY KEY(origin,mid));
     CREATE INDEX IF NOT EXISTS anchors_stamp ON anchors(stamp);
     CREATE TABLE IF NOT EXISTS previews(
       origin TEXT,anchor TEXT,task TEXT,revision INTEGER,expires INTEGER,
       PRIMARY KEY(origin,anchor));
+    CREATE INDEX IF NOT EXISTS expiry_previews ON previews(expires);
     """)
     coord.schema(con)
     conversation.schema(con)
@@ -440,7 +621,7 @@ def claim(task):
 
 def globals_adapter():
     from types import SimpleNamespace
-    return SimpleNamespace(home=home,continuity=continuity,execution=execution,shortlist=shortlist,goals=goals,batches=batches,SECRET=SECRET,key=key,planner=planner,timestamp=timestamp,clean=clean)
+    return SimpleNamespace(home=home,owner=owner,continuity=continuity,execution=execution,shortlist=shortlist,goals=goals,batches=batches,SECRET=SECRET,key=key,planner=planner,timestamp=timestamp,clean=clean)
 
 
 def finish(job, result, *, proofs=()):
@@ -552,7 +733,7 @@ def due_work():
         c.execute("DELETE FROM previews WHERE expires<?",(now,))
         c.execute("DELETE FROM artifacts WHERE created<? AND NOT EXISTS (SELECT 1 FROM plans WHERE plans.artifact=artifacts.digest AND plans.task=artifacts.task)",(now-30*86400,))
         c.execute("DELETE FROM results WHERE created<?",(now-30*86400,))
-        c.execute("UPDATE deliveries SET body='' WHERE status NOT IN ('queued','sending') AND updated<?",(now-86400,))
+        c.execute("UPDATE deliveries SET body='' WHERE body!='' AND status NOT IN ('queued','sending') AND updated<?",(now-86400,))
         return [r[0] for r in c.execute("SELECT id FROM work WHERE status='waiting' AND origin='q' AND worker='q' AND kind='watch' AND due<=? AND NOT EXISTS (SELECT 1 FROM work child JOIN plans p ON p.task=child.id WHERE p.parent=work.id AND child.status IN ('running','waiting')) ORDER BY due LIMIT 12",(now,))]
 
 

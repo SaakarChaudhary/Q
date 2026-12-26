@@ -1,0 +1,26 @@
+#!/bin/sh
+export PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
+mkdir -p /proc /sys /dev /tmp
+mount -t proc proc /proc
+mount -t sysfs sys /sys
+mount -t devtmpfs dev /dev
+mkdir -p /dev/pts /dev/shm /work
+mount -t devpts devpts /dev/pts
+mount -t tmpfs tmpfs /dev/shm
+exec </dev/ttyS0 >/dev/ttyS0 2>&1
+stty 115200 raw -echo
+for mod in virtio_pci virtio_blk ext4; do modprobe "$mod"; done
+sleep 1
+mount -t ext4 -o nosuid,nodev /dev/vda /work || { echo disk-failure; sleep 600; reboot -f; }
+chown 1000:1000 /work
+chmod 700 /work
+cd /work
+export HOME=/work DISPLAY=:0 LANG=C.UTF-8
+mkdir -p /tmp/.X11-unix
+chmod 1777 /tmp/.X11-unix
+su -s /bin/sh desk -c 'HOME=/work Xvfb :0 -screen 0 1280x800x24 -nolisten tcp -noreset' >/tmp/x.log 2>&1 &
+su -s /bin/sh desk -c 'while [ ! -e /tmp/.X11-unix/X0 ]; do sleep 1; done; HOME=/work DISPLAY=:0 openbox' >/tmp/wm.log 2>&1 &
+while :; do
+  su -s /bin/sh desk -c 'cd /work && HOME=/work DISPLAY=:0 python3 -IB /agent.py'
+  sleep 1
+done

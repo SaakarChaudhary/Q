@@ -1,16 +1,57 @@
 """Run due work privately. The model has no delivery tools. Only the outbox sends."""
+import sqlite3
+import sys
+import time
+import os
+
+
+def idle_tick(path, now):
+    """Skip only a provably empty no-argument timer tick. Never claim or mutate here.
+
+    Keep this conservative superset in sync with pump, due_work and prefetch.
+    Even a future watch can require prefetch. Any uncertain read uses the full runner.
+    """
+    try:
+        if os.stat(path).st_mode & 0o777 != 0o600:
+            return False
+        # No implicit database creation and no user-controlled URI options.
+        filename=os.fspath(path)
+        if not os.path.isabs(filename) or any(c in filename for c in ('%', '?', '#')):
+            return False
+        db = sqlite3.connect('file:'+filename+'?mode=ro',uri=True,timeout=0)
+        try:
+            pending = db.execute("""
+                SELECT EXISTS (SELECT 1 FROM work WHERE status='running'
+                               OR (status='waiting' AND kind='watch'))
+                    OR EXISTS (SELECT 1 FROM deliveries WHERE status IN ('queued','sending'))
+                    OR EXISTS (SELECT 1 FROM proposal_delivery WHERE state IN ('queued','sending'))
+                    OR EXISTS (SELECT 1 FROM previews WHERE expires < :now)
+                    OR EXISTS (SELECT 1 FROM board_scans WHERE checked < :day)
+                    OR EXISTS (SELECT 1 FROM deliveries WHERE updated < :day AND body != '')
+                    OR EXISTS (SELECT 1 FROM results WHERE created < :month)
+                    OR EXISTS (SELECT 1 FROM artifacts WHERE created < :month AND NOT EXISTS
+                        (SELECT 1 FROM plans WHERE plans.artifact=artifacts.digest AND plans.task=artifacts.task))
+                """, dict(now=now, day=now-86400, month=now-30*86400)).fetchone()
+            return pending == (0,)
+        finally:
+            db.close()
+    except (OSError, ValueError, sqlite3.Error):
+        return False
+
+
+if __name__ == "__main__" and len(sys.argv) == 1:
+    if idle_tick(os.path.expanduser("~/.hermes/shared-context/work.sqlite3"), int(time.time())):
+        sys.exit(0)
+
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from zoneinfo import ZoneInfo
 import json
-import os
+from pathlib import Path
 import re
 import subprocess
-import sys
-import time
 import work
 
-from pathlib import Path
 import shutil
 CLI=Path(os.environ.get("Q_HERMES_CLI") or shutil.which("hermes") or work.ROOT/"hermes-agent/.hermes/bin/hermes")
 
@@ -102,15 +143,19 @@ for a finished private draft or report, up to 16000 characters. Never say an ext
     if row.get("job_recheck"):
         choices=row["details"]["outcome"].get("next_action")
         if isinstance(choices,list) and set(choices)-{"web_form"}:
-            context["details"]["planning"]["routes"].pop("web_form",None)
-            prompt+="The linked form route failed. Use another allowed method for the SAME target if its official destination is independently verified. "
+            planning=context["details"]["planning"]
+            planning["routes"].pop("web_form",None)
+            if planning.get("recovery"):
+                work.execution.apply_recovery(planning)
+            if planning["routes"]:
+                prompt+="The linked form route failed. Use another allowed method for the SAME target if its official destination is independently verified. "
         prompt+="The employer link failed. Search for the exact job ID on official employer pages. Never substitute an unrelated job or circumvent restrictions. Continue safe preparation. Do not ask for login unless a login requirement is confirmed. "
     prompt+=work.execution.host_actions(row,work.operations.FIELDS)
     prompt+=json.dumps(context,ensure_ascii=False)
     env={**os.environ,"HERMES_HOME":str(work.home("q")),"HERMES_SUPERVISED_CHILD":"1"}
     profile_args=["-p","q"]
     r=subprocess.run([str(CLI),*profile_args,"chat","--query-file","-","--oneshot","-Q","--max-turns","18",
-                      "--run-budget","280","-t","web,work-source"],
+                      "--run-budget","280","-t","web,whatsapp-history,work-source"],
                      input=prompt,text=True,capture_output=True,env=env,timeout=320)
     if r.returncode:
         return failure("I couldn’t finish the source check. The research worker stopped.",True)
@@ -159,7 +204,6 @@ def review(row,result):
               file=result.get("file"))
     if result.get("_file"):
         import hashlib
-        from pathlib import Path
         native=result["_file"]
         path=Path(native["attachment"][6:])
         actual=path.read_bytes()
@@ -193,7 +237,7 @@ evaluate the actual draft against the requested constraints. Return plain JSON w
 checks (a JSON array of short STRINGS, each giving one criterion and its supporting evidence), gap (smallest unresolved issue if any).
 """+json.dumps(data,ensure_ascii=False)[:56000]
     answer=subprocess.run([str(CLI),"-p","q","chat","--query-file","-","--oneshot","-Q",
-                "--max-turns","8","--run-budget","110","-t","web,work-source"],
+                "--max-turns","8","--run-budget","110","-t","web,work-source,whatsapp-history"],
                 input=query,text=True,capture_output=True,timeout=145,
                 env={**os.environ,"HERMES_HOME":str(work.home("q")),"HERMES_SUPERVISED_CHILD":"1"})
     if answer.returncode:
@@ -218,6 +262,26 @@ def run(task,slots=work.shortlist.WORKERS):
     if not row:
         return
     try:
+        pending=work.planner.queued_preview(work,row)
+        if pending:
+            return work.finish(row,pending)
+        run_claim(row,slots)
+    except Exception as exc:
+        # Only finish the original claim. A newer revision or another worker
+        # may already own it. Never replay the pass or a provider operation.
+        print("Interrupted work pass",type(exc).__name__,file=sys.stderr)
+        work.finish(row,interrupted(row))
+
+
+def interrupted(row):
+    result=failure("The research pass was interrupted. I couldn’t verify the result.",True)
+    if "reviews" in row["details"]:
+        result["_review_pass"]=True
+    return result
+
+
+def run_claim(row,slots):
+    try:
         if "reviews" in row["details"] and row["expires"]>time.time():
             result=work.shortlist.run(work,row,slots,public_review)
         else:
@@ -230,7 +294,11 @@ def run(task,slots=work.shortlist.WORKERS):
     except subprocess.TimeoutExpired:
         result=failure("The source check timed out. I couldn’t verify the result.",True)
     except Exception:
-        result=failure("The research pass returned an incomplete result. I couldn’t verify it.",True)
+        result=interrupted(row)
+    if result.get("temporary") and result.get("evidence")=="No confirmed result." and row.get("evidence"):
+        # Keep useful partial evidence across outages without claiming freshness.
+        prefix="Unverified notes from the previous pass. "
+        result["evidence"]=(prefix+row["evidence"].removeprefix(prefix))[:890]
     prior_evidence=result.get("evidence")
     try:
         work.outcomes.check(work,row,result,review)
@@ -252,36 +320,41 @@ def run(task,slots=work.shortlist.WORKERS):
             result=failure(str(step),False)
         except Exception:
             result.pop("_prepared",None)
-    if row.get("job_recheck") and not result.get("_prepared") and row["expires"]>time.time():
+    if (row.get("job_recheck") and not result.get("_prepared") and not result.get("_gap")
+            and row["expires"] and row["expires"]>time.time()):
         # An inaccessible source cannot prove a human decision is needed. Re-read later.
-        plan=result.get("plan") or {}
+        plan=result.get("plan")
+        plan=plan if isinstance(plan,dict) else {}
         paths=row["details"]["planning"]["routes"]
         interchangeable=isinstance(row["details"]["outcome"]["next_action"],list)
         alternatives=set(paths)-{"web_form"} if interchangeable else set()
-        if plan.get("blocker") in work.execution.OWNER:
+        if isinstance(plan.get("blocker"),str) and plan["blocker"] in work.execution.OWNER:
             pass
         elif alternatives and (result.get("state")=="blocked" or plan.get("step") in ("ask","propose")):
+            failed=plan.get("failed_route")
+            if not failed and isinstance(plan.get("proposal"),dict):
+                failed=plan["proposal"].get("action")
+            if not isinstance(failed,str) or failed not in alternatives:
+                failed="web_form"
             result.update(state="blocked",temporary=False,summary="I couldn't verify a working form or an alternative destination.",
-                          signal="form unavailable",plan=dict(step="ask",blocker="route_failed",failed_route="web_form"))
+                          signal="form unavailable",plan=dict(step="ask",blocker="route_failed",failed_route=failed))
         elif result.get("state")=="blocked" or plan.get("step") in ("ask","propose"):
             result.update(state="blocked",temporary=True,summary="The employer page is unavailable. I’ll check again.",
                           signal="employer page unavailable",
                           plan=dict(step="wait",reason="No verified access to the listing",
                                     strategy="Recheck the same vacancy and its official careers index.",notify=False))
-    try:
-        proofs=()
-        if row["details"].get("quantity") and row["expires"]>time.time():
-            if row["details"]["quantity"]["metric"]=="applications":
-                try:
-                    found=work.goals.find_confirmations(work,row,result)
-                    if found:
-                        result["items"]=found+(result.get("items") or [])
-                except Exception:
-                    result["obstacle"]="Could not check every application receipt. I’ll retry."
-            proofs=work.goals.proof(work,row,result)
-        work.finish(row,result,proofs=proofs)
-    except (ValueError,KeyError,TypeError):
-        work.finish(row,failure("I couldn't verify the response format.",True))
+    proofs=()
+    if row["details"].get("quantity") and row["expires"]>time.time():
+        if row["details"]["quantity"]["metric"]=="applications":
+            try:
+                found=work.goals.find_confirmations(work,row,result)
+                if found:
+                    items=result.get("items")
+                    result["items"]=found+(items if isinstance(items,list) else [])
+            except Exception:
+                result["obstacle"]="Could not check every application receipt. I’ll retry."
+        proofs=work.goals.proof(work,row,result)
+    work.finish(row,result,proofs=proofs)
 
 
 def show_preview(preview):
@@ -302,7 +375,6 @@ def show_preview(preview):
 
 def send_document(d,doc):
     import urllib.request
-    from pathlib import Path
     import hashlib
     import uuid
     token=re.search(r"""(?m)^TELEGRAM_BOT_TOKEN=["']?([\w:-]+)""",
@@ -373,8 +445,15 @@ def deliver(d):
 
 
 def pump():
-    work.planner.deliver_previews(work,show_preview)
-    for _ in range(16):
+    """Give both queues a turn without letting slow transports monopolize a tick."""
+    start=time.monotonic()
+    try:
+        work.planner.deliver_previews(work,show_preview,deadline=start+6)
+    except Exception as exc:
+        print("Preview delivery deferred",type(exc).__name__,file=sys.stderr)
+    for index in range(16):
+        # At least one normal delivery can proceed even if a preview took its full timeout.
+        if index and time.monotonic()>=start+12:break
         d=work.delivery()
         if not d:
             return
@@ -383,6 +462,32 @@ def pump():
         except Exception:
             status,receipt="uncertain",None
         work.record_delivery(d,status,receipt)
+
+
+def _run_worker(task,slots):
+    try:
+        return run(task,slots)
+    finally:
+        work.close_db()
+
+
+def run_due(tasks,capacity):
+    """Drain independent completions even when a sibling cannot claim or finish."""
+    if not tasks:return
+    with ThreadPoolExecutor(max_workers=capacity) as pool:
+        futures=[pool.submit(_run_worker,k,1+(capacity-len(tasks) if i==0 else 0))
+                 for i,k in enumerate(tasks)]
+        for future in as_completed(futures):
+            try:
+                future.result()
+            except Exception as exc:
+                print("Background task deferred",type(exc).__name__,file=sys.stderr)
+            try:
+                pump()
+            except Exception as exc:
+                # A delivery may have left the process. Its persisted sending
+                # state must be reconciled, never retried here.
+                print("Outbox interrupted",type(exc).__name__,file=sys.stderr)
 
 
 if __name__=="__main__":
@@ -402,7 +507,7 @@ if __name__=="__main__":
             work.operations.dispatch(work,action)
         if ready:
             pump()
-        for step in (work.continuity.recover_mail,work.cron_guard.notices,work.batches.reconnect,work.resume.resume_connected,work.coord.poll,work.campaign.tick,work.operations.process,work.operations.reconcile,work.resume.reconcile):
+        for step in (work.continuity.recover_mail,work.cron_guard.notices,work.batches.reconnect,work.resume.resume_connected,work.goals.sync_mobile,work.coord.poll,work.campaign.tick,work.operations.process,work.operations.reconcile,work.coord.publish,work.resume.reconcile):
             try:
                 step(work)
             except Exception as exc:
@@ -420,9 +525,5 @@ if __name__=="__main__":
                 if checked:print("Q public postings inspected",checked)
             except Exception as exc:
                 print("Public listing check deferred",type(exc).__name__,file=sys.stderr)
-        with ThreadPoolExecutor(max_workers=capacity) as pool:
-            for future in as_completed([pool.submit(run,k,1+(capacity-len(tasks) if i==0 else 0))
-                                        for i,k in enumerate(tasks)]):
-                future.result()
-                pump()
+        run_due(tasks,capacity)
         pump()

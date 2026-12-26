@@ -10,10 +10,9 @@ with tempfile.TemporaryDirectory() as tmp, patch.object(Path,"home",return_value
     (h/".env").write_text("TELEGRAM_HOME_CHANNEL=777\n")
     w=load("fixture",h/"jarvis-work/work.py")
     guard=w.cron_guard
-    guard.REPORTS={"inbox-a":"inbox check","news-b":"technology update"}
     cron=h/"profiles/q/cron"
     cron.mkdir(parents=True)
-    jobs=[dict(id=k,enabled=True,last_status="ok",failure_deliver="local") for k in ('inbox-a','news-b')]
+    jobs=[dict(id=k,enabled=True,last_status="ok",failure_deliver="local") for k in ('921c6ff81309','99e14b6f8a36')]
     def save():
         (cron/"jobs.json").write_text(json.dumps(dict(jobs=jobs)))
     save()
@@ -63,7 +62,7 @@ with tempfile.TemporaryDirectory() as tmp, patch.object(Path,"home",return_value
     print("PASS Four failure signatures produce one private alert, and recovery clears it")
     from datetime import datetime,timezone
     now=1800000200
-    one=dict(id='ab23cc44de12',state='completed',enabled=False,last_status='ok',schedule=dict(kind='once'),
+    one=dict(id='40db62abcbd2',state='completed',enabled=False,last_status='ok',schedule=dict(kind='once'),
         last_run_at=datetime.fromtimestamp(now,timezone.utc).isoformat(),deliver='origin',
         origin=dict(platform='telegram',chat_id='777',user_id='777'),name='Review your list',prompt='Remind me to review my list.')
     folder=cron/'output'/one['id']

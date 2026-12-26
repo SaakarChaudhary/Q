@@ -56,9 +56,18 @@ def bind(c,task,origin,mid,body):
 
 def confirm(w,c,origin,body,mid,text):
     now=int(time.time())
-    row=c.execute("""SELECT * FROM approvals WHERE origin=? AND preview=? AND state IN ('pending','share')
-               AND expires>? AND mid IS NULL""",(origin,body,now)).fetchone()
-    if not row:
+    matches=c.execute("""SELECT a.* FROM approvals a
+        LEFT JOIN proposal_delivery d ON d.approval=a.id
+        WHERE a.origin=? AND a.preview=? AND a.state IN ('pending','share')
+          AND a.expires>? AND a.mid IS NULL
+          AND (d.approval IS NULL OR (d.state='shown' AND d.message=?))
+        LIMIT 2""",(origin,body,now,str(mid))).fetchall()
+    if len(matches)!=1:
+        return
+    row=matches[0]
+    if row["task"] and not c.execute("""SELECT 1 FROM work WHERE id=? AND origin=? AND chat=?
+        AND revision=? AND status IN ('waiting','running','blocked') AND (expires IS NULL OR expires>?)""",
+        (row["task"],origin,w.owner(),row["revision"],now)).fetchone():
         return
     if "whatsapp" in text.lower() and row["state"]!="share" and json.loads(row["payload"])["action"]!="send":
         return "Approval didn't match. Nothing has been dispatched."
@@ -388,8 +397,12 @@ def execute(w,row,*,verify_ref=None):
 
 
 def notice(w,c,origin,text,now,*,task=None):
+    return owner_notice(c,w.owner(),origin,text,now,task=task)
+
+
+def owner_notice(c,chat,origin,text,now,*,task=None):
+    """Enqueue on the same transaction as the state change it reports."""
     uid=uuid.uuid4().hex
-    chat=w.owner()
     c.execute("""INSERT INTO work(id,origin,source,worker,kind,goal,title,status,chat,changed)
               VALUES(?,?,?,?,'receipt','receipt','Action status','completed',?,?)""",(uid,origin,uid,origin,chat,now))
     c.execute("INSERT INTO deliveries(task,slot,channel,target,revision,body,updated) VALUES(?,?,'telegram',?,1,?,?)",
@@ -397,18 +410,36 @@ def notice(w,c,origin,text,now,*,task=None):
     if task:
         c.execute("""INSERT INTO notice_tasks SELECT ?,id,revision FROM work
                      WHERE id=? AND chat=? AND origin=?""",(uid,task,chat,origin))
-
+    return uid
 
 def process(w):
     now=int(time.time())
     with w.db() as c:
-        for row in c.execute("SELECT * FROM approvals WHERE state='sending' AND changed<?",(now-300,)).fetchall():
-            c.execute("UPDATE approvals SET state='uncertain' WHERE id=?",(row["id"],))
+        for row in c.execute("""SELECT a.*,coalesce(r.ref,a.receipt) AS known_ref FROM approvals a
+                LEFT JOIN mail_retries r ON r.approval=a.id
+                WHERE a.state='sending' AND a.changed<?""",(now-300,)).fetchall():
+            c.execute("UPDATE approvals SET state='uncertain',receipt=? WHERE id=?",(row["known_ref"],row["id"]))
             c.execute("UPDATE site_checks SET due=? WHERE approval=?",(now+60,row["id"]))
-            w.goals.settle(c,w,row,"uncertain",None,now)
+            w.goals.settle(c,w,row,"uncertain",row["known_ref"],now)
             notice(w,c,row["origin"],"A previous action was interrupted. I’m holding retries until it’s verified.",now,task=row["task"])
+        # Only a queued preparation retry proves no provider call began. Once
+        # claimed, even a retry without a reference may already have sent.
+        for row in c.execute("""SELECT a.*,r.ref,r.payload_hash FROM mail_retries r
+                JOIN approvals a ON a.id=r.approval LEFT JOIN work t ON t.id=a.task
+                WHERE a.state='ready' AND (a.expires<=? OR t.expires<=?)""",(now,now)).fetchall():
+            ref=row["ref"] or row["receipt"]
+            unsent=(row["ref"] is None and row["receipt"] is None and row["payload"]
+                    and w.key(row["payload"])==row["payload_hash"]
+                    and json.loads(row["payload"])["action"]=="email")
+            state="expired" if unsent else "uncertain"
+            # Sent recovery searches around changed, not the expiry sweep.
+            c.execute("UPDATE approvals SET state=?,receipt=? WHERE id=?",(state,ref,row["id"]))
+            w.goals.settle(c,w,row,"held" if unsent else state,ref,now)
+            msg=("The email approval expired before sending." if unsent else
+                 "I couldn’t verify the sent copy before the deadline. I won’t send another.")
+            notice(w,c,row["origin"],msg,now,task=row["task"])
         c.execute("UPDATE approvals SET state='expired' WHERE state IN ('pending','share','ready') AND expires<=?",(now,))
-        c.execute("UPDATE approvals SET payload=NULL,preview=NULL WHERE state IN ('expired','cancelled','verified','accepted','ended','used') AND NOT EXISTS (SELECT 1 FROM goals g JOIN work w ON w.id=g.task WHERE g.task=approvals.task AND w.status IN ('waiting','running')) AND changed<?",(now-86400,))
+        c.execute("UPDATE approvals SET payload=NULL,preview=NULL WHERE (payload IS NOT NULL OR preview IS NOT NULL) AND state IN ('expired','cancelled','verified','accepted','ended','used') AND NOT EXISTS (SELECT 1 FROM goals g JOIN work w ON w.id=g.task WHERE g.task=approvals.task AND w.status IN ('waiting','running')) AND changed<?",(now-86400,))
         c.execute("""DELETE FROM mail_retries WHERE NOT EXISTS (SELECT 1 FROM approvals a
             WHERE a.id=mail_retries.approval AND a.state IN ('ready','sending'))""")
         rows=c.execute("""SELECT * FROM approvals WHERE (state='ready' OR (state='waiting' AND changed<?))
@@ -511,7 +542,8 @@ def dispatch(w,row):
             c.execute("UPDATE site_checks SET due=? WHERE approval=?",(now+60,row["id"]))
         state,ref,msg="uncertain",None,"The site did not confirm the submission. I’ll recheck the receipt without sending another copy."
     except Exception:
-        state,ref,msg="uncertain",row["receipt"],"I couldn’t verify the action. I’ve held retries to avoid duplicates."
+        ref=(retry["ref"] if retry else None) or row["receipt"]
+        state,msg="uncertain","I couldn’t verify the action. I’ve held retries to avoid duplicates."
     with w.db() as c:
         c.execute("DELETE FROM mail_retries WHERE approval=?",(row["id"],))
         c.execute("UPDATE approvals SET state=?,receipt=?,changed=? WHERE id=?",(state,ref,now,row["id"]))

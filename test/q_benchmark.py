@@ -76,10 +76,12 @@ def exercise(folder, rounds, reps, history):
         w.continuity.recover_mail(w)
         w.batches.reconnect(w)
         w.resume.resume_connected(w)
+        w.goals.sync_mobile(w)
         w.coord.poll(w)
         w.campaign.tick(w)
         w.operations.process(w)
         w.operations.reconcile(w)
+        w.coord.publish(w)
         w.resume.reconcile(w)
         assert not w.delivery()
 

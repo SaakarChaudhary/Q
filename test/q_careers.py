@@ -6,8 +6,8 @@ import json,shutil,tempfile
 from pathlib import Path
 
 reader=load("careers_reader",PLUGIN/"careers_reader.py")
-role=reader.ORIGIN+"/in/en/job/P-000123/Data-Engineer"
-apply=reader.ORIGIN+"/in/en/apply?jobSeqNo=GGXGGZINP000123ENIN"
+role=reader.ORIGIN+"/in/en/job/P-101528/Data-Engineer"
+apply=reader.ORIGIN+"/in/en/apply?jobSeqNo=GGXGGZINP101528ENIN"
 assert reader.kind(role)=="listing" and reader.kind(apply)=="application"
 for url in (role+"?auth=a",apply+"&user=foo",reader.ORIGIN+"/in/en/login",role.replace(".com/",".com.invalid/"),
             role.replace("https:","http:"),apply+"#part",apply+"%0a",role.replace("https://","https://a@")):
@@ -61,9 +61,9 @@ with tempfile.TemporaryDirectory() as tmp,patch.object(Path,"home",return_value=
     now=int(time.time())
     with w.db() as c:
         c.execute("UPDATE work SET title=?,status='completed',due=NULL,evidence=? WHERE id=?",
-                  ("Apply to Demo Division Data Engineer role","external:gmail:"+"a"*64,task["id"]))
+                  ("Apply to Godrej Agrovet Data Engineer role","external:gmail:"+"a"*64,task["id"]))
         c.execute("INSERT INTO job_writes VALUES(?,?,?,?,?,?)",
-                  ("external:gmail:"+"a"*64,task["id"],"demodivision",role,now,"external_confirmed"))
+                  ("external:gmail:"+"a"*64,task["id"],"godrejagrovet",role,now,"external_confirmed"))
     def status():
         return json.loads(plugin.handle({"action":"job_status"}))
     assert status()["profile"] is None and status()["cases"]==[]
@@ -74,13 +74,13 @@ with tempfile.TemporaryDirectory() as tmp,patch.object(Path,"home",return_value=
     assert status()["external_confirmations"][0]["screening_received_at"]==now+60
     def context(message,platform="telegram"):
         return (plugin.before_turn(platform=platform,user_message=message,session_id="one",turn_id="one") or {}).get("context","")
-    for message in ("What happened to Demo?", "Did you submit the Division application?", "apply to P-000123"):
+    for message in ("What happened to Godrej?", "Did you submit the Agrovet application?", "apply to P-101528"):
         note=context(message)
-        assert "external_confirmed" in note and "P-000123" in note and "screening_received_at" in note
+        assert "external_confirmed" in note and "P-101528" in note and "screening_received_at" in note
         assert "external:gmail" not in note
-    assert "P-000123" not in context("Wassup") and "P-000123" not in context("Demo","cron")
+    assert "P-101528" not in context("Wassup") and "P-101528" not in context("Godrej","cron")
     with patch.object(plugin,"identity",side_effect=ValueError):
-        assert "P-000123" not in context("Demo")
+        assert "P-101528" not in context("Godrej")
     print("PASS Verified external application and screening surface without an active search, only for the private owner")
 
 site=load('public_site',PLUGIN/'site.py')

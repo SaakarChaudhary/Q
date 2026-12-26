@@ -4,7 +4,9 @@ from pathlib import Path
 from unittest.mock import patch
 from jarvis_work_audit import load, PLUGIN
 
-with tempfile.TemporaryDirectory() as folder, patch.object(Path, 'home',return_value=Path(folder)):
+with tempfile.TemporaryDirectory() as folder, patch.object(Path, 'home',return_value=Path(folder)), \
+        patch('socket.socket.connect',side_effect=AssertionError('offline only')), \
+        patch('subprocess.Popen',side_effect=AssertionError('no external processes')):
     h=Path(folder)/'.hermes'
     q=h/'profiles/q'
     q.mkdir(parents=True)
@@ -245,6 +247,25 @@ with tempfile.TemporaryDirectory() as folder, patch.object(Path, 'home',return_v
         assert 'trail / running' not in str(find(181,'trail progress?'))
         assert 'orchard' not in str(find(182,'sunrise hike?'))
     print('PASS Warm routine evidence ranks distinct local days and respects fresh cancellation, topic and owner')
+    # Repeated lowercase queries reuse only exact snapshot rows. The
+    # same source and timestamp with a changed body must still be analyzed.
+    with patch.object(r,'similarities',lambda w,q,docs:[0.0]*len(docs)),patch.object(r,'live',return_value=[]):
+        query='when was blue finch due?'
+        first=find(183,query)
+        assert first
+        with patch.object(r,'_names',wraps=r._names) as names,patch.object(r,'_fields',wraps=r._fields) as fields:
+            assert find(184,query)==first
+            archived={d[2] for d in ready['archive']}
+            assert all(call.args[0] not in archived for call in names.call_args_list+fields.call_args_list)
+        source,stamp,_=max(ready['archive'],key=lambda d:d[1])
+        changed=(source,stamp,'Correction: Blue Finch deadline moved to Thursday.')
+        with patch.object(r,'live',return_value=[changed]):
+            assert changed[2] in str(find(185,query))
+        assert find(186,query)==first
+    words=['topic'+chr(97+i) for i in range(20)]
+    expected=w.conversation.topic_keys('777',' '.join(words[:16]))
+    assert len(expected)==16 and expected==w.conversation.topic_keys('777','again '+('topica '*40)+' '.join(words))
+    print('PASS Repeated archive lookups reuse analysis, new evidence takes precedence and topic hashes keep their order')
     assert any('orchard' in question.casefold() for question,_ in ready['questions'])
     assert not any('solstice' in question.casefold() for question,_ in ready['questions'])
     assert all(support and len(support)<=3 for _,support in ready['questions'])
@@ -309,6 +330,224 @@ with tempfile.TemporaryDirectory() as folder, patch.object(Path, 'home',return_v
     assert r.past_deadline('What was that Cobalt deadline?',same)=='The deadline was 14 May.'
     assert r.past_deadline('What was that Cobalt deadline?',same+[dict(source='previous Telegram reply',text='Cobalt needs feedback by May 15.')]) is None
     print("PASS Equivalent date orderings agree, distinct dates require clarification")
+
+    def delivered(stamp,body):
+        return "previous Telegram reply",stamp,body
+    def misleading(w,query,docs):
+        return [.99 if "Nova" in body or "stale" in body else .01 for body in docs]
+    people=[delivered(now-90,"Mira Vale was born in Turin. She had a telescope."),
+            delivered(now-80,"Mira Nova was born in Dublin. She had a telescope."),
+            delivered(now-70,"Soren Vale was born in Oslo. He had a telescope."),
+            delivered(now-60,"Mira Vale worked in Bristol."),
+            delivered(now-50,"Mira Nova worked in London.")]
+    with patch.object(r,'records',return_value=people),patch.object(r,'similarities',side_effect=misleading):
+        for i,ask in enumerate(["Where was Mira Vale born?", "Where did she work?", "And her birthplace?",
+                                "where was mira vale born?"],300):
+            rows=find(i,ask)
+            assert rows and all("Mira Vale" in row["text"] for row in rows),(ask,rows)
+        assert "Dublin" in str(find(305,"What about Mira Nova?"))
+        assert "Turin" not in str(find(306,"Where was she born?"))
+        assert not find(307,"What about Mira Stone's birthplace?")
+        assert not find(308,"Where was she born?")
+        assert "Turin" in str(find(309,"Mira Vale?"))
+        assert not find(310,"what about zephyr's birthplace?")
+    print("PASS Named and pronoun follow-ups resist misleading semantic hits, shared surnames and unseen switches")
+
+    r.remember('777',320,'What did Mira Vale require?',[])
+    r.capture(w,'777',320,'document_lookup',{'data':[
+        {'title':'Mira Nova','requirements':'Requires a telescope and tripod'},
+        {'title':'Mira Vale','requirements':'Requires a notebook and pencil'}]},'success')
+    failed={'title':'Mira Vale','requirements':'Unverified requirements'}
+    r.capture(w,'777',320,'document_lookup',failed,'cancelled')
+    r.capture(w,'777',320,'document_lookup',dict(failed,success=False),'success')
+    assert 'Unverified' not in str(r._related['777','320'])
+    assert 'notebook' in str(r._related['777','320']) and 'tripod' not in str(r._related['777','320'])
+    with w.db() as c:
+        w.conversation.observe(c,'777',320,None,'Mira Vale')
+        w.conversation.link_output(c,'777',322,320)
+    assert not find(321,'What did she need?',322)
+    assert 'notebook' in str(find(323,'What did she need?',322))
+    for fn in (r.history,r.records):
+        assert not fn(w,'888',330)
+    assert not r.archive(w,'888',330,[]) and not r.live(w,'888')
+    print("PASS Lookup associations require the complete subject and quoted evidence must predate the owner turn")
+
+    old=[delivered(now-100+i,"Mira Vale needed 5 tickets. stale copy "+str(i)) for i in range(7)]
+    corrected=old+[delivered(now-20,"Correction: Mira Vale needed 7 tickets."),
+                   ('past chat',now-10,'User: Actually, Mira Vale needed 9 tickets.'),
+                   delivered(now-8,"Correction: Mira Nova needed 14 tickets."),
+                   delivered(now-6,"Mira Vale's deadline was 13 May.")]
+    with patch.object(r,'records',return_value=corrected),patch.object(r,'similarities',side_effect=misleading), \
+            patch.object(r,'small_answer',side_effect=AssertionError('no remote correction handling')):
+        ask="How many tickets did Mira Vale need?"
+        rows=find(330,ask)
+        assert "9 tickets" in rows[0]['text'] and all(x not in str(rows) for x in ("stale","7 tickets","14 tickets")),rows
+        assert not r.answer(w,ask,rows)
+        ask="What was Mira Vale's deadline?"
+        assert r.answer(w,ask,find(331,ask))=="The deadline was 13 May."
+        assert not r.past_deadline(ask,[dict(source="previous Telegram reply",text="Mira Vale's deadline was 13 May."),
+                                        dict(source="past chat",text="User: Correction: Mira Vale's deadline moved.")])
+        previously=dict(source='past chat',text="User: Where was Mira Vale born? / Q: Mira Vale was born in Turin.")
+        changed=dict(source='past chat',text="User: Correction: Mira Vale was born in Milan.")
+        assert not r.answer(w,"Where was Mira Vale born?",[previously,changed])
+        assert not r.supported_answer("Where was Mira Vale born?","She was born in Turin.",[previously,changed])
+    mixed=[dict(source='past chat',text="User: Where was Mira Vale born? / Q: Mira Vale lived in Turin. Mira Nova was born in Dublin.")]
+    assert not r.supported_answer("Where was Mira Vale born?","She was born in Dublin.",mixed)
+    assert not r.supported_answer("Where was she born?","She was born in Dublin.",mixed)
+    mismatch=[dict(source='past chat',text="User: Where was Mira Vale born? / Q: Mira Nova was born in Dublin.")]
+    assert not r.supported_answer("Where was she born?","She was born in Dublin.",mismatch)
+    print("PASS Newer scoped corrections supersede stale copies without suppressing other attributes or mixing claims")
+
+    with sqlite3.connect(q/'state.db') as c:
+        pair(350,'Which GitHub repositories did we review?', 'GitHub repositories included the fern library.')
+        pair(351,'Which Slack channels did we review?', 'Slack channels included trees.')
+        pair(352,'What was the Linear backlog?', 'The Linear backlog was empty.')
+        pair(353,'What was the GitHub password?', 'EXCLUDED')
+        pair(354,'Which GitHub projects did we review?', 'EXCLUDED',2)
+    w.record_activity('777','github',350,'connected','opaque-account',started=now-45)
+    w.record_activity('777','slack',351,'requested','opaque-account',started=now-45)
+    w.record_activity('777','linear',352,'observed','opaque-account')
+    with patch.object(r,'similarities',side_effect=lambda w,q,docs,*args:[0.0]*len(docs)) as encoder, \
+            patch.object(r,'model_settings',side_effect=AssertionError('no remote warming')):
+        prepared=r.refresh(w)
+        assert encoder.call_count==1 and encoder.call_args.args[3] is True
+        batch=encoder.call_args.args[2]
+        questions=[ask for ask,_ in prepared['questions']]
+        assert 'Which GitHub repositories did we review?' in questions,questions
+        assert all(ask in batch for ask in questions)
+        assert not any(bad in str(questions) for bad in ('Slack','Linear','projects','password'))
+        assert 'opaque-account' not in str(prepared) and 'EXCLUDED' not in str(batch)
+        assert not r.current(w,'777',350)
+        assert 'GitHub' not in str(find(360,'What was the Linear backlog?'))
+    # Warming an active Space should only promote the owner's matching historical question.
+    (q/'space-state').mkdir(exist_ok=True)
+    (q/'spaces').mkdir(exist_ok=True)
+    sid='d'*32
+    marker=q/'space-state'/'.last-interaction'
+    app=q/'spaces'/(sid+'.json')
+    app.write_text(json.dumps(dict(id=sid,title='Linear',updated=now-10,expires=now+900,html='EXCLUDED')))
+    marker.write_text(json.dumps(dict(id=sid,at=now-3,action='open',status=200)))
+    assert r._recent_space_topics(w,'777',now)=={'linear':3}
+    assert not r._recent_space_topics(w,'888',now)
+    assert not r._recent_space_topics(w,'777',now+601)
+    with patch.object(r,'similarities',return_value=[]):
+        ready=r.refresh(w)
+        assert any('Linear' in ask for ask,_ in ready['questions'])
+        assert 'EXCLUDED' not in str(ready)
+        with patch.object(r,'history',side_effect=AssertionError('unchanged archive read')):
+            again=r.refresh(w)
+            assert again['index'] is ready['index']
+        with patch.object(r,'signature',return_value=('changed',)),patch.object(r,'history',wraps=r.history) as lookup:
+            r.refresh(w)
+            assert lookup.called
+    marker.unlink()
+    app.unlink()
+    print("PASS local Space activity warms matching questions only, with source invalidation")
+    events=[dict(kind='connected',app='future',at=now+1),dict(kind='connected',app='expired',at=now-86401),
+            dict(kind='verified_action',action='create_event',at=now-600),
+            dict(kind='recovered',app='calendar',at=now-400,verified_at=now-20),
+            dict(kind='requested',app='unverified',at=now),dict(kind='observed',app='unconfirmed',at=now)]
+    with patch.object(w,'recent_activity',return_value=events) as activity:
+        assert set(r._activity_topics(w,'777',now))=={'event','calendar'}
+        activity.assert_called_once_with('777',screening=True)
+    print("PASS Verified activity warms only prior owner questions in one local batch without exposing ledger payloads")
+
+    similar=[(str(i),(stamp,ask,'Answer')) for i,(stamp,ask) in enumerate([
+        (ago(2),'Mira Nova forecast?'),(ago(2)+10,'Travel arrangements?'),
+        (ago(1),'Mira Nova forecast?'),(ago(1)+10,'Travel arrangements?'),
+        (now-20,'Mira Vale forecast?')])]
+    assert not r.followup_weights(w,similar,now)
+    assert not r.routines(w,[(mid,(stamp,ask,'')) for mid,(stamp,ask,_) in similar],now)
+    predicted=r.anticipate(similar,r.routines(w,similar,now),{row:r.terms(row[2]) for row in [
+        delivered(now-2,'Mira Nova forecast'),delivered(now-1,'Mira Vale forecast')]})
+    assert predicted and 'Mira Vale' not in str(predicted),predicted
+    print("PASS A shared first name and attribute cannot transfer a routine or next-question prediction")
+
+    # An unquoted correction can follow a proactive delivery, without an
+    # intervening owner turn to update the in-process task focus.
+    notice="Rowan Vale's interview needs confirmation by 12 May."
+    prompt="It’s his interview, not mine."
+    rich=q/'state/rich_sent_index.json'
+    sent_index={'777:403':dict(t=notice,ts=now-40),
+                '888:404':dict(t="Another interview",ts=now-30),
+                '777:410':dict(t="Future interview",ts=now-10)}
+    rich.write_text(json.dumps(sent_index))
+    r.remember('777',401,"Review the unrelated Cedar budget",[])
+    r.associate(w,'777',401,'past answer','Cedar budget details.')
+    with patch.object(r,'similarities',side_effect=AssertionError('never guess from scores')), \
+            patch.object(r,'small_answer',side_effect=AssertionError('context only')):
+        context=r.context(w,'777',405,prompt,{'focus':'unrelated','reply':None})
+        assert notice in context and "disputes" in context and "Cedar" not in context,context
+        assert not r.answer(w,prompt,find(405,prompt))
+        assert 'not mine' in str(find(406,"When was his interview?"))
+        assert not find(407,prompt,'399') and not find(411,prompt)
+        assert not find(412,"It's his, not mine.")
+        assert not find(413,"It's his budget, not mine.")
+        for i,other in enumerate([
+            [delivered(now-910,notice)], [delivered(now+10,notice)],
+            [delivered(now-5,"Rowan Vale and Mira Nova have an interview.")],
+            [delivered(now-5,"Rowan Vale told Mira Nova about an interview.")],
+            [('work',now-10,notice)], [('previous lookup',now-10,notice)],
+            [delivered(now-5,notice),delivered(now-20,"Mira Nova's interview was at noon.")]]):
+            with patch.object(r,'records',return_value=other):
+                assert not find(420+i,prompt),other
+    print("PASS An ownership correction selects one recent proactive notice, never the unrelated task or an inferred person")
+
+    with sqlite3.connect(q/'state.db') as c:
+        pair(405,prompt,'Understood.')
+        c.execute("UPDATE messages SET timestamp=? WHERE id IN (810,811)",(now-20,))
+    for warm in (False,True):
+        if warm:r.refresh(w)
+        rows=find(440+warm,"What was Rowan Vale's interview deadline?")
+        assert rows[0]['source']=='disputed notice' and prompt in rows[0]['text'],rows
+        assert not r.answer(w,"What was Rowan Vale's interview deadline?",rows)
+        assert not r.deadline_hints(w,'777',440+warm,local.date().replace(month=5,day=12),
+                                    local.date().replace(month=5,day=12))
+    assert notice in str(find(404,"Rowan Vale interview?"))
+    assert prompt not in str(find(404,"Rowan Vale interview?"))
+    print("PASS Rebuilding warm and cold history retains the dispute without changing earlier anchors or replaying the old deadline")
+
+    shared=[delivered(now-10,"Mira Vale's deadline was cancelled."),
+            delivered(now-20,"Mira Nova's deadline was 12 May."),
+            delivered(now-30,"Mira Vale's deadline was 12 May.")]
+    may=local.date().replace(month=5,day=12)
+    with patch.object(r,'current',return_value={'archive':shared}):
+        hints=r.deadline_hints(w,'777',451,may,may)
+        assert len(hints)==1 and "Mira Nova" in hints[0],hints
+    with patch.object(r,'records',return_value=people):
+        assert not find(452,"Where was Mira born?")
+    assert not r.anticipate([('1',(now-20,"Mira Vale tickets?","5 tickets"))],
+            [('mira',2),('vale',2)],{row:r.terms(row[2]) for row in corrected})
+    print("PASS Corrections discard superseded warm evidence and distinguish names in proactive deadline hints")
+
+    # A newer reply sorting first isn't sufficient: superseded facts must
+    # not appear anywhere in the follow-up evidence given to the agent.
+    places={
+        '777:461':dict(ts=now-90,t='Rin Vale was born in Turin.'),
+        '777:462':dict(ts=now-70,t='Correction: Rin Vale was born in Oslo.'),
+        '777:463':dict(ts=now-50,t='Rin Dale was born in Kyoto.'),
+        '888:462':dict(ts=now-20,t='Rin Vale was born in Bristol.'),
+        '777:560':dict(ts=now,t='Rin Vale was born in Bergen.')}
+    for mid in (470,480,490,500):
+        if mid>=490:places['777:464']=dict(ts=now-30,t='Rin Vale works in the city of Paris.')
+        rich.write_text(json.dumps(places))
+        # Rebuild the eligible snapshot without the later delivery. Its
+        # presence otherwise correctly invalidates the cache for this anchor.
+        if mid in (480,500):
+            rich.write_text(json.dumps({k:v for k,v in places.items() if k!='777:560'}))
+            r.refresh(w)
+            assert r.current(w,'777',mid)
+        else:assert not r.current(w,'777',mid)
+        first=find(mid,"Where was Rin Vale born?")
+        assert [row['text'] for row in first]==['Correction: Rin Vale was born in Oslo.'],first
+        for offset,ask in enumerate(("and the city?", "Which city?", "city?"),1):
+            after=find(mid+offset,ask)
+            assert after==first,(ask,after)
+            view=r.context(w,'777',mid+offset,ask,{})
+            assert "Oslo" in view and all(city not in view for city in ('Turin','Kyoto','Paris','Bristol','Bergen')),view
+        if mid>=490:assert 'Paris' in str(find(mid+5,'Which city does Rin Vale work in?'))
+        assert 'Kyoto' in str(find(mid+6,'what about rin dale?'))
+    print("PASS Short city follow-ups retain only the corrected birthplace in cold and warm agent context")
 
     # A slow semantic read must not force every later question through cold
     # startup again. Only one reader may consume responses on a given pipe.

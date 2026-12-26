@@ -32,3 +32,7 @@ dist/
 build/
 node_modules/
 .DS_Store
+hermes/q-vault/public/
+hermes/q-vault/telegram-web-app.js
+.q-host.json
+.q-production*

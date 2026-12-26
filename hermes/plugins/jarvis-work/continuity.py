@@ -1,5 +1,6 @@
 """Owner-scoped work history. Message contents are not used as durable identifiers."""
-from datetime import datetime,timedelta
+from datetime import date,datetime,timedelta
+from itertools import islice
 from zoneinfo import ZoneInfo
 from urllib.parse import urlsplit, parse_qsl, urlencode
 import hashlib
@@ -170,14 +171,17 @@ def direct_goal(w,c,ref,payload,now,expires):
     return task
 
 
+def _blocks(row):
+    if row["state"] in ("held","cancelled","expired","interrupted"):
+        return False
+    return not (row["state"]=="pending" and row["expires"]<=time.time())
+
+
 def conflict(c,ids,own=None):
     for fp in sorted(ids):
         r=c.execute("""SELECT i.approval,i.stamp,a.state,a.expires FROM action_identity i
             LEFT JOIN approvals a ON a.id=i.approval WHERE i.fingerprint=?""",(fp,)).fetchone()
-        if not r or r["approval"]==own:continue
-        if r["state"] in ("held","cancelled","expired","interrupted"):
-            continue
-        if r["state"]=="pending" and r["expires"]<=time.time():continue
+        if not r or r["approval"]==own or not _blocks(r):continue
         return r["approval"],r["state"] or "recorded"
     return None
 
@@ -186,6 +190,28 @@ def seen(c,source):
     fp=target(source)
     return bool((fp and conflict(c,{fp})) or c.execute(
         "SELECT 1 FROM job_writes WHERE source=?",(source,)).fetchone())
+
+
+def seen_many(c,sources):
+    """Yield seen flags in input order, including duplicates and tracking aliases."""
+    sources=iter(sources)
+    while batch:=list(islice(sources,160)):
+        fingerprints={url:target(url) for url in dict.fromkeys(batch)}
+        ids=tuple(set(fingerprints.values())-{""})
+        identities={}
+        if ids:
+            slots=",".join("?"*len(ids))
+            identities={r["fingerprint"]:r for r in c.execute(f"""
+                SELECT i.fingerprint,a.state,a.expires FROM action_identity i
+                LEFT JOIN approvals a ON a.id=i.approval
+                WHERE i.fingerprint IN ({slots})""",ids)}
+        # Legacy writes match only the literal URL, even for inactive identities.
+        slots=",".join("?"*len(fingerprints))
+        written={r[0] for r in c.execute(
+            f"SELECT source FROM job_writes WHERE source IN ({slots})",tuple(fingerprints))}
+        for url in batch:
+            row=identities.get(fingerprints[url])
+            yield (row is not None and _blocks(row)) or url in written
 
 
 def remember(c,ident,task,a,now):
@@ -226,7 +252,7 @@ def timeline(c,chat,ident):
     return [dict(event=e,at=instant(t),revision=v) for e,t,v in rows]
 
 
-def overview(c,chat):
+def overview(c,chat,*,active_at=None):
     result=[]
     for row in c.execute("""SELECT w.id,w.title,w.status,w.due,w.expires,w.changed,
               g.metric,g.target,g.unit,a.state,a.receipt,a.expires AS deadline,f.confirmed,
@@ -237,7 +263,8 @@ def overview(c,chat):
                   WHERE task=w.id AND revision=w.revision ORDER BY changed DESC,rowid DESC LIMIT 1)
               LEFT JOIN followups f ON f.approval=a.id
               WHERE w.origin='q' AND w.worker='q' AND w.kind IN ('watch','reminder','action') AND w.chat=? AND w.status!='cancelled'
-              ORDER BY w.status IN ('running','waiting','blocked') DESC,w.changed DESC LIMIT 30""",(chat,)):
+              AND (? IS NULL OR (w.status IN ('running','waiting','blocked') AND (w.expires IS NULL OR w.expires>?)))
+              ORDER BY w.status IN ('running','waiting','blocked') DESC,w.changed DESC LIMIT 30""",(chat,active_at,active_at)):
         item=dict(id=row["id"],title=row["title"],status=row["status"],next_check=instant(row["due"]),
                   deadline=instant(row["expires"]),updated=instant(row["changed"]))
         if row["state"]:
@@ -404,10 +431,10 @@ AGENDA=re.compile(
 
 
 def _label(w,value):
-    s=" ".join(str(value or "").split())
+    s=" ".join(value.split()) if isinstance(value,str) else ""
     if not s or w.SECRET.search(s) or re.search(r"(?i)https?://|@|\d{6,}|\b(?:otp|passcode|password|verification code)\b",s):
         return "Private item"
-    return re.sub(r"[\[\]*_~<>|"+chr(96)+r"]","",s)[:90]
+    return re.sub(r"[\[\]*_~<>|"+chr(96)+r"]","",s)[:90].strip() or "Private item"
 
 
 ACTIVITY=re.compile(
@@ -448,11 +475,11 @@ def work_reply(w,chat,text):
             if not query["current"]:continue
             if row["status"]=="blocked":
                 what={"login":"please sign in through Connect Q","challenge":"please finish verification in Connect Q"}.get(row["reason"],"needs review")
-                attention.append(f"{label} — {what}.")
+                attention.append(f"{label} · {what}.")
             elif row["automatic"] is not None:
                 if len(tracked)<3:
                     progress=w.conversation.task_status(c,chat,row["id"])
-                    tracked.append(f"{label} — {progress}")
+                    tracked.append(f"{label} · {progress}")
                 else:tracked.append(label)
             elif row["approval"]:
                 attention.append(f"{label} is waiting for your approval.")
@@ -494,7 +521,7 @@ def work_reply(w,chat,text):
         for i in range(3):
             for group in queues:
                 if i>=len(group) or shown>=3:continue
-                lines.append("Still open — "+group[i]+"." if group is other else group[i])
+                lines.append("Still open · "+group[i]+"." if group is other else group[i])
                 shown+=1
         remaining=sum(map(len,queues))-shown+max(0,len(running)-3)
         if remaining:lines.append(f"Plus {remaining} more.")
@@ -505,46 +532,198 @@ def work_reply(w,chat,text):
     return "\n".join([count,*("• "+name for name in items[:10])]+([f"Plus {len(items)-10} more."] if len(items)>10 else []))
 
 
+AGENDA_TTL=90*60
+_COMMON=set("""
+    about after agenda before call catch check client daily deadline decision demo discussion draft
+    bring confirm discuss email every final finish focus follow friday from have important interview
+    kickoff latest meeting meetings monday month monthly need next notes open pending plan planning
+    prepare presentation priority project proposal reminder report review saturday schedule scheduled
+    send status sunday sync task team that this thursday time today tomorrow tuesday update updates
+    urgent weekly wednesday week with work your
+""".split())
+_SUBJECTS=set("budget contract hiring launch pricing quotes renewal supplier terms vendor".split())
+
+
+def topics(label):
+    """Only use whole, distinctive words from safe titles as evidence of relevance."""
+    if label=="Private item":return set()
+    return {s for s in re.findall(r"[^\W_]{4,}",label.casefold()) if not s.isdecimal()}-_COMMON
+
+
+def relevance(words,other):
+    common=words & other
+    if not common:return 0
+    # A shared category alone shouldn't connect two differently named projects.
+    if common<=_SUBJECTS and words-_SUBJECTS and other-_SUBJECTS:return 0
+    return len(common)
+
+
+def priorities(c,now):
+    return dict(c.execute("""SELECT body,max(expires) FROM insights WHERE kind='priority'
+            AND stamp<=? AND expires>? GROUP BY body ORDER BY max(stamp) DESC,body LIMIT 8""",(now,now)))
+
+
+def priority_match(label,priorities):
+    words=topics(label)
+    matches=[(relevance(words,topics(p)),p) for p in priorities]
+    score,best=max(matches,key=lambda pair:pair[0],default=(0,None))
+    return best if score else None
+
+
+def _instant(value):
+    dt=datetime.fromisoformat(value.replace("Z","+00:00"))
+    if dt.tzinfo is None:raise ValueError
+    return dt
+
+
+def _event_time(bound,day):
+    if day:
+        return datetime.combine(date.fromisoformat(bound["date"]),datetime.min.time(),ZONE)
+    return _instant(bound["dateTime"])
+
+
+def _calendar_versions(calendar):
+    """Resolve repeated pages by provider id within one account, including cancellation tombstones."""
+    latest={}
+    for event in calendar:
+        key=event.get("id") if isinstance(event,dict) else None
+        if not isinstance(key,str) or not key:
+            yield event
+            continue
+        cancelled=event.get("status") in ("cancelled","canceled")
+        try:
+            updated=_instant(event.get("updated")).timestamp()
+        except (ValueError,TypeError,AttributeError,OverflowError):
+            updated=float("inf") if cancelled else 0
+        version=(updated,cancelled)
+        if key not in latest or version>=latest[key][0]:
+            latest[key]=version,event
+    for _,event in latest.values():yield event
+
+
+def agenda_events(w,now,calendars,until=None):
+    """Normalize copies across primary calendars before matching or finding overlaps."""
+    events={}
+    malformed=False
+    for calendar in calendars:
+        for event in _calendar_versions(calendar):
+            try:
+                if event.get("status") in ("cancelled","canceled","declined"):continue
+                if any(a.get("self") and a.get("responseStatus")=="declined" for a in event.get("attendees") or []):
+                    continue
+                day="date" in event["start"]
+                start,end=(_event_time(event[k],day) for k in ("start","end"))
+                if end<=start:raise ValueError
+                if end<=now or (until and start>=until):continue
+                title=_label(w,event.get("summary"))
+                busy=not day and event.get("transparency")!="transparent" and event.get("eventType")!="workingLocation"
+                a,b=int(start.timestamp()),int(end.timestamp())
+                key=(a,b,day,title.casefold())
+                entry=(a,b,day,title,busy)
+                if key not in events or busy>events[key][-1]:
+                    events[key]=entry
+            except (KeyError,ValueError,TypeError,AttributeError,OverflowError):
+                malformed=True
+    return sorted(events.values(),key=lambda e:(e[0],e[1],e[3].casefold())),malformed
+
+
+def agenda_tasks(w,now,items):
+    due={}
+    closed=set()
+    malformed=False
+    for item in items:
+        if not isinstance(item,dict):
+            malformed=True
+            continue
+        title=_label(w,item.get("title"))
+        identity=str(item.get("id") or title.casefold())
+        if item.get("completed") or item.get("status") in ("completed","done","cancelled","canceled"):
+            if item.get("id"):closed.add(identity)
+            continue
+        day=item.get("dueDate") or item.get("due")
+        if not day:
+            match=re.search(r"📅\s*(\d{4}-\d\d-\d\d)\b",str(item.get("raw") or ""))
+            if not match:continue
+            day=match[1]
+        try:
+            if date.fromisoformat(day).isoformat()!=day:raise ValueError
+        except (TypeError,ValueError):
+            malformed=True
+            continue
+        due[day,identity]=(day,title,identity)
+    # Keep near deadlines ahead of remote dates and old backlog when the cache fills.
+    today=now.astimezone(ZONE).date().toordinal()
+    def order(entry):
+        offset=date.fromisoformat(entry[0]).toordinal()-today
+        return offset<0,abs(offset),entry[1].casefold(),entry[2]
+    return sorted((r for r in due.values() if r[2] not in closed),key=order),malformed
+
+
+def overlaps(events,left,right):
+    """Yield pairs of busy events that overlap inside this half-open window."""
+    busy=[e for e in events if e[4] and e[1]>left and e[0]<right]
+    for i,event in enumerate(busy):
+        for other in busy[i+1:]:
+            if other[0]>=event[1]:break
+            yield event,other
+
+
 def save_agenda(w,now,status,calendars,items,*,until=None):
     """Keep a single owner-bound snapshot. No mail bodies, event links or participants."""
-    events=set()
-    malformed=False
-    due=[]
-    for calendar in calendars:
-        for event in calendar:
-            if event.get("status")=="cancelled":continue
-            try:
-                def when(bound):
-                    if bound.get("dateTime"):
-                        dt=datetime.fromisoformat(bound["dateTime"].replace("Z","+00:00"))
-                        if dt.tzinfo is None:raise ValueError
-                        return dt
-                    return datetime.fromisoformat(bound["date"]).replace(tzinfo=ZONE)
-                start,end=when(event["start"]),when(event["end"])
-                if end<=now or end<=start:continue
-                events.add((int(start.timestamp()),int(end.timestamp()),"date" in event["start"],
-                            _label(w,event.get("summary"))))
-            except (KeyError,ValueError,TypeError,AttributeError):
-                malformed=True
-                continue
-    for item in items:
-        if item.get("completed"):continue
-        date=item.get("dueDate") or item.get("due")
-        if not date:
-            match=re.search(r"📅\s*(\d{4}-\d\d-\d\d)",item.get("raw",""))
-            date=match[1] if match else ""
-        if isinstance(date,str) and re.fullmatch(r"\d{4}-\d\d-\d\d",date):
-            due.append((date,_label(w,item.get("title"))))
+    events,malformed=agenda_events(w,now,calendars,until)
+    due,bad_tasks=agenda_tasks(w,now,items)
+    status=status.copy()
+    if malformed:status["calendar"]="partial"
+    if bad_tasks and status.get("tasks")=="ok":status["tasks"]="partial"
     calendar_checks=[v for k,v in status.items() if k.startswith("calendar")]
-    data=dict(events=sorted(events)[:100],due=sorted(due,reverse=True)[:100],
+    data=dict(events=[e[:4] for e in events[:100]],busy=[e[4] for e in events[:100]],
+              due=[row[:2] for row in due[:100]],
               calendar=bool(calendar_checks) and not malformed and len(events)<=100 and all(x=="ok" for x in calendar_checks),
-              tasks=status.get("tasks")=="ok" and len(due)<=100,
+              tasks=status.get("tasks")=="ok" and not bad_tasks and len(due)<=100,
               until=int(until.timestamp()) if until else 0)
     with w.db() as c:
         c.execute("""INSERT INTO agenda_cache VALUES(1,?,?,?) ON CONFLICT(slot) DO UPDATE SET
           owner=excluded.owner,stamp=excluded.stamp,summary=excluded.summary
           WHERE excluded.stamp>=agenda_cache.stamp""",
           (w.key(w.owner()),int(now.timestamp()),json.dumps(data,ensure_ascii=False)))
+    return status
+
+
+def _snapshot(cache,now):
+    if not cache or not isinstance(cache["stamp"],int) or not 0<=now-cache["stamp"]<=AGENDA_TTL:return
+    try:
+        data=json.loads(cache["summary"])
+        if not all(isinstance(data[k],bool) for k in ("calendar","tasks")):return
+        if not isinstance(data.get("until",0),int):return
+        if not isinstance(data["events"],list) or not isinstance(data["due"],list):return
+        if "busy" in data and (not isinstance(data["busy"],list) or len(data["events"])!=len(data["busy"])
+                               or not all(isinstance(v,bool) for v in data["busy"])):return
+        for start,end,day,title in data["events"]:
+            if not (isinstance(start,int) and isinstance(end,int) and start<end and
+                    isinstance(day,bool) and isinstance(title,str)):return
+            datetime.fromtimestamp(start,ZONE)
+            datetime.fromtimestamp(end,ZONE)
+        for day,title in data["due"]:
+            if date.fromisoformat(day).isoformat()!=day or not isinstance(title,str):return
+        return data
+    except (KeyError,ValueError,TypeError,OverflowError,OSError):
+        return
+
+
+def _calendar_lines(data,left,right,focus,ongoing):
+    # Snapshots from older installations lack availability. Don't infer a conflict from them.
+    events=[(*event,busy) for event,busy in zip(data["events"],data.get("busy",[False]*len(data["events"])))]
+    conflicts=set()
+    for first,second in overlaps(events,left,right):
+        conflicts.update((first,second))
+    for event in events:
+        a,b,day,title,_=event
+        if b<=left or a>=right:continue
+        when='All day' if day else ongoing if a<left else datetime.fromtimestamp(a,ZONE).strftime('%I:%M %p').lstrip('0')
+        line=when+' · '+title
+        if event in conflicts:line+=' · overlaps another event'
+        if priority_match(title,focus):line+=' · priority'
+        yield max(a,left),line
 
 
 # Resolve a bounded calendar query only when the whole time range was checked.
@@ -600,19 +779,17 @@ def range_reply(w,chat,query,now,related=None):
     lines=[]
     with w.db(readonly=True) as c:
         cache=c.execute("SELECT stamp,summary FROM agenda_cache WHERE slot=1 AND owner=?",(w.key(chat),)).fetchone()
+        focus=priorities(c,now) if scope in ('all','calendar') else []
         if scope in ('all','reminders'):
             for due,title in c.execute("""SELECT due,title FROM work WHERE origin='q' AND chat=? AND kind='reminder'
                     AND status='waiting' AND due>=? AND due<? ORDER BY due LIMIT 32""",(chat,left,right)):
                 lines.append((due,'Reminder · '+_label(w,title)))
     if scope!='reminders':
-        if not cache or not 0<=now-cache['stamp']<=5400:return
-        data=json.loads(cache['summary'])
+        data=_snapshot(cache,now)
+        if not data:return
         if scope in ('all','calendar'):
             if not data['calendar'] or data.get('until',0)<right:return
-            for a,b,day,title in data['events']:
-                if b<=left or a>=right:continue
-                when='All day' if day else 'Ongoing' if a<left else datetime.fromtimestamp(a,ZONE).strftime('%I:%M %p').lstrip('0')
-                lines.append((max(a,left),when+' · '+title))
+            lines.extend(_calendar_lines(data,left,right,focus,"Ongoing"))
         if scope in ('all','tasks'):
             if not data['tasks']:return
             if not part:
@@ -642,13 +819,20 @@ def agenda_reply(w,chat,text,*,related=None):
     query=" ".join(text.lower().replace("’","'").replace(","," ").split())
     now=int(time.time())
     if not AGENDA.fullmatch(query):return range_reply(w,chat,query,now,related)
-    today=datetime.fromtimestamp(now,ZONE).date().isoformat()
+    if chat!=w.owner():return "This agenda is private."
+    local=datetime.fromtimestamp(now,ZONE)
+    today=local.date().isoformat()
+    midnight=int((local+timedelta(days=1)).replace(hour=0,minute=0,second=0).timestamp())
     with w.db(readonly=True) as c:
         cache=c.execute("SELECT stamp,summary FROM agenda_cache WHERE slot=1 AND owner=?",
                         (w.key(chat),)).fetchone()
-        open_tasks=[x for x in overview(c,chat) if x["status"]!="completed"]
-        approvals=c.execute("""SELECT count(*) FROM approvals
-            WHERE origin='q' AND state='pending' AND expires>?""",(now,)).fetchone()[0]
+        open_tasks=overview(c,chat,active_at=now)
+        focus=priorities(c,now)
+        approvals=c.execute("""SELECT count(*) FROM approvals a
+            WHERE a.origin='q' AND a.state='pending' AND a.expires>? AND
+            (a.task IS NULL OR EXISTS(SELECT 1 FROM work w WHERE w.id=a.task AND w.chat=?
+              AND w.revision=a.revision AND w.status IN ('waiting','running','blocked')
+              AND (w.expires IS NULL OR w.expires>?)))""",(now,chat,now)).fetchone()[0]
         questions=c.execute("""SELECT count(*) FROM goal_questions g JOIN work w
             ON w.id=g.task AND w.revision=g.revision JOIN goal_items i ON i.task=w.id AND i.identity=g.identity
             WHERE w.chat=? AND w.origin='q' AND w.status IN ('running','waiting')
@@ -656,18 +840,15 @@ def agenda_reply(w,chat,text,*,related=None):
     lines=[]
     if approvals:lines.append(f"{approvals} approval{'s' if approvals!=1 else ''} waiting for you.")
     if questions:lines.append(f"{questions} open question{'s' if questions!=1 else ''} for you.")
-    recent=cache and 0<=now-cache["stamp"]<=5400
-    if recent:
-        data=json.loads(cache["summary"])
-        events=[]
-        for start,end,all_day,title in data["events"]:
-            dt=datetime.fromtimestamp(start,ZONE)
-            if end<=now or dt.date().isoformat()>today:continue
-            when="All day" if all_day else "Now" if start<=now else dt.strftime("%I:%M %p").lstrip("0")
-            events.append(when+" · "+title)
+    data=_snapshot(cache,now)
+    if data:
+        if data.get("until") and data["until"]<midnight:data["calendar"]=False
+        cutoff=min(midnight,data.get("until") or midnight)
+        events=[line for _,line in _calendar_lines(data,now,cutoff,focus,"Now")] if cutoff>now else []
         lines.extend(events[:3])
         if len(events)>3:lines.append(f"Plus {len(events)-3} more calendar items.")
         due=[name for day,name in data["due"] if day==today]
+        due.sort(key=lambda name:not priority_match(name,focus))
         past=[name for day,name in data["due"] if day<today]
         if due:lines.append("Due today · "+", ".join(due[:3])+(f" and {len(due)-3} more" if len(due)>3 else ""))
         if past:
@@ -680,7 +861,7 @@ def agenda_reply(w,chat,text,*,related=None):
         if progress:state+=f" · {progress['confirmed']} of {progress['target']} {progress['unit']}"
         lines.append(_label(w,item["title"])+" · "+state)
     if len(open_tasks)>3:lines.append(f"Plus {len(open_tasks)-3} more open in Q.")
-    if not recent:
+    if not data:
         if not lines:lines.append("I have no open tasks or approvals in Q.")
         lines.append("I don’t have a recent calendar or task-list check.")
     else:
@@ -701,6 +882,26 @@ def clock_reply(text):
         return datetime.fromtimestamp(time.time(),ZONE).strftime("It’s %I:%M %p IST.").replace("It’s 0","It’s ")
     if re.fullmatch(r"what(?:'s| is) (?:the date(?: today)?|today's date)|what (?:day|date) is (?:it|today)",query):
         return datetime.fromtimestamp(time.time(),ZONE).strftime("It’s %A, %d %B %Y in India.")
+
+
+def dated_reminder(w,text,received,now):
+    """Only explicit local clock times, leaving ambiguous or compound requests to Q."""
+    clock=r"(today|tomorrow) at (0?[1-9]|1[0-2])(?::([0-5]\d))?\s*([ap]m)(?: ist)?"
+    prefix=r"(?:please )?remind me "
+    when=re.fullmatch(prefix+clock+r" (?:to|about) (.{1,280})",text.strip(),re.I)
+    if when:
+        day,hour,minute,period,body=when.groups()
+    else:
+        when=re.fullmatch(prefix+r"(?:to|about) (.{1,280}?) "+clock+r"[.!]?",text.strip(),re.I)
+        if not when:return
+        body,day,hour,minute,period=when.groups()
+    if not reminder_spec(w,"Remind me in 1 minute to "+body,received,now):return
+    if re.search(r"(?i)\b(?:today|tomorrow|timezone|PST|EST|GMT|UTC|IST)\b|\d:\d",body):return
+    base=received.astimezone(ZONE) if isinstance(received,datetime) and received.tzinfo else datetime.fromtimestamp(now,ZONE)
+    base+=timedelta(days=int(day.lower()=="tomorrow"))
+    hour=int(hour)%12+(12 if period.lower()=="pm" else 0)
+    due=int(base.replace(hour=hour,minute=int(minute or 0),second=0,microsecond=0).timestamp())
+    if due>now:return due,body
 
 
 def reminder_spec(w,text,received,now):
@@ -728,18 +929,29 @@ def clauses(text):
     return [p.strip() for p in parts] if 2<=len(parts)<=4 and all(p.strip() for p in parts) else []
 
 
+def insert_reminders(w,c,chat,mid,plans,*,focus=True):
+    """Keep creation, receipt binding and duplicate protection in one transaction."""
+    now=int(time.time())
+    c.execute("CREATE TABLE IF NOT EXISTS quick_requests(chat TEXT,mid TEXT,stamp INTEGER,PRIMARY KEY(chat,mid))")
+    if not c.execute("INSERT OR IGNORE INTO quick_requests VALUES(?,?,?)",(chat,str(mid),now)).rowcount:
+        return False
+    created=[]
+    for index,(due,body) in enumerate(plans):
+        source=f"reminder:{mid}:{index}"
+        task=digest("reminder",chat,source)
+        c.execute("""INSERT INTO work(id,origin,source,worker,kind,goal,title,due,status,chat,anchor,changed)
+            VALUES(?,'q',?,'q','reminder',?,?,?,'waiting',?,?,?)""",
+            (task,source,body,body,due,chat,mid,now))
+        created.append(task)
+    if focus:
+        w.conversation.pointer(c,chat,mid,created[0] if len(created)==1 else None)
+    return True
+
+
 def save_reminders(w,chat,mid,plans):
     """Commit the whole set only after every clause has been resolved."""
-    now=int(time.time())
     with w.db() as c:
-        c.execute("CREATE TABLE IF NOT EXISTS quick_requests(chat TEXT,mid TEXT,stamp INTEGER,PRIMARY KEY(chat,mid))")
-        if not c.execute("INSERT OR IGNORE INTO quick_requests VALUES(?,?,?)",(chat,str(mid),now)).rowcount:return False
-        for index,(due,body) in enumerate(plans):
-            source="reminder:"+str(mid)+":"+str(index)
-            c.execute("""INSERT INTO work(id,origin,source,worker,kind,goal,title,due,status,chat,anchor,changed)
-                VALUES(?,'q',?,'q','reminder',?,?,?,'waiting',?,?,?)""",
-                (digest("reminder",chat,source),source,body,body,due,chat,mid,now))
-    return True
+        return insert_reminders(w,c,chat,mid,plans)
 
 
 def direct(w,chat,mid,text,received=None):
@@ -781,14 +993,14 @@ def direct(w,chat,mid,text,received=None):
                 label=action if action in ("waiting for your approval","uncertain","sending","approval expired") else r["status"]
                 progress=r.get("progress")
                 if progress:label+=f" · {progress['confirmed']} of {progress['target']} {progress['unit']}"
-                lines.append(f"{r['title'][:100]} — {label}")
+                lines.append(f"{r['title'][:100]} · {label}")
             profile=c.execute("SELECT 1 FROM job_profiles WHERE active=1 AND json_extract(settings,'$.daily')=1").fetchone()
             if profile:lines.append("Daily job search is on.")
             for row in c.execute("""SELECT a.payload,a.state FROM approvals a WHERE a.task IS NULL AND a.origin='q'
                 AND a.state IN ('pending','uncertain','sending','ready') AND a.expires>?""",(now,)):
                 data=json.loads(row["payload"] or "{}")
                 kind=data.get("action","action").replace("_"," ")
-                lines.append(kind.capitalize()+" — "+("waiting for your approval" if row["state"]=="pending" else row["state"]))
+                lines.append(kind.capitalize()+" · "+("waiting for your approval" if row["state"]=="pending" else row["state"]))
             if not lines:
                 # Other tools may own calendar commitments, reminders and scheduled jobs.
                 c.execute("DELETE FROM quick_requests WHERE chat=? AND mid=?",(chat,mid))
@@ -807,6 +1019,9 @@ def reminders(w):
             c.execute("""INSERT OR IGNORE INTO deliveries(task,slot,channel,target,revision,body,updated)
                 VALUES(?,?,'telegram',?,?,?,?)""",(row["id"],row["due"],row["chat"],row["revision"],row["title"],now))
             c.execute("UPDATE work SET status='running',due=NULL,changed=? WHERE id=?",(now,row["id"]))
+    # Retry a missed projection on the existing events tick, even without a new message.
+    if hasattr(w,'refresh_reminders'):
+        w.refresh_reminders(w._connection(False))
 
 
 def goal(c,row):

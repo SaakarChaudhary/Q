@@ -1,0 +1,39 @@
+[Unit]
+Description=Q private encrypted vault
+After=network.target
+
+[Service]
+DynamicUser=yes
+Group=q-ipc
+RuntimeDirectory=q-vault
+RuntimeDirectoryMode=0750
+StateDirectory=q-vault
+StateDirectoryMode=0700
+UMask=0077
+EnvironmentFile=/etc/q-vault.conf
+WorkingDirectory=/opt/q-vault/live
+ExecStart=/usr/bin/node --disable-proto=throw server.mjs
+Restart=on-failure
+RestartSec=4s
+NoNewPrivileges=true
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+ProtectKernelLogs=true
+RestrictAddressFamilies=AF_UNIX AF_INET
+IPAddressDeny=any
+IPAddressAllow=localhost
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryMax=384M
+TasksMax=32
+LimitCORE=0
+
+[Install]
+WantedBy=multi-user.target

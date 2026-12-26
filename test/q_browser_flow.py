@@ -5,6 +5,133 @@ from types import SimpleNamespace as Obj
 from unittest.mock import patch
 from jarvis_work_audit import PLUGIN,load
 
+
+def check_navigation(root,site):
+    """All browser requests stay in this synthetic transport, including failed cases."""
+    host="https://reader.example.org"
+    start=host+"/index"
+    details=host+"/reports/42"
+    guide=host+"/guide"
+    calls=[]
+    pages={
+        start:r"""<title>Portal</title><nav><a href="/guide">Guide</a></nav>
+        <main aria-label="Reports"><form method=get action="/reports">
+        <span id=region>Work</span><span id=label>email</span>
+        <input aria-labelledby="region label" name=email value=DO_NOT_EXPORT required>
+        <input type=hidden name=csrf value=PRIVATE_CSRF></form>
+        <article aria-busy=true><h1>Loading…</h1></article></main>
+        <iframe src="/panel"></iframe>
+        <a hidden href="/hidden">Hidden</a><a aria-hidden=true href="/ghost">Ghost</a>
+        <a href="/disabled" aria-disabled=true>Disabled</a>
+        <a href="/download.pdf" download>File</a>
+        <a href="/sign-out">Exit</a><a href="/settings">Delete account</a>
+        <a href="/foo?token=PRIVATE_LINK">Dashboard</a>
+        <a href="/read#part">Section</a><a href="//elsewhere.example.org/a">Other</a>
+        <a href="javascript:void(0)">Run</a><a href="/remove" data-method="post">Remove</a>
+        <script>
+        setTimeout(()=>{
+            const card=document.querySelector('article');
+            card.innerHTML='<h2>Quarterly report</h2><a href="/reports/42" onclick="fetch(\'/clicked\')">Read more</a>';
+            card.removeAttribute('aria-busy');
+            document.querySelector('form').insertAdjacentHTML('beforeend',
+                '<fieldset><legend>Filters</legend><label>City<select name=city><option value=PRIVATE_ID>Delhi</option></select></label></fieldset>');
+        },3500);
+        </script>""",
+        host+"/panel":"""<div id=widget></div><script>
+            document.getElementById('widget').attachShadow({mode:'open'}).innerHTML=
+            '<span id=label>Department</span><button role=combobox aria-labelledby=label aria-required=true disabled></button>'+
+            '<a href="/help" aria-label="Help center"><span>?</span></a>';
+            </script>""",
+        details:"""<div role=heading aria-level=3>Totals</div><a href="/guide">Next page</a>
+            <script>fetch('/changed',{method:'POST'}).catch(()=>{});
+            fetch('/logout').catch(()=>{});fetch('/data').then(r=>r.text()).then(t=>{
+                document.body.insertAdjacentHTML('beforeend','<p role=status>'+t+'</p>')})</script>""",
+        host+"/data":"Report ready",
+        guide:"""<title>Guide</title><h1>Directory</h1><a href="/index">Previous</a>
+            <a href="/barrier">Private</a><a href="/jump">Jump</a>
+            <a href="/about">About</a><a href="/about">About</a>
+            <table><caption>Directory</caption><tr><th>Office</th><th>City</th></tr></table>""",
+        host+"/about":"<nav>"+("Menu "*900)+"</nav><main><h1>About the team</h1></main>",
+        host+"/barrier":"<input type=password>",
+        host+"/waiting":'<main aria-busy=true><a href="/guide">Guide</a><p role=status>Loading</p></main>',
+    }
+    def transport(origin,req,body):
+        assert origin==host and req["method"]=="GET" and not body
+        url=req["url"]
+        calls.append(url)
+        if url==host+"/jump":
+            return dict(status=302,headers={"location":host+"/logout"},body="")
+        assert url in pages,url
+        return dict(status=200,headers={"content-type":"text/html; charset=utf-8"},
+                    body=base64.b64encode(pages[url].encode()).decode())
+
+    def read(url,**options):
+        return site.run(root,dict(url=url,public=True,**options),transport)
+
+    view=read(start)
+    assert calls==[start,host+"/panel"] and view["settled"]
+    assert view["navigation"]["links"]==[[details,"Quarterly report — Read more"],
+                                         [guide,"Guide"],[host+"/help","Help center"]],view["navigation"]
+    assert view["headings"]==[dict(level=2,text="Quarterly report")]
+    assert dict(role="main",label="Reports") in view["landmarks"]
+    assert view["forms"][0]["controls"][0]["label"]=="Work email"
+    fields={x["label"]:x for x in view["controls"]}
+    assert fields["Department"]["disabled"] and fields["Department"]["required"]
+    assert fields["City"]["options"]==["Delhi"] and fields["City"]["group"]=="Filters"
+    assert not any(secret in json.dumps(view) for secret in ("PRIVATE_CSRF","DO_NOT_EXPORT","PRIVATE_LINK","PRIVATE_ID"))
+    print("PASS Delayed hydration, accessible names, shadow frame and contextual links without field values")
+
+    calls.clear()
+    result=read(start,follow=[details,guide])
+    assert calls==[start,host+"/panel",details,host+"/data",guide],calls
+    assert result["url"]==guide and result["title"]=="Guide"
+    assert result["tables"]==[dict(label="Directory",headers=["Office","City"])]
+    assert result["navigation"]["visited"]==[start,details,guide]
+    assert result["navigation"]["links"]==[[host+"/barrier","Private"],[host+"/jump","Jump"],[host+"/about","About"]]
+
+    def blocked(path,kind="manual",**options):
+        calls.clear()
+        try:read(guide,follow=path,**options)
+        except site.HumanStep as exc:assert exc.kind==kind,(path,exc.kind)
+        else:raise AssertionError(("Unexpected read",path))
+    for invalid in (["https://other.example.org/guide"],[host+"/signOut"],[host+"/%64elete"],
+                    [host+"/a?key=secret"],[guide],[start,details,host+"/one",host+"/two"],
+                    [{"script":"document.body.click()"}],"javascript:alert(1)"):
+        blocked(invalid)
+        assert not calls
+    blocked([start],account_check=True)
+    assert not calls
+    try:site.run(root,dict(url=guide,follow=[start],post=guide,verify_url=guide),transport)
+    except site.HumanStep as exc:assert exc.kind=="manual"
+    else:raise AssertionError("Combined read path and submission")
+    assert not calls
+    blocked([details])
+    assert calls==[guide]
+    blocked([host+"/barrier"],"login")
+    assert calls==[guide,host+"/barrier"]
+    calls.clear()
+    try:read(guide,follow=[host+"/jump"])
+    except ValueError:pass
+    else:raise AssertionError("Followed a redirect outside the selected path")
+    assert host+"/logout" not in calls
+    calls.clear()
+    waiting=read(host+"/waiting")
+    assert not waiting["settled"] and waiting["status"]==["Loading"]
+    assert not waiting["navigation"]["links"] and calls==[host+"/waiting"]
+    print("PASS Only visible selected GETs, bounded paths, no clicks, off-site hops, redirects or writes")
+
+    calls.clear()
+    def private(origin,req,body):
+        assert req["headers"].get("cookie")=="fixture=reader"
+        return transport(origin,req,body)
+    cookie=dict(name="fixture",value="reader",domain="reader.example.org",path="/",secure=True)
+    site.write_state(root,host,dict(cookies=[cookie]),time.time()+3600)
+    view=site.run(root,dict(url=guide,follow=[host+"/about"]),private)
+    assert calls==[guide,host+"/about"] and "fixture=reader" not in json.dumps(view)
+    assert view["truncated"] and len(view["text"])==4200 and view["main_text"]=="About the team"
+    print("PASS A private read preserves the session and surfaces main content beyond a long menu")
+
+
 def check(root):
     h=root/".hermes"
     q=h/"profiles/q"
@@ -150,6 +277,7 @@ def check(root):
     assert not armed
     print("PASS An approved address inside another account cannot arm the form")
     print("PASS Chromium pauses before upload, restores the exact session and posts once after fresh approval")
+    check_navigation(h,w.site)
 
 with tempfile.TemporaryDirectory() as d,patch.object(Path,"home",return_value=Path(d)),patch("socket.socket.connect",side_effect=AssertionError):
     check(Path(d))

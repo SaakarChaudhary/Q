@@ -2,6 +2,7 @@
 import json
 import re
 import time
+from threading import BoundedSemaphore
 
 # A task may use one of several methods for a single outcome. Every write still
 # goes through the existing exact preview and receipt checks.
@@ -20,6 +21,7 @@ READS = {
     "chat":"Check relevant synced WhatsApp history for decisions or replies.",
 }
 OWNER={"owner_decision","consent","authentication","private_fact","unsupported","uncertain_write"}
+RETRY_DELAYS=(30,90,300,900)
 RECOVER={
     "missing_source":"Use another relevant source for the missing fact. Keep the evidence already obtained.",
     "missing_input":"Check saved preferences, linked records, prior decisions and available files for the exact missing fact.",
@@ -97,9 +99,10 @@ def resources(c,text,exclude=""):
 def next_routes(outcome,allowed):
     # A pending decision or an uncertain write prevents trying a different
     # channel for the same objective. A completed ordered step may advance.
-    if any(a["state"] not in ("verified","accepted","observed") or not a["receipt"]
-           for a in outcome["actions"]):
-        return {}
+    for action in outcome["actions"]:
+        accepted=action.get("kind")=="send" and action["state"] in ("accepted","observed")
+        if not action["receipt"] or (action["state"]!="verified" and not accepted):
+            return {}
     step=outcome.get("next_action")
     if isinstance(step,list):
         options=step
@@ -112,20 +115,34 @@ def next_routes(outcome,allowed):
     return {k:PREVIEWS[k] for k in options if k in allowed and k in PREVIEWS}
 
 
+def failed_methods(history):
+    for step in history:
+        marker=step["review"] or ""
+        if not marker.startswith("recovery"):
+            break
+        yield marker.partition(":")[2]
+
+
 def apply_recovery(planning):
     recovery=recovery_context(planning["history"])
     planning["recovery"]=recovery
     if not recovery:
         return
-    attempted=[]
-    for step in planning["history"]:
-        marker=step["review"] or ""
-        if not marker.startswith("recovery"):break
-        method=marker.partition(":")[2]
-        if method and method not in attempted:attempted.append(method)
+    attempted=list(dict.fromkeys(method for method in failed_methods(planning["history"]) if method))
     recovery["already_tried"]=attempted
     for method in attempted:
         planning["routes"].pop(method,None)
+    recovery["unused_reads"]=[name for name in READS if name not in attempted]
+    recovery["remaining_previews"]=list(planning["routes"])
+    if "web_form" in attempted and "email" in planning["routes"]:
+        recovery["next_route"]=("Check the original publisher for an official email address for the exact target. "
+            "Verify it accepts this request and check prior correspondence before proposing a draft.")
+    elif "email" in attempted and "web_form" in planning["routes"]:
+        recovery["next_route"]=("Check the same target's official page for a supported form and a receipt "
+            "that can be verified. Respect access controls and the requested method.")
+    elif any(method in PREVIEWS for method in attempted) and not planning["routes"]:
+        recovery["next_route"]=("No alternate preview is available. Check the failed method's prerequisites "
+            "using authorized reads and report the specific unresolved dependency.")
 
 
 def host_actions(row,fields):
@@ -169,57 +186,80 @@ def alternative(row,result):
 
 def recover(c,row,result,decision,now):
     """Persist alternative approaches. Never replay a write."""
-    if (decision["step"]=="continue" and not row["cadence"] and not result.get("_gap")
-            and not result.get("temporary") and not result.get("_prepared")):
+    if result.get("_gap") or result.get("_prepared"):
+        return decision
+    plan=result.get("plan")
+    plan=plan if isinstance(plan,dict) else {}
+    why=plan.get("blocker")
+    if not isinstance(why,str):
+        why="route_failed" if plan.get("step")=="propose" else ""
+    if why in OWNER:
+        if result["state"]=="blocked" and decision["step"] in ("continue","wait"):
+            decision.update(step="ask",wake=None,notify=True)
+            result["temporary"]=False
+        if decision["step"]=="ask" and why=="owner_decision" and "?" in result.get("summary",""):
+            decision["review"]="owner_decision"
+        return decision
+    transient=(result["state"]=="blocked" and result.get("temporary") is True
+               and decision["step"] in ("wait","continue") and not row["cadence"])
+    if decision["step"]=="continue" and not row["cadence"] and not transient:
         # A continuation represents available work. Real time dependencies use wait.
         # Limit consecutive early wakes so a stalled provider cannot spin indefinitely.
         recent=c.execute("""SELECT step FROM decisions WHERE task=? AND rev=?
             ORDER BY stamp DESC,rowid DESC LIMIT 2""",(row["id"],row["revision"])).fetchall()
-        if len(recent)<2 or any(x["step"]!="continue" for x in recent):
+        unchanged=result.get("signal")==row["prior"]
+        if not (row["failures"] and unchanged) and (len(recent)<2 or any(x["step"]!="continue" for x in recent)):
             decision.update(wake=now+10,notify=False,review="advance")
+            return decision
+        if not unchanged:
+            return decision
+        # The worker keeps asking to continue with identical material facts.
+        transient=True
+        why="incomplete"
+    if not transient and decision["step"]!="ask":
         return decision
-    if decision["step"]!="ask" or result.get("_gap") or result.get("_prepared"):
+    if c.execute("SELECT 1 FROM goals WHERE task=?",(row["id"],)).fetchone():
         return decision
-    plan=result.get("plan") or {}
-    why=plan.get("blocker") if isinstance(plan,dict) else None
-    if not isinstance(why,str):
-        why="route_failed" if isinstance(plan,dict) and plan.get("step")=="propose" else ""
-    if why=="owner_decision" and "?" in result.get("summary",""):
-        decision["review"]="owner_decision"
-    if (why in OWNER or (row["expires"] and row["expires"]<=now+60)
-            or c.execute("SELECT 1 FROM goals WHERE task=?",(row["id"],)).fetchone()):
-        return decision
-    if c.execute("""SELECT 1 FROM approvals WHERE task=? AND state NOT IN ('held','interrupted') LIMIT 1""",
-                 (row["id"],)).fetchone():
-        return decision
+    if not transient:
+        if row["expires"] and row["expires"]<=now+60:
+            return decision
+        if c.execute("""SELECT 1 FROM approvals WHERE task=? AND state NOT IN ('held','interrupted') LIMIT 1""",
+                     (row["id"],)).fetchone():
+            return decision
     if why not in RECOVER:
         # Respect a real question even from workers predating typed blockers.
-        if "?" in result.get("summary","") or not isinstance(plan,dict) or plan.get("step")!="ask":
+        if not transient and ("?" in result.get("summary","") or plan.get("step")!="ask"):
             return decision
         why="incomplete"
     # Consecutive failures have a finite exploration budget. A real advance
     # resets it. A repeated failed route cannot turn into an infinite loop.
     recent=c.execute("""SELECT review FROM decisions WHERE task=? AND rev=?
-        ORDER BY stamp DESC,rowid DESC LIMIT 4""",(row["id"],row["revision"])).fetchall()
-    attempted=[]
-    for entry in recent:
-        if not (entry[0] or "").startswith("recovery"):break
-        attempted.append(entry[0].partition(":")[2])
-    if len(attempted)>=4:return decision
-    delay=(30,90,300,900)[len(attempted)]
-    if row["expires"] and now+delay>=row["expires"]:return decision
+        ORDER BY stamp DESC,rowid DESC LIMIT ?""",(row["id"],row["revision"],len(RETRY_DELAYS))).fetchall()
+    attempted=list(failed_methods(recent))
+    # failures also covers interrupted workers and repeated slots after a restart.
+    attempts=max(len(attempted),row["failures"]) if not row["cadence"] else len(attempted)
+    delay=RETRY_DELAYS[attempts] if attempts<len(RETRY_DELAYS) else None
+    if delay is None or (row["expires"] and now+delay>=row["expires"]):
+        if transient:
+            result.update(state="blocked",temporary=False,
+                          summary="I couldn't verify the result in the available retries. I've paused this task.")
+            decision.update(step="ask",notify=True,wake=None,review="exhausted")
+        return decision
     failed=plan.get("failed_route")
     if not failed and isinstance(plan.get("proposal"),dict):
         failed=plan["proposal"].get("action")
     known=isinstance(failed,str) and failed in (*PREVIEWS,*READS)
-    if attempted and (not known or (failed in attempted and failed not in READS)):return decision
-    strategy=RECOVER[why]
-    if failed in READS and failed in attempted:
+    if not transient and attempted and (not known or (failed in attempted and failed not in READS)):
+        return decision
+    strategy=(decision["strategy"] if transient else "") or RECOVER[why]
+    if known and failed in READS and failed in attempted:
         unused=[source for source in READS if source not in attempted]
         if not unused:return decision
         strategy+=" Do not repeat "+failed+". Check applicable unused sources within scope: "+", ".join(unused)+"."
 
     marker="recovery:"+failed if known else "recovery"
+    if transient and decision["step"]=="wait" and decision["wake"]:
+        delay=max(delay,decision["wake"]-now)
     result.update(state="blocked",temporary=True)
     return dict(step="continue",strategy=strategy,reason=why,wake=now+delay,
                 review=marker,notify=False)
@@ -229,7 +269,9 @@ def recovery_context(history):
     if history and (history[0]["review"] or "").startswith("recovery"):
         return dict(reason=history[0]["reason"],next_route=history[0]["strategy"],
                     failed_route=history[0]["review"].partition(":")[2],
-                    instruction="Use a different route now. If exhausted, identify the exact unresolved dependency.")
+                    instruction="Keep prior evidence. Choose a relevant unused read only within the original scope. "
+                        "Never expose private facts to a public search. Only use remaining previews for a verified, "
+                        "authorized destination. If exhausted, identify the exact unresolved dependency.")
     return None
 
 
@@ -311,59 +353,219 @@ def feedback(tool_name,args,result,status):
     return json.dumps(dict(data,q_recovery=hint),ensure_ascii=False)
 
 
-def fallback_search(args,result,search,independent=None):
-    """On an empty public result, blend fallback sources within a single time budget."""
-    if not isinstance(result,str) or not isinstance(args,dict):return
-    query=args.get("query","")
-    if not isinstance(query,str) or not query.strip() or len(query)>260 or re.search(
-            r"[!@\n]|://|(?:\d[ .()-]?){8}|(?i:password|credential|token|passcode|secret|bearer|\botp\b|private key)",query):
+# The providers own their transport timeouts. A call that outlives the foreground
+# deadline keeps its slot, so repeated outages cannot accumulate workers.
+_SEARCH_SLOTS=BoundedSemaphore(4)
+_SEARCH_TIMEOUT=3.0
+_SEARCH_GRACE=0.20
+_PRIVATE_SEARCH=re.compile(
+    r"[!@\\<>{}=]|://|%[a-f0-9]{2}|(?:\d[\s.()+-]*){8}|(?:^|\s)[~/]|"
+    r"\b(?:\d{1,3}\.){3}\d{1,3}\b|\b[\w.-]+\.[a-z]{2,}/|"
+    r"\b(?:my|our|private|internal|confidential|inbox|otp|pin|passphrase|authorization|"
+    r"api[ _-]?key|session[ _-]?id|chat[ _-]?id|localhost|ssn|aadhaar|"
+    r"cookie|auth|access[ _-]?key|verification code|one[ -]time code|"
+    r"email address|phone number|bank account|home address|direct messages?|"
+    r"passport|account number|whatsapp (?:messages?|chat)|recovery code)\b|"
+    r"password|credential|token|passcode|secret|bearer|"
+    r"\b(?:sk-|ghp_|github_pat_|xox[baprs]-|ya29\.)\S+|[\w-]{32,}|"
+    r"\b(?:from|to|subject|in):|\b\S+\.(?:local|lan|internal|corp)\b",re.I)
+_SEARCH_STOP=set(("a an and are as at be by for from how i in is it of on or the to what when where which who with "
+                  "find latest official public search web www com").split())
+_SEARCH_TRACKING={"gclid","fbclid","msclkid","dclid","mc_cid","mc_eid","igshid","gbraid","wbraid"}
+
+
+def _search_words(text):
+    words=set(re.findall(r"[^\W_]+",text.casefold()))-_SEARCH_STOP
+    return {word[:-3]+"y" if word.endswith("ies") and len(word)>4
+            else re.sub(r"(?<=engineer)ing$|(?<=\w\w[^s])s$","",word) for word in words}
+
+
+def _search_key(url,site):
+    """Canonicalize only the comparison key. Return the actual source URL as evidence."""
+    from urllib.parse import urlsplit,parse_qsl
+    if (not isinstance(url,str) or len(url)>1600 or not url.isprintable()
+            or re.search(r'[\s\\<>"\ud800-\udfff]|%(?![0-9a-fA-F]{2})',url)):
         return
     try:
-        data=json.loads(result)
-        cap=min(10,max(1,int(args.get("limit",5))))
-    except (ValueError,TypeError):return
-    if not isinstance(data,dict) or not isinstance(data.get("data"),dict) or data["data"].get("web")!=[]:
+        parts=urlsplit(url)
+        host=(parts.hostname or "").rstrip(".").removeprefix("www.")
+        if (parts.scheme not in ("http","https") or parts.username is not None or parts.netloc.endswith(":")
+                or not re.fullmatch(r"(?:[^\W_](?:[\w-]{0,61}[^\W_])?\.)+[^\W\d_]{2,63}",host)
+                or host.endswith((".localhost",".local",".internal",".lan"))
+                or site and host!=site and not host.endswith("."+site)):
+            return
+        port=parts.port
+        if port==0:return
+        if port==(443 if parts.scheme=="https" else 80):port=None
+        params=parse_qsl(parts.query,keep_blank_values=True,max_num_fields=64,errors="strict")
+        kept=sorted((k,v) for k,v in params if not k.lower().startswith("utm_") and k.lower() not in _SEARCH_TRACKING)
+        # Section anchors are duplicates, but hash-routed pages can be distinct listings.
+        route=parts.fragment if parts.fragment.startswith(("/","!/")) else ""
+        key=(host,port,parts.path.rstrip("/"),tuple(kept),route)
+        return key,len(kept)==len(params)
+    except ValueError:
         return
-    if independent is None:
-        try:alt=search("!yh "+query,limit=cap)
-        except Exception:return
-        if isinstance(alt,dict) and alt.get("success") and (alt.get("data") or {}).get("web"):
-            return json.dumps(dict(alt,search_fallback=True),ensure_ascii=False)
-        return
-    from concurrent.futures import ThreadPoolExecutor,wait
-    from urllib.parse import urlsplit,parse_qsl
-    pool=ThreadPoolExecutor(max_workers=2)
-    # Hermes scopes provider configuration to the active profile. A bare pool
-    # loses that context. Each concurrent call needs its own copy.
+
+
+def _search_text(value,size):
+    if not isinstance(value,str):return ""
+    return " ".join(re.sub(r"<[^>]*>|[\ud800-\udfff]"," ",value[:size*2]).split())[:size]
+
+
+def _search_hits(data,terms,site):
+    """Inspect a bounded prefix even if the first few records are corrupt or duplicates."""
+    rows=data.get("web")
+    if not isinstance(rows,list):return
+    for rank,item in enumerate(rows[:30]):
+        if not isinstance(item,dict):continue
+        parsed=_search_key(item.get("url"),site)
+        if not parsed:continue
+        key,clean=parsed
+        title=_search_text(item.get("title"),250)
+        desc=_search_text(item.get("description"),600) or _search_text(item.get("snippet"),600)
+        if not (title or desc) or re.search(
+                r"(?i)^(?:access denied|just a moment|403 forbidden|404 not found|captcha|"
+                r"verify (?:that )?you are human|sign in to continue|no results found)\b",title or desc):
+            continue
+        in_title=terms & _search_words(title)
+        matched=in_title | (terms & _search_words(desc))
+        # One incidental word in a multi-word topic is too little evidence.
+        if len(matched)<min(2,len(terms)) or len(matched)*3<len(terms):continue
+        coverage=100*len(matched)//len(terms) if terms else 100
+        # Prefer broad topical agreement, then descriptive sources, then provider rank.
+        score=(coverage,bool(title and desc),len(in_title),min(3,len(desc)//60),clean)
+        yield key,score,rank,dict(url=item["url"],title=title,description=desc)
+
+
+class _SearchResults:
+    def __init__(self,query,cap):
+        self.cap=cap
+        self.best={}
+        domain=re.search(r"(?i)(?:^|\s)site:([\w.-]+)",query)
+        self.site=domain[1].lower().removeprefix("www.") if domain else ""
+        terms=_search_words(re.sub(r"(?i)\bsite:\S+","",query))
+        # Generic listing labels alone do not establish a match for a specific role.
+        self.terms=terms-{"job","career","vacancy","opening","hiring"} or terms
+
+    def add(self,source,records):
+        useful=False
+        for key,score,rank,row in _search_hits(records,self.terms,self.site):
+            # Keep equal-quality originals, then interleave backups by provider
+            # rank and fixed source order, never arrival order.
+            order=(*score,source==0,-rank,-source)
+            prior=self.best.get(key)
+            if not prior or order>prior[0]:
+                if score[0]>50 and (not prior or prior[1]!=row):useful=True
+                self.best[key]=(order,row)
+        return useful
+
+    def sufficient(self):
+        strong=sum(order[0]>50 and bool(row["title"]) for order,row in self.best.values())
+        return strong>=min(3,self.cap)
+
+    def top(self):
+        ranked=sorted(self.best.values(),key=lambda hit:hit[0],reverse=True)
+        return [row for _,row in ranked[:self.cap]]
+
+
+def _search_backups(providers,cap,accept):
     from contextvars import copy_context
-    calls=[pool.submit(copy_context().run,fn,term,limit=cap)
-           for fn,term in ((search,"!yh "+query),(independent,query))]
-    done,_=wait(calls,timeout=4)
-    pool.shutdown(wait=False,cancel_futures=True)
-    groups=[]
-    for call in calls:
-        if call not in done or call.cancelled() or call.exception():continue
-        raw=call.result()
-        if not isinstance(raw,dict) or raw.get("success") is not True:continue
-        records=raw.get("data")
-        hits=records.get("web") if isinstance(records,dict) else None
-        if isinstance(hits,list) and hits:groups.append(hits[:cap])
-    seen=set()
-    merged=[]
-    for i in range(cap):
-        for rows in groups:
-            if i>=len(rows) or len(merged)>=cap or not isinstance(rows[i],dict):continue
-            item=rows[i]
-            url=item.get("url")
-            if not isinstance(url,str) or len(url)>1600:continue
-            try:
-                parts=urlsplit(url)
-                if parts.scheme not in ("http","https") or not parts.hostname or parts.username or parts.password:continue
-                key=(parts.hostname,parts.port,parts.path.rstrip("/"),tuple((k,v) for k,v in
-                        parse_qsl(parts.query) if not k.lower().startswith("utm_")))
-            except ValueError:continue
-            if key in seen:continue
-            seen.add(key)
-            merged.append(dict(url=url,title=str(item.get("title") or "")[:250],
-                               description=str(item.get("description") or "")[:600],position=len(merged)+1))
-    if merged:return json.dumps(dict(success=True,data=dict(web=merged),search_fallback=True),ensure_ascii=False)
+    from queue import Empty,Queue
+    from threading import Thread
+    done=Queue()
+    slots=_SEARCH_SLOTS
+    deadline=time.monotonic()+_SEARCH_TIMEOUT
+
+    def run(index,fn,term):
+        try:
+            reply=fn(term,limit=cap)
+        except Exception:
+            reply=None
+        finally:
+            slots.release()
+        done.put((index,reply))
+
+    pending=0
+    for index,(fn,term) in enumerate(providers,1):
+        if not callable(fn) or not slots.acquire(blocking=False):continue
+        try:
+            # Each provider gets its own active Hermes profile context.
+            Thread(target=copy_context().run,args=(run,index,fn,term),daemon=True).start()
+            pending+=1
+        except RuntimeError:
+            slots.release()
+    for _ in range(pending):
+        try:
+            index,reply=done.get(timeout=max(0,deadline-time.monotonic()))
+        except Empty:
+            break
+        if (isinstance(reply,dict) and reply.get("success") is True and isinstance(reply.get("data"),dict)
+                and accept(index,reply["data"])):
+            deadline=min(deadline,time.monotonic()+_SEARCH_GRACE)
+
+
+def _search_plan(args,result):
+    import unicodedata
+    if not isinstance(result,str) or len(result)>150000 or not isinstance(args,dict):return
+    query=args.get("query")
+    if (not isinstance(query,str) or len(query)>260 or not query.isprintable()
+            or args.get("private") or args.get("sensitive")
+            or _PRIVATE_SEARCH.search(unicodedata.normalize("NFKC",query))):
+        return
+    query=query.strip()
+    if not query:return
+    try:
+        cap=min(10,max(1,int(args.get("limit",5))))
+    except (ValueError,TypeError,OverflowError):
+        return
+    try:
+        raw=json.loads(result)
+    except (ValueError,RecursionError):
+        raw={"message":result[:1024]}
+    if isinstance(raw,str):raw={"message":raw}
+    if not isinstance(raw,dict):raw={}
+    data=raw.get("data")
+    if not isinstance(data,dict):data={}
+    if any(obj.get(k) for obj in (raw,data) for k in ("search_fallback","private","sensitive")):return
+    error=" ".join(str(obj.get(k) or "")[:1024] for obj in (raw,data)
+                   for k in ("error","message","status","status_code","code"))
+    if re.search(r"(?i)\b(?:400|401|403|forbidden|unauthorized|blocked|captcha|denied|policy|"
+                 r"invalid (?:query|request|argument|api key)|authentication|not configured|quota|billing|"
+                 r"permission|private|sensitive|cancelled|canceled)\b",error):
+        return
+    throttled=bool(re.search(r"(?i)\b429\b|rate.?limit|too many requests",error))
+    partial=any(obj.get(k) for obj in (raw,data) for k in ("partial","truncated","incomplete"))
+    failed=raw.get("error") or data.get("error") or raw.get("success") is False
+    if failed and not (partial or throttled or data.get("web")) and not re.search(
+            r"(?i)time.?out|timed out|temporar|unavailable|connection|network|gateway|"
+            r"upstream|transport|try again|dns|socket|failed to fetch|"
+            r"\b(?:408|5\d\d)\b|malformed|decode|invalid json|empty response|no results",error):
+        return
+    hits=_SearchResults(query,cap)
+    if not (hits.terms or hits.site):return
+    hits.add(0,data)
+    if not (partial or failed or throttled) and hits.sufficient():return
+    return query,throttled,hits
+
+
+def needs_search_fallback(args,result):
+    """Let the hook skip provider configuration and imports for healthy or private searches."""
+    return _search_plan(args,result) is not None
+
+
+def fallback_search(args,result,search,independent=None):
+    """Repair weak public results once, with at most one call per configured route."""
+    return run_search_plan(_search_plan(args,result),search,independent)
+
+
+def run_search_plan(plan,search,independent=None):
+    if not plan:return
+    query,throttled,hits=plan
+    original=hits.top()
+    # Do not retry a throttled backend, even with a different engine.
+    providers=((None if throttled else search,"!yh "+query),(independent,query))
+    _search_backups(providers,hits.cap,hits.add)
+    merged=hits.top()
+    if merged and merged!=original:
+        web=[dict(row,position=i) for i,row in enumerate(merged,1)]
+        return json.dumps(dict(success=True,data=dict(web=web),search_fallback=True),ensure_ascii=False)
