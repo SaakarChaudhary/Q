@@ -17,7 +17,7 @@ import time
 ROOT = Path(__file__).resolve().parents[1]
 PACKAGE = Path("hermes/plugins/jarvis-work")
 GATEWAY = "hermes-gateway.service"
-TIMERS = ("jarvis-work.timer", "jarvis-events.timer", "baymax-coach-events.timer")
+TIMERS = ("jarvis-work.timer", "jarvis-events.timer", "baymax-coach-events.timer", "jarvis-autorepair.timer")
 
 
 def manifest(value):
@@ -196,6 +196,8 @@ def install(home, expected, changes):
                         system("stop", timer)
                     elif active != "inactive":
                         raise RuntimeError(f"Unexpected state for {timer}: {active}")
+                if state("jarvis-autorepair.service") not in ("inactive","failed"):
+                    raise RuntimeError("Watchdog is currently checking the gateway")
                 status_file=home/"gateway_state.json"
                 if status_file.exists() and json.loads(status_file.read_text()).get("active_agents"):
                     raise RuntimeError("Gateway is handling a request")

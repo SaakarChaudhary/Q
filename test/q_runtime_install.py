@@ -59,7 +59,7 @@ def quiet_window(home):
         self.status.write_text(json.dumps({"pid": 123, "gateway_state": "running",
                                           "platforms": {"q:telegram": {"state": "connected"}}}))
         self.units = {app.GATEWAY: "active", app.TIMERS[0]: "active",
-                      app.TIMERS[1]: "inactive", app.TIMERS[2]: "active"}
+                      app.TIMERS[1]: "inactive", app.TIMERS[2]: "active", app.TIMERS[3]: "active"}
         self.initial = self.units.copy()
         self.calls = []
         self.fresh = True
@@ -107,6 +107,14 @@ def quiet_window(home):
         self.assertEqual(self.snapshot(), self.original)
         self.assertEqual(len(self.calls), 1)
         self.assertFalse((self.h / "backups").exists())
+
+    def test_watchdog(self):
+        self.units["jarvis-autorepair.service"]="active"
+        with self.assertRaisesRegex(RuntimeError, "Watchdog"):
+            self.invoke("--apply")
+        self.assertEqual(self.snapshot(),self.original)
+        self.assertEqual(self.units["jarvis-autorepair.timer"],"active")
+        self.assertFalse(any(cmd[2:4]==["stop",app.GATEWAY] for cmd in self.calls))
 
     def test_apply(self):
         sentinel = self.h / "profiles/q/SOUL.md"
