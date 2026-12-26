@@ -102,6 +102,22 @@ def quiet_window(home):
         with patch.object(sys, "argv", [str(script), "--expected", str(self.expected), *args]):
             app.main()
 
+    def test_release_marker_requires_exact_install(self):
+        import json
+        import runpy
+        with patch.dict(sys.modules,{"q_runtime_install":app}):
+            activate=runpy.run_path(str(script.with_name("activate_q.py")))
+        rev="1"*40
+        marker=self.h/".q-production.json"
+        hashes=activate["release_hashes"]()
+        with self.assertRaises((ValueError,RuntimeError)):
+            activate["record"](self.h,rev,hashes)
+        self.assertFalse(marker.exists())
+        self.invoke("--apply")
+        activate["record"](self.h,rev,hashes)
+        self.assertEqual(marker.stat().st_mode & 0o777,0o600)
+        self.assertEqual(json.loads(marker.read_text()),dict(revision=rev,files=hashes))
+
     def test_dry_run(self):
         self.invoke()
         self.assertEqual(self.snapshot(), self.original)
