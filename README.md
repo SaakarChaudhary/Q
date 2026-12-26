@@ -51,7 +51,7 @@ So I built a Quartermaster of my own. I wanted to hand over a job on Monday, cha
 
 **Take a change of plan in stride.** Reply to Monday’s message on Friday with *“Same brief, but keep it under £150.”* Q revises the original task. Work survives restarts, and when a send times out, Q looks for evidence of delivery before trying again.
 
-**Keep several conversations going.** Q uses Telegram reply IDs, open questions and recently delivered messages to interpret short answers. A temporary reaction shows when Q is working. Reply directly to a message to select a particular thread.
+**Keep several conversations going.** Q uses Telegram reply IDs, open questions and recently delivered messages to interpret short answers. If Q is still working after three seconds, a temporary reaction appears until the reply arrives. Reply directly to a message to select a particular thread.
 
 **Build a [Space](hermes/q-mini/README.md).** Ask for a reading list, subscription calendar or another small app. Stateful apps have a save and reopen check. The built-in Reminders view follows chat reminders. You can also move a Space to Trash or restore it.
 

@@ -80,15 +80,12 @@ def install_busy_reactions(gateway,owner):
             return await send(event,adapter,message)
         if not private(event):
             return
-        if isinstance(getattr(adapter,"_q_reactions",None),dict):
-            start_reaction(adapter,owner,str(event.message_id),"👍")
+        text=(getattr(event,"text",None) or "").strip()
+        if (_ACK_UPDATE.fullmatch(text) or work.conversation.THANKS.fullmatch(text)
+                or adaptive.greeting(text) or work.voice._QUIET.search(text) or text.startswith("/")):
             return
-        import asyncio
-        try:
-            await asyncio.wait_for(adapter._set_reaction(owner,str(event.message_id),"👍"),timeout=1.5)
-        except Exception:
-            # Reactions are optional. A failed reaction must not interrupt the run or send a tip.
-            return
+        # Without a completion hook the adapter cannot remove the reaction.
+        start_reaction(adapter,owner,str(event.message_id),working_emoji(text))
 
     gateway._send_busy_ack_reply=busy_reply
     gateway._compose_busy_ack_message=busy_message
@@ -272,7 +269,7 @@ def start_reaction(adapter,chat,mid,emoji):
     active=getattr(adapter,"_q_reactions",None)
     if not isinstance(active,dict) or not callable(getattr(adapter,"_set_reaction",None)):return
     if mid in active or len(active)>=96:return
-    state=dict(done=asyncio.Event(),ok=None)
+    state=dict(done=asyncio.Event(),attempted=asyncio.Event(),ok=None)
     active[mid]=state
 
     async def change(value):
@@ -284,13 +281,20 @@ def start_reaction(adapter,chat,mid,emoji):
     async def lifecycle():
         sent=False
         try:
-            if state['done'].is_set():return
+            # Fast turns exit without contacting Telegram, even to clear.
+            try:
+                await asyncio.wait_for(state['done'].wait(),timeout=ACK_DELAY)
+                return
+            except asyncio.TimeoutError:
+                if state['done'].is_set():return
             sent=True
             state["ok"]=await change(emoji)
+            state["attempted"].set()
             # Completion hooks also cover streaming, cancellation and non-text replies.
             try:await asyncio.wait_for(state['done'].wait(),timeout=900)
             except asyncio.TimeoutError:pass
         finally:
+            state["attempted"].set()
             try:
                 if sent:
                     # Telegram replaces only this bot's own reaction. An empty list is explicit.
@@ -345,6 +349,11 @@ def install_dialogue(gateway,src):
             pending=adapter._q_ack_tasks.pop(str(reply_to),None)
             if pending:pending.cancel()
         result=await original(chat_id,content,reply_to=reply_to,metadata=metadata,**options)
+        if (str(chat_id)==chat and reply_to and getattr(result,"success",False)
+                and isinstance(metadata,dict) and metadata.get("_interim_send")):
+            pending_reaction=adapter._q_reactions.get(str(reply_to))
+            if pending_reaction and pending_reaction["ok"] is None:
+                finish_reaction(adapter,reply_to)
         if (str(chat_id)==chat and reply_to and getattr(result,"success",False)
                 and getattr(result,"message_id",None)
                 and not (isinstance(metadata,dict) and metadata.get("_interim_send"))):
@@ -503,7 +512,7 @@ async def resolve_parts(event,parts):
     return dict(_quick="status",text="\n".join(answers),plans=plans)
 
 
-ACK_DELAY=2.5
+ACK_DELAY=3
 
 
 def schedule_ack(adapter,chat,mid,timing,text):
@@ -515,7 +524,10 @@ def schedule_ack(adapter,chat,mid,timing,text):
             await asyncio.sleep(ACK_DELAY)
             if adapter._q_reply_clocks.get(mid) is not timing:return
             reaction=getattr(adapter,"_q_reactions",{}).get(mid)
-            if reaction and (reaction["ok"] or reaction["done"].is_set()):return
+            if reaction:
+                await reaction["attempted"].wait()
+                if reaction["ok"] is not False or reaction["done"].is_set():return
+                if adapter._q_reply_clocks.get(mid) is not timing:return
             pending.pop(mid,None)
             await asyncio.wait_for(adapter.send(chat,text,reply_to=mid,
                 metadata={"_interim_send":True}),timeout=3)
@@ -549,7 +561,7 @@ async def _dispatch_turn(event,gateway,**kwargs):
     had_link=linked_path.is_file()
     decision=incoming(event,gateway,_timing=(start,timing),**kwargs)
     if (getattr(event,'_q_reaction_eligible',False) and not (event.text or '').lstrip().startswith('/')
-            and not (decision and (decision.get('action')=='skip' or decision.get('_quick') in ('thanks','resume')))
+            and not (decision and (decision.get('action')=='skip' or decision.get('_quick')=='resume'))
             and not work.voice._QUIET.search(event.text or '')):
         adapter=gateway._delivery_adapter_for(event.source)
         start_reaction(adapter,str(event.source.chat_id),str(event.message_id),working_emoji(event.text))
@@ -704,7 +716,7 @@ async def _dispatch_turn(event,gateway,**kwargs):
             if getattr(result,"success",None) is False:
                 return failed_delivery()
         else:
-            emoji="❤" if kind=="thanks" else "👍"
+            emoji="👍"
             await asyncio.wait_for(adapter._set_reaction(chat,mid,emoji),timeout=1.5)
     except ConnectionRefusedError:
         if kind=="status":return failed_delivery()
@@ -844,7 +856,7 @@ def last_space_answer(text):
 # Keep only message IDs across hooks. Never turn implicit context into a native
 # reply, an approval, or a task binding.
 _delivery_refs={}
-_ACK_UPDATE=re.compile(r"(?i)(?:got it|noted|understood|gotcha)(?:[, ]+(?:for )?(?:both|all)(?: of them)?)?[.! ]*")
+_ACK_UPDATE=re.compile(r"(?i)(?:got it|noted|understood|gotcha|ok(?:ay+h?)?)(?:[, ]+(?:for )?(?:both|all)(?: of them)?)?[.! ]*")
 _UPDATE_REFERENCE=re.compile(
     r"(?i)(?:(?:what|which|who|when|why|how|where|tell me|explain|clarify|remind me)\b"
     r".{0,64}\b(?:both|those|them|that|this|these|it|he|she|they|first|second|third|last one)\b.{0,25}"
@@ -1018,7 +1030,7 @@ def incoming(event,gateway,**kwargs):
             if intent:
                 return {"_quick":"app","intent":intent}
     if plain and work.conversation.THANKS.fullmatch(event.text or ""):
-        return {"_quick":"thanks","action":"skip","reason":"Acknowledged"}
+        return {"action":"skip","reason":"Acknowledged"}
     if plain and not event.reply_to_message_id:
         if re.fullmatch(r"(?i)\s*(?:hey |yo |hi )?(?:q[, ]+)?(?:kya haal(?: hai| hain)?|kaise ho)(?:[, ]+(?:bhai|yaar|q))?[?!. ]*",event.text or ""):
             return {"_quick":"status","text":"Sab badhiya. Tum batao?"}
@@ -1126,10 +1138,12 @@ def incoming(event,gateway,**kwargs):
                     _delivery_refs[owner,str(event.message_id)]=(refs,ack)
                     if len(_delivery_refs)>128:_delivery_refs.pop(next(iter(_delivery_refs)))
                     work.conversation.pointer(c,owner,event.message_id,None)
-                    if ack:return dict(_quick="ack",action="skip",reason="Acknowledged update")
+                    if ack:return dict(action="skip",reason="Acknowledged update")
                     if len(matches)==1:
                         memory.remember(owner,event.message_id,event.text,[dict(source="previous Telegram reply",text=matches[0][1])])
                     return
+                if _ACK_UPDATE.fullmatch((event.text or "").strip()):
+                    return dict(action="skip",reason="Acknowledged")
             if event.reply_to_message_id or not adaptive.greeting(event.text):
                 work.conversation.observe(c,str(src.chat_id),event.message_id,event.reply_to_message_id,event.text or "",
                                           remember_words=plain and not work.SECRET.search(event.text or ""),

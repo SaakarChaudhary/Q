@@ -111,15 +111,15 @@ with tempfile.TemporaryDirectory() as tmp,patch.object(Path,'home',return_value=
   assert not await turn(212,211,"please expand the first part")
   assert view(212)==("2",["2"])
   assert (await turn(213,211,"thanks"))["action"]=="skip"
-  adapter._set_reaction.assert_awaited_once_with("777","213","❤")
+  adapter._set_reaction.assert_not_awaited()
   assert send.await_count==1
   adapter._set_reaction.side_effect=TimeoutError
   assert (await turn(214,None,'thanks bro'))["action"]=="skip" and send.await_count==1
   assert not await turn(215,None,"thanks, can you check on that too?")
   assert not await turn(216,211,"thanks",raw_message=Obj(forward_origin=True))
   assert not await turn(217,211,"thanks",edit_revision=2)
-  assert adapter._set_reaction.await_count==2
-  print("PASS Native reply-to-reply, direct status, profile queue and reaction-only thanks")
+  adapter._set_reaction.assert_not_awaited()
+  print("PASS Native reply-to-reply, direct status, profile queue and silent thanks")
   with w.db() as c:
    w.operations.notice(w,c,"q","The report is ready",now,task="8")
   d=w.delivery()

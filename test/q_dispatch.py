@@ -95,7 +95,7 @@ class Gateway(unittest.IsolatedAsyncioTestCase):
               '777:41':dict(t=recent,ts=time.time()),'888:41':dict(t='Other chat',ts=time.time())}
         path.write_text(json.dumps(data))
         await self.ask(42,"Got it for both")
-        self.telegram._set_reaction.assert_awaited_once_with('777','42','👍')
+        self.telegram._set_reaction.assert_not_awaited()
         self.assertFalse(self.answers)
         event=self.event(43,"What about the second one?")
         self.plugin.incoming(event,self.gateway)
@@ -243,6 +243,7 @@ class Gateway(unittest.IsolatedAsyncioTestCase):
                                      metadata={'_interim_send':mid==805})
         await asyncio.sleep(.07)
         self.assertEqual(len(self.answers),2)
+        self.telegram._set_reaction.assert_not_awaited()
         self.assertFalse(self.telegram._q_ack_tasks)
 
     async def test_working_reactions_follow_out_of_order_replies(self):
@@ -268,7 +269,23 @@ class Gateway(unittest.IsolatedAsyncioTestCase):
                          [('777','8002',[]),('777','8001',[])])
         self.assertFalse(self.telegram._q_reactions)
 
+    async def test_quick_messages_no_reaction(self):
+        self.assertEqual(self.plugin.ACK_DELAY,3)
+        self.plugin.ACK_DELAY=.05
+        await self.ask(8004,'hi')
+        for i,text in enumerate(('Okayh','okay','ok','thanks','got it'),8010):
+            self.assertEqual((await self.ask(i,text))['action'],'skip')
+        self.assertEqual(len(self.answers),1)
+        await self.ask(8020,'Find current laptop prices online')
+        await asyncio.sleep(.005)
+        await self.telegram.send('777','Found them',reply_to='8020')
+        await asyncio.sleep(.08)
+        self.assertEqual(len(self.answers),2)
+        self.telegram._set_reaction.assert_not_awaited()
+        self.assertFalse(self.telegram._q_reactions)
+
     async def test_late_reaction_and_cancel(self):
+        self.plugin.ACK_DELAY=.01
         self.telegram.on_processing_complete=original=AsyncMock()
         started=asyncio.Event()
         finish=asyncio.Event()

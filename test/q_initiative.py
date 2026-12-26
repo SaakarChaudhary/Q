@@ -185,7 +185,7 @@ def exercise(home):
             msg=gateway._compose_busy_ack_message(incoming,is_redirect_mode=True)
             await gateway._send_busy_ack_reply(incoming,adapter,msg)
         await ack(ev)
-        adapter._set_reaction.assert_awaited_once_with("777","472","👍")
+        adapter._set_reaction.assert_not_awaited()
         adapter._set_reaction.side_effect=TimeoutError
         await ack(ev)
         original.assert_not_awaited()
@@ -193,7 +193,7 @@ def exercise(home):
         original.assert_awaited_once_with(ev,adapter,"Real stall warning")
         for change in (dict(profile="other"),dict(chat_type="group"),dict(user_id="111"),dict(is_bot=True)):
             await ack(Obj(source=Obj(**{**vars(source),**change}),internal=False,message_id="10"))
-        assert original.await_count==5 and adapter._set_reaction.await_count==2
+        assert original.await_count==5 and adapter._set_reaction.await_count==0
         panel=AsyncMock()
         adapter=Obj(_send_exec_approval_prompt=panel,_send_prompt=AsyncMock(),_reply_to_mode="first",
                     _metadata_thread_id=lambda data:data["thread_id"])
@@ -212,7 +212,7 @@ def exercise(home):
         await adapter._send_exec_approval_prompt(prompt)
         panel.assert_awaited_once_with(prompt)
     asyncio.run(reactions())
-    print("PASS Private busy notices use one native reaction. Failed reactions stay quiet and other notices pass through")
+    print("PASS Busy notices stay quiet without reaction cleanup and other notices pass through")
     print("PASS Q renders required approvals in plain text. Other chats keep their original approval path")
 
 with tempfile.TemporaryDirectory() as tmp,patch.object(Path,"home",return_value=Path(tmp)),patch("socket.socket.connect",side_effect=AssertionError),patch("subprocess.Popen",side_effect=AssertionError):
