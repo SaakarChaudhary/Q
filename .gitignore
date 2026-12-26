@@ -36,3 +36,4 @@ hermes/q-vault/public/
 hermes/q-vault/telegram-web-app.js
 .q-host.json
 .q-production*
+phone.json

@@ -23,6 +23,7 @@ work=module(BASE/"jarvis-work/work.py")
 adaptive=work.adaptive
 selection=work.component("tool_selection") if (BASE/"jarvis-work/tool_selection.py").is_file() else None
 memory=work.component("recall")
+phone=work.component("phone")
 project_memory=work.component("project_memory")
 memory.LOG=memory.logging.getLogger(__name__)
 
@@ -565,6 +566,13 @@ async def _dispatch_turn(event,gateway,**kwargs):
             and not work.voice._QUIET.search(event.text or '')):
         adapter=gateway._delivery_adapter_for(event.source)
         start_reaction(adapter,str(event.source.chat_id),str(event.message_id),working_emoji(event.text))
+    if decision and decision.get("_quick")=="phone":
+        try:
+            answer=await asyncio.to_thread(_thread_call,phone.command,work,str(event.source.chat_id),
+                                           event.message_id,*decision["command"])
+        except Exception:
+            answer="Call state unavailable. Check the provider before retrying."
+        decision=dict(_quick="status",text=answer)
     report=getattr(event,'_q_space_report',None)
     if report and report[2] and report[2]['status']==500:
         # Verify the common storage layer before asking the model to debug the UI.
@@ -972,6 +980,9 @@ def incoming(event,gateway,**kwargs):
     if any(getattr(raw,k,None) for k in ("forward_origin","forward_date","via_bot")):
         return
     plain=not getattr(event,"media_urls",None) and not getattr(event,"media_types",None)
+    call_command=phone.COMMAND.fullmatch((event.text or "").strip())
+    if call_command and origin=="q" and plain and not getattr(raw,"quote",None):
+        return dict(_quick="phone",command=call_command.groups())
     if origin=="q" and kwargs.get("_timing") and str(event.message_id).isdigit():
         event._q_reaction_eligible=True
     if plain and not event.reply_to_message_id and re.fullmatch(
@@ -1797,6 +1808,8 @@ def register(ctx):
             return json.dumps(dict(error="Verified document feed unavailable. No watch started."))
         return follow.handle(work,identity,args)
     ctx.register_tool("q_follow_through","jarvis-work",follow.SCHEMA,follow_tool)
+    ctx.register_tool("q_call","jarvis-work",phone.SCHEMA,
+                      lambda args,**kwargs:phone.handle(work,identity,args))
     ctx.register_tool("q_spaces","jarvis-work",spaces.SCHEMA,space_tool)
     ctx.register_tool("q_widget","jarvis-work",widgets.SCHEMA,
                       lambda args,**kwargs:widgets.handle(work,identity,args))

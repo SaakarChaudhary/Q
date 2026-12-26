@@ -108,7 +108,9 @@ Pairing connects the channel. The optional [history adapter](hermes/plugins/what
 
 ### Voice calls · VoIP
 
-For phone calls, Hermes offers an optional telephony skill. Twilio can deliver a spoken message. Vapi or Bland can handle a two-way conversation. Each requires a provider account and may incur call charges.
+Q can preview a single English call to an approved Indian number through [Bolna](docs/VOICE.md). Review the number, call brief and estimated cost in Telegram. Only the owner can confirm. Calling is disabled until configured.
+
+For other providers, Hermes offers an optional telephony skill. Twilio can deliver a spoken message. Vapi or Bland can handle a two-way conversation. Each requires a provider account and may incur call charges.
 
 <details>
 <summary>Set up a calling provider</summary>
