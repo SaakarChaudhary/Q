@@ -56,7 +56,9 @@ def publish(push):
         for path in root.rglob("*"):
             if path.is_symlink():raise SystemExit("Symlink in release")
             if path.is_file():validate(str(path.relative_to(root)),path.read_bytes())
-        for script in ("test/q_runtime_install.py","test/q_vm_jobs.py","test/q_release.py"):
+        for script in ("test/q_runtime_install.py","test/q_vm_jobs.py","test/q_brain_project.py",
+                       "test/q_brain_control.py","test/q_brain_eval.py","test/q_document_events.py",
+                       "test/q_subscription_sync.py","test/q_receipt_feed.py","test/q_release.py"):
             subprocess.run([sys.executable,"-B",script],cwd=root,check=True,stdout=sys.stderr)
         subprocess.run(["node","--test","hermes/q-mini/server.test.mjs"],cwd=root,check=True,stdout=sys.stderr)
         if not push:return

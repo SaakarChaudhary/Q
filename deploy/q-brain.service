@@ -1,0 +1,12 @@
+[Unit]
+Description=Q private project memory
+
+[Service]
+ExecStart=/bin/bash %h/.local/share/q-brain/q_brain_service.sh serve
+Restart=on-failure
+RestartSec=12
+UMask=0077
+NoNewPrivileges=true
+
+[Install]
+WantedBy=default.target

@@ -27,3 +27,8 @@ jobs:
           .venv/bin/python -B test/q_portable_rollback.py
           node --test hermes/q-mini/server.test.mjs
           .venv/bin/python -B test/q_runtime_install.py
+          .venv/bin/python -B test/q_brain_project.py
+          .venv/bin/python -B test/q_brain_control.py
+          .venv/bin/python -B test/q_brain_eval.py
+          .venv/bin/python -B test/q_document_events.py
+          .venv/bin/python -B test/q_receipt_feed.py

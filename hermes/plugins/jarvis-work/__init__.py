@@ -23,6 +23,7 @@ work=module(BASE/"jarvis-work/work.py")
 adaptive=work.adaptive
 selection=work.component("tool_selection") if (BASE/"jarvis-work/tool_selection.py").is_file() else None
 memory=work.component("recall")
+project_memory=work.component("project_memory")
 memory.LOG=memory.logging.getLogger(__name__)
 
 
@@ -640,6 +641,11 @@ async def _dispatch_turn(event,gateway,**kwargs):
             if 0<remaining<=3600:
                 loop=asyncio.get_running_loop()
                 loop.call_later(remaining+.1,loop.run_in_executor,None,wake_events)
+    # Private routing has already resolved quotes, task bindings and controls.
+    if decision is None and getattr(event,"_q_project_lookup",False):
+        job=project_memory.start(work.home("q")/"brain",event.text)
+        if job and await project_memory.bind(job,str(event.source.chat_id),event.message_id):
+            return None
     # Populate related context only after identity, native replies and approval
     # handling. The model here cannot invoke tools or commit work.
     if decision is None and getattr(event,"_q_recap",False):
@@ -1220,6 +1226,10 @@ def incoming(event,gateway,**kwargs):
                 and not adaptive.greeting(event.text) and not work.operations.EMAIL_REPLY.fullmatch(event.text)):
             route=c.execute("SELECT task,reply FROM conversation_turns WHERE chat=? AND anchor=?",
                             (owner,int(event.message_id))).fetchone()
+            if (route and not route["reply"] and not route["task"] and not parts
+                    and not getattr(raw,"quote",None) and not work.continuity.REMIND.fullmatch(event.text.strip())):
+                try:event._q_project_lookup=True
+                except AttributeError:pass
             if (route and not getattr(raw,"quote",None) and memory.recap_question(work,event.text)
                     and (not route["reply"] or work.conversation.binding(c,owner,route["reply"]) is None)):
                 try:event._q_recap=True
@@ -1541,6 +1551,11 @@ def before_turn(**kwargs):
                 result["context"]+="\nIn a chat-type question, personal or private means a one-to-one conversation."
             if selection:result["context"]+=selection.begin(chat,anchor,message,history=activity_for(chat))
             return result
+    evidence=project_memory.context(work.home("q")/"brain",chat,anchor,message)
+    if evidence:
+        result["context"]+=evidence
+        if selection:result["context"]+=selection.begin(chat,anchor,message,history=activity_for(chat))
+        return result
     result["context"]+=public_lookup_hint(work.home("q"),message)
     if memory._OWNERSHIP.fullmatch(message):
         # A correction to a proactive alert must not inherit an unrelated
@@ -1757,6 +1772,17 @@ def register(ctx):
             if origin!='q' or _space_permissions.get((chat,str(mid)))!=(args['action'],work.key(str(args.get('title','')).casefold())):
                 return json.dumps(dict(error="Use an explicit owner request with the Space title, or a reply to its launch button."))
         return spaces.handle(work,identity,args)
+    follow=work.component("follow_through")
+    def follow_tool(args,**kwargs):
+        try:
+            cfg=json.loads((work.ROOT/"document-events/config.json").read_text())
+            if (cfg.get("enabled") is not True or cfg.get("owner")!=work.owner() or
+                    args.get("source")!="whatsapp:"+str(cfg["account"])):
+                raise ValueError
+        except (OSError,ValueError,KeyError,AttributeError,TypeError):
+            return json.dumps(dict(error="Verified document feed unavailable. No watch started."))
+        return follow.handle(work,identity,args)
+    ctx.register_tool("q_follow_through","jarvis-work",follow.SCHEMA,follow_tool)
     ctx.register_tool("q_spaces","jarvis-work",spaces.SCHEMA,space_tool)
     ctx.register_tool("q_widget","jarvis-work",widgets.SCHEMA,
                       lambda args,**kwargs:widgets.handle(work,identity,args))

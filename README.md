@@ -185,3 +185,5 @@ If you’ve taught Q a useful routine or connected a tool you rely on, [send a p
 [Contributing](CONTRIBUTING.md) · [Report a vulnerability privately](SECURITY.md) · [Third-party software](THIRD_PARTY.md)
 
 **MIT licensed** · Copyright © 2026 [SaakarChaudhary](https://github.com/SaakarChaudhary) · [License text](LICENSE)
+
+For optional project recall, the seven-day read-only trial and receipt reconciliation, see [Project memory](docs/GBrain.md).

@@ -1,0 +1,80 @@
+"""Single-project, read-only MCP bridge. Run inside Q's offline memory container."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import signal
+import socketserver
+import subprocess
+import time
+
+
+class Brain:
+    def __init__(self):
+        self.proc=subprocess.Popen(['/gbrain','serve','--access','read-only','--surface','starter'],
+            stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,text=True)
+        self.counter=0
+        self.call('initialize',protocolVersion='2024-11-05',capabilities={},clientInfo={'name':'Q','version':'1'})
+        self.call('notifications/initialized',notify=True)
+        tools={x['name'] for x in self.call('tools/list')['tools']}
+        if 'search' not in tools or tools.intersection({'put_page','delete_page','remember','add_link'}):
+            raise RuntimeError("Unexpected memory permissions")
+
+    def call(self,method,notify=False,**params):
+        self.counter+=1
+        obj=dict(jsonrpc='2.0',method=method,params=params)
+        if not notify:obj['id']=self.counter
+        print(json.dumps(obj),file=self.proc.stdin,flush=True)
+        if notify:return
+        while True:
+            line=self.proc.stdout.readline(1048576)
+            if not line:raise BrokenPipeError
+            if line.startswith('{'):
+                reply=json.loads(line)
+                if reply.get('id')==self.counter:return reply['result']
+
+    def find(self,query):
+        result=self.call('tools/call',name='search',arguments=dict(query=query,limit=12,match='keyword'))
+        if result.get('isError'):return []
+        rows=json.loads(result['content'][0]['text'])
+        return list(dict.fromkeys(r['slug'] for r in rows if r.get('source_id')=='default'))
+
+
+def serve():
+    os.umask(0o077)
+    raw=Path('/index/manifest.json').read_bytes()
+    digest=hashlib.sha256(raw).hexdigest()
+    records=json.loads(raw)
+    if len({x['project'] for x in records.values()})!=1:raise ValueError('One project per index')
+    brain=Brain()
+    signal.alarm(45)
+    brain.find('readiness')
+    signal.alarm(0)
+
+    class Request(socketserver.StreamRequestHandler):
+        def handle(self):
+            self.connection.settimeout(.2)
+            try:
+                data=json.loads(self.rfile.readline(2048))
+                terms=data['terms']
+                if data['index']!=digest or not isinstance(terms,list) or not 1<=len(terms)<=10:return
+                if not all(isinstance(t,str) and re.fullmatch(r'[\w-]{2,48}',t) for t in terms):return
+                # Process watchdog is independent of the much shorter caller deadline.
+                signal.alarm(5)
+                hits=brain.find(' '.join(terms))
+                active=[k for k in hits if k in records and
+                        (records[k]['expires'] is None or records[k]['expires']>time.time())]
+                self.wfile.write(json.dumps(active[:3]).encode()+b'\n')
+            except (OSError,ValueError,KeyError,TypeError):
+                if brain.proc.poll() is not None:os._exit(1)
+            finally:signal.alarm(0)
+
+    path=Path('/ipc/brain.sock')
+    path.unlink(missing_ok=True)
+    with socketserver.UnixStreamServer(str(path),Request) as server:
+        print('Memory ready',len(records),flush=True)
+        server.serve_forever()
+
+
+if __name__=='__main__':serve()

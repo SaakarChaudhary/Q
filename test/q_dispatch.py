@@ -54,6 +54,40 @@ class Gateway(unittest.IsolatedAsyncioTestCase):
     async def ask(self,*a,**k):
         return await self.plugin.dispatch_turn(self.event(*a,**k),self.gateway)
 
+    async def test_project_shadow_routing(self):
+        root=self.profile/'brain'
+        root.mkdir()
+        p=self.plugin
+        m=p.project_memory
+        text="What did Orbit decide about materials?"
+        row=dict(project="orbit",revision="1",id="approved",text="Cedar",expires=None)
+        raw=json.dumps({"notes/sample":row}).encode()
+        (root/'manifest.json').write_bytes(raw)
+        config=root/'config.json'
+        digest=m.hashlib.sha256(raw).hexdigest()
+        def mode(value):
+            config.write_text(json.dumps(dict(project="orbit",mode=value,index=digest,
+                                              reviewed_index=digest,aliases=["Orbit"])))
+            config.chmod(0o600)
+        mode("shadow")
+        with patch.object(m,"search",return_value=[row]) as search, patch.object(p.memory,"retrieve",return_value=[]), patch.object(p.memory,"source_summary",return_value=None):
+            for idx,prompt in enumerate(("yo", "Approve Orbit", "What did Orbit decide about passwords?", "What did Atlas decide?"),1200):
+                await self.ask(idx,prompt)
+            await self.ask(1210,text,reply=1100)
+            await asyncio.sleep(.01)
+            self.assertEqual(search.call_count,0)
+            await self.ask(1211,text)
+            await asyncio.sleep(.03)
+            self.assertEqual(search.call_count,1)
+            self.assertFalse(m.context(root,"777","1211",text))
+            mode("assist")
+            await self.ask(1212,text)
+            with patch.object(p,"identity",return_value=("q","777","1212")):
+                ctx=p.before_turn(platform="telegram",session_id="s",turn_id="t",user_message=text)
+            self.assertIn("Cedar",ctx["context"])
+            mode("off")
+            self.assertFalse(m.context(root,"777","1212",text))
+
     async def test_proactive_delivery_precedes_stale_chat(self):
         recent="One invitation needs a time.\n\nA second request needs clarification."
         path=self.profile / 'state/rich_sent_index.json'
