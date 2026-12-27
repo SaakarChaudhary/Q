@@ -49,6 +49,13 @@ class Live(unittest.TestCase):
             self.assertIn('sources',row['text'])
             self.assertNotIn('confidential',row['text'])
 
+    def test_new_subjects(self):
+        rows = live.graph([dict(project=p,id=str(i),text='orchard harvest picking rotation')
+                           for i,p in enumerate(['A','A','B'])])
+        first,second,third = rows.values()
+        self.assertEqual(list(first['related'].values()),[['shared terminology']])
+        self.assertFalse(third['related'])
+
     def test_scope(self):
         rows = live.graph([dict(project=p,id=str(i),text='database migration',revision=1,expires=None)
                            for i,p in enumerate(['quartermaster','quartermaster','formula-works'])])

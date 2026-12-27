@@ -50,10 +50,20 @@ def graph(items):
         key = hashlib.sha256((item['project']+'/'+item['id']).encode()).hexdigest()[:32]
         rows['notes/'+key] = item
     tags = {k: TOPICS.intersection(re.findall('[a-z]+', r['text'].lower())) for k,r in rows.items()}
+    # Use corroborating uncommon terms for subjects beyond the fixed
+    # taxonomy. Only the relationship type leaves the matching step.
+    words = {k:set(re.findall(r'[a-z]{5,}',r['text'].lower())) for k,r in rows.items()}
+    freq = collections.Counter((rows[k]['project'],w) for k,v in words.items() for w in v)
     for k,r in rows.items():
         edges = [(len(tags[k]&tags[j]),j) for j,t in rows.items()
                  if k!=j and t['project']==r['project'] and tags[k]&tags[j]]
-        r['related'] = {j:sorted(tags[k]&tags[j]) for _,j in sorted(edges,reverse=True)[:3]}
+        for j,t in rows.items():
+            if k==j or t['project']!=r['project'] or tags[k]&tags[j]:continue
+            common = {w for w in words[k]&words[j] if freq[r['project'],w]<=8}
+            if len(common)>=3 and len(common)>=.15*min(len(words[k]),len(words[j])):
+                edges.append((len(common)/2,j))
+        r['related'] = {j:sorted(tags[k]&tags[j]) or ['shared terminology']
+                        for _,j in sorted(edges,reverse=True)[:3]}
     return rows
 
 
