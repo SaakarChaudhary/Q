@@ -28,7 +28,7 @@ const show=id=>{
   scrollTo(0,0);
   if(id==='editor')$('editor').scrollTop=0;
 };
-let codeTimer;
+let codeTimer,approvedHost='';
 function clearCode(){
   clearInterval(codeTimer);
   $('code').textContent='';
@@ -45,6 +45,7 @@ function clearForm(){
   $('search').value='';
   $('download').textContent='Save file to device';
   selected=null;
+  approvedHost='';
   hide('confirm');
 }
 function resetClock(){
@@ -56,6 +57,8 @@ function lock(message=''){
   vault=null;
   clearForm();
   $('items').replaceChildren();
+  $('accessCount').textContent='0';
+  $('scope').textContent='';
   hide('cvActive');
   $('cvFile').textContent='';
   show('gate');
@@ -121,12 +124,17 @@ function loginPage(raw){
     return u;
   }catch{return null}
 }
+const granted=e=>!!e&&!attachment(e)&&value(e,'QAccess')==='automatic';
 function grantHint(){
-  const u=loginPage($('website').value);
-  $('grantHelp').textContent=!$('autologin').checked
-    ?'Private only. Saving turns off Q access for this login.'
-    :u?'Q’s isolated sign-in service may use this login for '+u.hostname+' until you turn it off. Other actions keep their approval rules.'
-    :'Add an exact HTTPS sign-in page and username for automatic access. Leave the URL blank for private storage.';
+  const host=loginPage($('website').value)?.hostname;
+  const toggle=$('autologin');
+  if(host!==approvedHost)toggle.checked=false;
+  toggle.disabled=!host;
+  $('scope').textContent=host||'Enter an exact HTTPS sign-in page to enable access.';
+  $('grantHelp').textContent=toggle.checked
+    ?'Saving allows repeat sign-ins on this host only. Other actions keep their approval rules.'
+    :granted(selected)?'Save to revoke future sign-ins. This won’t log out existing sessions.'
+    :'Private. Q can’t use this login for sign-in.';
 }
 function totpFor(raw){
   const input=raw.trim();
@@ -311,12 +319,7 @@ async function unlock(pass,age){
     const imported=await importLogins(db,age);
     alive(age);
     if(previous.length||firstPairing||imported){
-      const origins=previous.map(e=>loginPage(value(e,'URL'))?.origin);
-      for(const e of previous){
-        const url=loginPage(value(e,'URL'));
-        const eligible=url&&value(e,'UserName')&&value(e,'Password')&&origins.filter(o=>o===url.origin).length===1;
-        setGrant(e,!!eligible);
-      }
+      for(const e of previous)setGrant(e,false);
       await persist(db,age);
       if(vault)msg(imported?'Imported '+imported+' registration record(s). Review any marked for checking.':
         'Vault ready. Q can securely save approved registrations.');
@@ -337,9 +340,12 @@ function render(){
   const query=$('search').value.toLowerCase().trim();
   hide('settings',!!query);
   const entries=vault.getDefaultGroup().entries.slice().sort((a,b)=>displayName(a).localeCompare(displayName(b)));
+  $('accessCount').textContent=entries.filter(granted).length;
+  hide('accessInfo',tab!=='access');
   for(const e of entries){
-    const file=attachment(e);
-    if(tab!=='all'&&tab!==(file?'file':'login'))continue;
+    const file=attachment(e),auto=granted(e);
+    if(tab==='access'&&!auto)continue;
+    if(tab==='file'&&!file||tab==='login'&&file)continue;
     const desc=file?file[0]:value(e,'URL')||'Login';
     if(![displayName(e),desc].join(' ').toLowerCase().includes(query))continue;
     const button=document.createElement('button');
@@ -347,7 +353,7 @@ function render(){
     const badge=document.createElement('span'),body=document.createElement('span');
     const title=document.createElement('strong'),sub=document.createElement('small');
     badge.className='symbol';
-    const auto=!file&&value(e,'QAccess')==='automatic';
+    if(auto)button.classList.add('enabled');
     badge.setAttribute('aria-hidden','true');
     const ns='http://www.w3.org/2000/svg';
     const glyph=document.createElementNS(ns,'svg'),path=document.createElementNS(ns,'path');
@@ -355,7 +361,7 @@ function render(){
     path.setAttribute('d',file?'M5 3h9l5 5v13H5zM14 3v6h5M9 13h6M9 17h4':'M14 13a5 5 0 1 0-3-3l-8 8v3h4v-3h3v-3h2zM17 7h.01');
     glyph.append(path);badge.append(glyph);
     title.textContent=displayName(e);
-    sub.textContent=file?('File · '+desc):((auto?'Auto sign-in':'Private')+(desc==='Login'?'':' · '+(loginPage(desc)?.hostname||desc)));
+    sub.textContent=file?('File · '+desc):((auto?'Q sign-in':'Private')+(desc==='Login'?'':' · '+(loginPage(desc)?.hostname||desc)));
     body.append(title,sub);
     button.append(badge,body);
     button.onclick=()=>editor(e);
@@ -364,8 +370,8 @@ function render(){
   if(!root.children.length){
     const empty=document.createElement('div');
     empty.className='empty';
-    empty.textContent=query?'No results':tab==='file'?'No files':tab==='login'?'No logins':'No items yet';
-    if(!query){
+    empty.textContent=query?'No results':tab==='access'?'No logins enabled for Q':tab==='file'?'No files':tab==='login'?'No logins':'No items yet';
+    if(!query&&tab!=='access'){
       const add=document.createElement('button');
       add.textContent=tab==='file'?'Add file':tab==='login'?'Add login':'Add your first item';
       add.onclick=()=>editor(null);
@@ -390,7 +396,8 @@ function editor(e){
   $('editing').textContent=e?'Edit item':'New item';
   $('kind').value=file||(!e&&tab==='file')?'file':'login';
   $('kind').disabled=!!e;
-  $('autologin').checked=!e||value(e,'QAccess')==='automatic';
+  $('autologin').checked=granted(e);
+  approvedHost=granted(e)?loginPage(value(e,'URL'))?.hostname:'';
   hide('remove',!e);
   hide('download',!file);
   hide('jobCV',!file||!file[0].toLowerCase().endsWith('.pdf'));
@@ -409,8 +416,8 @@ function editor(e){
       $('sender').value=factor.sender||'';
     }
   }
-  fields();
   grantHint();
+  fields();
   show('editor');
 }
 const submit=(id,fn)=>{$(id).onsubmit=event=>{event.preventDefault();action(fn)}};
@@ -420,8 +427,9 @@ submit('entry',async age=>{
   if(file&&upload&&upload.size>8*MB){msg('Choose a file smaller than 8 MB.');return}
   const db=vault;
   const url=loginPage($('website').value);
-  const auto=!file && $('autologin').checked && !!$('website').value;
-  if(auto&&(!url||!$('user').value.trim())){msg('Enter the exact HTTPS login page and username, or turn off automatic sign-in.');return}
+  const auto=!file && $('autologin').checked;
+  if(auto&&url?.hostname!==approvedHost){msg('Turn on Use for sign-in for this host first.');return}
+  if(auto&&(!url||!$('user').value.trim())){msg('Enter the exact HTTPS login page and username, or turn off Use for sign-in.');return}
   if(auto&&db.getDefaultGroup().entries.some(e=>e!==selected&&value(e,'QAccess')==='automatic'&&loginPage(value(e,'URL'))?.origin===url.origin)){
     msg('This site already has an automatic login. Turn off access on the other account first.');return;
   }
@@ -462,13 +470,17 @@ submit('entry',async age=>{
     entry.fields.set('URL',$('website').value);
   }
   entry.times.update();
-  tab='all';
+  if(tab!=='access'||!selected)tab='all';
   await persist(db,age);
 });
 $('upload').onchange=()=>{if(!$('label').value)$('label').value=$('upload').files[0]?.name||''};
 $('kind').onchange=fields;
-$('website').oninput=grantHint;
-$('autologin').onchange=()=>{grantHint();renderFactor()};
+$('website').oninput=()=>{grantHint();renderFactor()};
+$('autologin').onchange=()=>{
+  approvedHost=$('autologin').checked?loginPage($('website').value)?.hostname:'';
+  grantHint();
+  renderFactor();
+};
 $('lock').onclick=()=>lock();
 $('add').onclick=()=>editor(null);
 $('cancel').onclick=$('back').onclick=list;

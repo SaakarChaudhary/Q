@@ -35,7 +35,8 @@
 <section id="shelf" hidden>
 <div class="search"><svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path d="M18 10.5a7.5 7.5 0 1 1-15 0 7.5 7.5 0 0 1 15 0ZM16 16l5 5"/></svg>
 <input type="search" autocomplete="off" aria-label="Search by title or website" placeholder="Search" id="search"></div>
-<nav aria-label="Show items"><button data-type="all" aria-pressed="true">All</button><button data-type="login" aria-pressed="false">Logins</button><button data-type="file" aria-pressed="false">Files</button></nav>
+<nav aria-label="Show items"><button data-type="all" aria-pressed="true">All</button><button data-type="login" aria-pressed="false">Logins</button><button data-type="file" aria-pressed="false">Files</button><button data-type="access" aria-pressed="false">Q access <span id="accessCount">0</span></button></nav>
+<p id="accessInfo" hidden>Q can use these logins for sign-in. To revoke access, open a login, turn off Use for sign-in and save.</p>
 <div id="cvActive" hidden>
 <p id="cvStatus"></p>
 <button type="button" id="stopCV">Stop CV access</button>
@@ -55,9 +56,14 @@
 <label>Sign-in page<input id="website" type="url" pattern="https://.+" inputmode="url" maxlength="320" placeholder="https://example.com/login" autocapitalize="none" spellcheck="false"></label>
 <label>Username or email<input id="user" autocomplete="off" autocapitalize="none" maxlength="320" spellcheck="false"></label>
 <label>Password<input type="password" id="secret" autocomplete="new-password" maxlength="1024" autocapitalize="none" spellcheck="false"></label>
-<label class="grant"><input type="checkbox" id="autologin" checked>
-<span>Let Q sign in automatically<small id="grantHelp">Enter the exact HTTPS sign-in page. Only this website receives the login.</small></span></label>
 <div class="tools"><button type="button" id="reveal">Show</button><button type="button" id="copy">Copy</button><button type="button" id="generate">Generate</button></div>
+<section class="access" aria-labelledby="accessTitle">
+<h2 id="accessTitle">Q access</h2>
+<label class="grant"><span>Use for sign-in<small id="scope"></small></span>
+<input type="checkbox" role="switch" id="autologin" aria-label="Use for sign-in" aria-describedby="scope grantHelp fillHelp" autocomplete="off"></label>
+<p id="grantHelp" role="status"></p>
+<p id="fillHelp">The sign-in service fills the password on the approved site. Q’s assistant doesn’t receive the password.</p>
+</section>
 <fieldset id="verification">
 <legend>Sign-in verification</legend>
 <label for="method">Second step</label>

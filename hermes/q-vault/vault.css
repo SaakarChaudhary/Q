@@ -86,9 +86,19 @@ nav button[aria-pressed=true]{background:var(--solid);box-shadow:0 1px 5px #0002
 #rotate h1{font-size:27px}
 #rotate p,#verification p,#jobCV p,#cvActive p{margin:8px 0}
 #rotate button,#download,#remove{width:100%;margin-top:14px}
-.grant{display:flex;align-items:flex-start;gap:12px;padding:14px;border-radius:16px;background:var(--solid);cursor:pointer}
-.grant input{flex:none;width:21px;height:21px;min-height:0;margin:0;accent-color:var(--ink)}
-.grant small{display:block;margin-top:5px;font-size:13px;font-weight:400}
+nav button[data-type=access]{flex:1.8;white-space:nowrap}
+#accessCount{font-variant-numeric:tabular-nums;color:var(--soft)}
+@media(max-width:380px){nav button{font-size:13px;padding-inline:2px}}
+.access{margin-top:24px}
+.access p{font-size:13px;margin:7px 4px}
+.grant{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:14px 16px;border-radius:16px;background:var(--solid);cursor:pointer;font-size:16px;margin-top:10px}
+.grant small{display:block;margin-top:3px;font-size:13px;font-weight:400;overflow-wrap:anywhere}
+.grant input{appearance:none;-webkit-appearance:none;flex:none;width:51px;height:31px;min-height:0;margin:0;padding:2px;background:var(--line);border-radius:18px;cursor:pointer}
+.grant input:before{content:'';display:block;background:white;width:27px;height:27px;border-radius:50%;box-shadow:0 1px 4px #0004}
+.grant input:checked,.item.enabled .symbol{background:#248647;color:white}
+.grant input:checked:before{transform:translateX(20px)}
+.grant input:disabled{opacity:.55;cursor:default}
+@media(forced-colors:active){.grant input{appearance:auto}.grant input:before{display:none}}
 #verification{border:0;min-width:0;padding:0;margin:24px 0 0}
 legend{padding:0;font-size:17px;font-weight:600}
 #code{display:block;text-align:center;font-size:24px;letter-spacing:.12em;font-variant-numeric:tabular-nums}

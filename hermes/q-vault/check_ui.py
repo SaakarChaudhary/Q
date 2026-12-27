@@ -33,7 +33,16 @@ try:
         errors=[]
         bodies=[]
         page.on("pageerror",lambda err: errors.append(type(err).__name__+str(err)[:145]))
-        page.on('request',lambda req:bodies.append(req.post_data_buffer or b''))
+        grant_writes=[]
+        def capture(req):
+            body=req.post_data_buffer or b''
+            bodies.append(body)
+            if req.method=='PUT' and req.url.endswith('/q-vault/data'):
+                length=int.from_bytes(body[:4],'big')
+                grant_writes.append(json.loads(body[4:4+length])['grants'])
+        page.on('request',capture)
+        def grants():
+            return grant_writes[-1]
         pw1=secrets.token_hex(18)
         pw2=secrets.token_hex(19)
         login=secrets.token_hex(20)
@@ -89,13 +98,72 @@ try:
             fill("website","https://example.org/")
             fill("user","Example login")
             fill("secret",login)
+            toggle=page.locator('#autologin')
+            account=page.locator('.item').filter(has_text='Example account')
+            access=page.locator('[data-type=access]')
+            assert not toggle.is_checked()
             act('save')
+            visible('add')
+            assert not grants() and 'Private' in account.inner_text()
+            access.click()
+            assert page.locator('.item').count()==0
+            page.locator('[data-type=all]').click()
+
+            # Emulate an older vault with a complete, unmarked login on the next read.
+            legacy_path=backup()
+            legacy=PyKeePass(str(legacy_path),password=pw1)
+            entry=legacy.find_entries(title='Example account',first=True)
+            assert entry.get_custom_property('QAccess')=='private'
+            entry.delete_custom_property('QAccess')
+            legacy.save()
+            act('lock')
+            def legacy_read(route):
+                route.fulfill(response=route.fetch(),body=legacy_path.read_bytes())
+            page.route('**/q-vault/data',legacy_read,times=1)
+            writes=len(grant_writes)
+            unlock(pw1)
+            assert grant_writes[writes:]==[[]]
+            assert 'Private' in account.inner_text()
+            account.click()
+            assert not toggle.is_checked()
+            assert page.inner_text('#scope')=='example.org'
+            toggle.check()
+            act('save')
+            visible('add')
+            assert len(grants())==1
+            binding=grants()[0]['binding']
+            act('lock')
+            unlock(pw1)
+            access.click()
+            assert page.inner_text('#accessCount')=='1' and 'example.org' in account.inner_text()
+            account.click()
+            assert toggle.is_checked()
+            fill('website','https://other.example.org/')
+            assert not toggle.is_checked()
+            act('cancel')
+            account.click()
+            assert toggle.is_checked()
+            act('save')
+            visible('add')
+            assert grants()[0]['binding']==binding
+            account.click()
+            toggle.uncheck()
+            act('save')
+            visible('add')
+            assert not grants() and page.inner_text('#accessCount')=='0'
+            assert page.locator('.item').count()==0
+            page.locator('[data-type=all]').click()
+            account.click()
+            assert not toggle.is_checked()
+            act('cancel')
+            print('PASS private default, legacy migration, opt-in, host scope, grant persistence and revocation')
             visible("add")
             act("add")
             page.select_option("#kind","file")
             page.set_input_files("#upload",dict(name="example.txt",mimeType="text/plain",buffer=blob))
             act('save')
             visible('add')
+            assert not grants()
             assert page.locator('.item').count()==2
             page.locator('.item').filter(has_text='example.txt').click()
             assert page.locator('#editing').inner_text()=='Edit item'

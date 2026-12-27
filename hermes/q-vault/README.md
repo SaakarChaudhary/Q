@@ -6,7 +6,11 @@ Logins support an account name, website, username, password and notes. A file en
 
 ## Automatic sign-in
 
-Save a login with its exact HTTPS sign-in page, username and password. The automatic switch is on by default. The AUTO badge means the owner has authorized Q to use that login for tasks on that exact origin until revoked. Pick only one automatic entry per origin. An entry with the switch off or no website is private. On the first unlock after the upgrade the app converts earlier unambiguous, complete login entries with eligible URLs into automatic entries. Incomplete or duplicate-site entries stay private. If necessary edit the item and supply the correct sign-in URL. URLs with query strings, fragments, credentials in the URL, nonstandard ports or complex paths are unsupported.
+New manual logins and older entries without an access setting are **Private**. Unlocking preserves existing explicit grants. Separately approved registration workflows retain their verified enrollment behavior. Unconfirmed candidates stay private.
+
+Open a login, enter its exact HTTPS sign-in page, username and password, check the hostname under **Q access**, turn on **Use for sign-in** and save. The sign-in service can fill the login for that origin on future tasks. Q’s assistant does not receive the password. Changing the hostname requires fresh approval. Only one login per origin can be enabled. Select **Q access** on the Vault shelf to review enabled logins and search by title or site. To revoke, open the login, switch **Use for sign-in** off and save.
+
+URLs with query strings, fragments, credentials in the URL, nonstandard ports or complex paths are unsupported.
 
 For an owner task, Q checks for an existing session first. An isolated sign-in process can use the saved credential without another approval, even when the Mac is asleep. An authenticated cookie session is cached encrypted for up to seven days, subject to the site's expiry and a current Vault grant. Editing the credentials invalidates the older session. Disable automatic sign-in and save, or delete the item, to withdraw access. Q checks the grant before reuse. The timer also removes invalid cached sessions. Revocation does not cancel already submitted work or log out other devices. Use the site's own controls to revoke remote sessions.
 
@@ -32,7 +36,7 @@ Only ordinary same-origin HTTPS sign-in forms with one recognizable code field c
 
 Run npm ci, npm run build, npm test and the browser tests check_ui.py, test_login.py and test_factors.py using Playwright, PyKeePass, PyNaCl and PyOTP. The tests use synthetic launches and randomly generated fixtures. Release server.mjs, public/, q-vault.service, deploy.py, broker.py, login_worker.py, factors.py, the dereferenced google_super.py module and the q-signin service/socket files. The service requires the prebuilt private browser image. Retain the host sign-in key and corresponding public key across upgrades. Never deploy the test fixture. Browser code is bundled locally. The Telegram SDK snapshot is bundled with console calls removed.
 
-The deployment installs a versioned client and an isolated loopback service. The system service is q-vault.service. The Caddy route is /q-vault/ under the existing Jarvis hostname. Its private owner menu is set through the Telegram Bot API after the public route and negative authorization tests pass. A menu change or application update must preserve the persistent database in the systemd state directory. Do not remove or initialize that directory during a rollback.
+The deployment installs a versioned client and an isolated loopback service. The system service is q-vault.service. The Caddy route is /q-vault/ under the configured hostname. Its private owner menu is set through the Telegram Bot API after the public route and negative authorization tests pass. A menu change or application update must preserve the persistent database in the systemd state directory. Do not remove or initialize that directory during a rollback.
 
 References include the [Telegram Mini App API](https://core.telegram.org/bots/webapps), [Telegram Bot API](https://core.telegram.org/bots/api#setchatmenubutton), [KeePass file specification](https://keepass.info/help/kb/kdbx.html), [kdbxweb](https://github.com/keeweb/kdbxweb) and [Argon2 guidance](https://www.rfc-editor.org/rfc/rfc9106.html).
 

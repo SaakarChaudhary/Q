@@ -787,6 +787,14 @@ def browser_page(w,url,*,follow=None):
 
 
 def inspect(w,url,*,job_listing=False,follow=None):
+    # Worker MCP site_read and Telegram use one policy. Existing job flows
+    # have their own application and receipt checks.
+    if not job_listing and not careers_view(url) and hasattr(w,'access'):
+        return w.access.read(w,url,follow=follow)
+    return browser_read(w,url,job_listing=job_listing,follow=follow)
+
+
+def browser_read(w,url,*,job_listing=False,follow=None):
     if careers_view(url):return {"untrusted_page":browser_page(w,url,follow=follow)}
     site=origin(url)
     spec=dict(url=url)

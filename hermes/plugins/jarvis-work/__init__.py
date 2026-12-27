@@ -1355,6 +1355,20 @@ def export(origin,a):
 _read_goals={}
 
 
+def private_read(chat,anchor,url,goal,*,follow=None,step=None):
+    # Only a confirmed barrier can start a handoff. Never turn a timeout
+    # or generic API failure into a request for credentials.
+    if step is None or step.kind=="login":
+        try:
+            return work.site.inspect(work,url,follow=follow)
+        except work.site.HumanStep as gate:
+            step=gate
+    pending=(step.kind in ("challenge","login") and
+             work.component("handoff").defer_read(work,chat,anchor,url,goal,step))
+    return dict(unavailable=True,gate=step.kind,signin_requested=bool(pending),
+                reason="Use the private sign-in request. Never ask for credentials." if pending else str(step))
+
+
 def handle(a,**kwargs):
     try:
         origin,chat,anchor=identity()
@@ -1413,26 +1427,13 @@ def handle(a,**kwargs):
                 stamp,question=_read_goals.get((chat,str(anchor)),(0,""))
                 if time.monotonic()-stamp<300 and url in question:
                     step=work.site.HumanStep(site,result.get("gate") or "login")
-                    pending=work.component("handoff").defer_read(work,chat,anchor,url,question,step)
-                    if pending:
-                        result=dict(unavailable=True,gate=step.kind,signin_requested=True,
-                                    reason="A sign-in request is pending. Do not ask for credentials.")
+                    if not re.search(r"(?i)\b(public|anonymous|signed out|without logging in)\b",question):
+                        result=private_read(chat,anchor,url,question,step=step)
         elif action=="site_read":
             url=work.clean(a["url"],450)
-            if re.fullmatch(r"https://x[.]com/[a-zA-Z0-9_]{1,15}(?:/with_replies)?",url):
-                result=work.component("x_access").read(url)
-            else:
-                try:
-                    if work.site.waiting_challenge(work,url):
-                        raise work.site.HumanStep(work.site.origin(url),"challenge")
-                    result=work.site.inspect(work,url,follow=a.get("follow"))
-                except work.site.HumanStep as step:
-                    stamp,question=_read_goals.get((chat,str(anchor)),(0,""))
-                    goal=question if time.monotonic()-stamp<300 and url in question else ""
-                    pending=(origin=="q" and step.kind in ("challenge","login") and
-                             work.component("handoff").defer_read(work,chat,anchor,url,goal,step))
-                    result=dict(unavailable=True,gate=step.kind,signin_requested=bool(pending),
-                                reason="Check the private sign-in request. Never ask for credentials." if pending else str(step))
+            stamp,question=_read_goals.get((chat,str(anchor)),(0,""))
+            goal=question if time.monotonic()-stamp<300 and url in question else ""
+            result=private_read(chat,anchor,url,goal,follow=a.get("follow"))
         elif action in work.outcomes.ACTIONS:
             result=work.outcomes.tools(work,a)
         elif action in work.operations.ACTIONS:
@@ -1619,6 +1620,8 @@ def before_turn(**kwargs):
     result["context"]+=(" Text naturally. Use contractions and short sentences instead of em dashes. "
         "Skip stock praise and repeated progress messages. The gateway handles acknowledgements. "
         "Keep exact quotes, code and approvals intact.")
+    if re.search(r"(?i)https://|\b(website|portal|account|login|log in|sign in|vault|dashboard|workspace|browser|spreadsheet|calculate|compute)\b",message):
+        result["context"]+=" "+work.access.GUIDE
     pinned=_delivery_refs.get((chat,str(anchor)))
     if pinned:
         index=sent("q")
@@ -1794,6 +1797,9 @@ def recovery_hint(*,tool_name,args,result,status="",**kwargs):
                     selection.observe(chat,anchor,tool_name,args or {},result,status)
                 except (OSError,ValueError,TypeError,AttributeError,sqlite3.Error):
                     memory.LOG.debug("Q could not retain a tool preference")
+            if (tool_name=="jarvis_work" and isinstance(args,dict) and args.get("action")=="site_read"
+                    or tool_name.endswith("site_read") or tool_name=="q_task_compute"):
+                return work.execution.feedback(tool_name,args or {},result,status)
             try:memory.capture(work,chat,anchor,tool_name,result,status)
             except Exception:pass
             return work.execution.feedback(tool_name,args or {},result,status)
@@ -1883,6 +1889,8 @@ def register(ctx):
         except (OSError,ValueError,KeyError,AttributeError,TypeError):
             return json.dumps(dict(error="Verified document feed unavailable. No watch started."))
         return follow.handle(work,identity,args)
+    ctx.register_tool("q_task_compute","q-task",work.access.COMPUTE,
+                      lambda args,**kwargs:work.access.compute(work,args))
     ctx.register_tool("q_notepad","q-notes",reporting.SCHEMA,
                       lambda args,**kwargs:reporting.tool(work,args))
     ctx.register_tool("q_follow_through","jarvis-work",follow.SCHEMA,follow_tool)

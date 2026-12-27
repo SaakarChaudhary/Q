@@ -415,6 +415,11 @@ async def handle(intent,event,adapter,owner,*,on_connected=None,record=None):
                     return "Finish the first sign-in before starting another lookup for this app."
                 PENDING[slug]["read"]=event
             return "I'm still waiting for that sign-in. Use the link I sent above."
+        if slug=="twitter":
+            info=await asyncio.to_thread(router.info,slug)
+            config=(await asyncio.to_thread(router.request,router.path))["config"]
+            if (info.get("connected_account") or {}).get("status")!="ACTIVE" and not (config.get("auth_configs") or {}).get("twitter") and not ((info.get("connected_account") or {}).get("auth_config") or {}).get("id"):
+                return "X needs a developer app linked to Q in Composio first. Your Google sign-in won’t grant X API access. Public checks can continue."
         await asyncio.to_thread(router.enable,slug)
         info=await asyncio.to_thread(router.info,slug)
         display=info["name"]
@@ -428,11 +433,7 @@ async def handle(intent,event,adapter,owner,*,on_connected=None,record=None):
                 event._q_account=(info.get("connected_account") or {}).get("id")
                 return None
             return f"{display} is available without sign-in." if info.get("is_no_auth") else f"{display} is already connected."
-        if slug=="twitter":
-            config=(await asyncio.to_thread(router.request,router.path))["config"]
-            if not (config.get("auth_configs") or {}).get("twitter") and not ((info.get("connected_account") or {}).get("auth_config") or {}).get("id"):
-                return "X needs a developer app linked to Q in Composio first. Your Google sign-in won’t grant X API access. Public checks can continue."
-        elif not info.get("composio_managed_auth_schemes"):
+        if slug!="twitter" and not info.get("composio_managed_auth_schemes"):
             return f"{display} needs a custom authorization setup. I couldn't start a managed sign-in."
         if not getattr(adapter,"_bot",None):
             return "I couldn't reach the private Telegram bot. Try again in a moment."

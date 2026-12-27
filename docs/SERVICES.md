@@ -65,3 +65,11 @@ For X, configure a dedicated developer app using the [Composio Twitter setup](ht
 The optional fitness collector keeps its existing webhook and timer triggers. Install deploy/q-coaching.conf as a user service override for baymax-coach-events.service after deploying the Q worker. The private provider at tools/baymax-coach-events.py supplies the data and text functions. Q owns the lock, event deduplication, scheduling and owner-only Telegram delivery. Disable any separate messaging fallback in the collector.
 
 Between 22:00 and 06:00 Asia/Kolkata, discard bedtime nudges and defer useful recaps. Bedtime nudges expire after seven minutes, workout recaps after twelve hours, and morning summaries at 22:00 on the same local day. Explicit reminders remain independent. The provider checkpoint records intake only. Use the Q delivery ledger for actual acceptance.
+
+## Owner access and delegated computation
+
+Q keeps the authenticated mail, calendar, app and public research routes. An exact private page read uses the same access rules in chat and in linked work. Supported GitHub issue and pull request URLs try the active connection first. A mismatched resource or explicit access denial stops the read. X profile reads require the configured official connector. Other eligible sites use the isolated browser, which checks a saved session, then a matching Vault grant. A human challenge goes to the owner. Public lookups never authorize a private read of an unrelated site.
+
+Vault's Q access filter lists sign-in grants. New logins are private unless enabled for the displayed hostname. Rotating or revoking a Vault grant invalidates its bound browser state on the next read. Manually connected sessions are independent. Disconnect those in Connect Q or at the provider. The assistant receives permitted page results. Never put passwords, login codes or session data in a task or calculation.
+
+Only the Q worker holding an active owner task claim may call q_task_compute. It uses a fresh offline q-computer container without saved workspace files, network access or a persistent desktop. Check the exit code and truncation before relying on a result. File-producing chat work continues to use q_computer. The separate q_vm is for explicitly requested persistent desktop work. Approval and receipt requirements on actions remain unchanged.

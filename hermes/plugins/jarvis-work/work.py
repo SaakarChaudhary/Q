@@ -34,6 +34,7 @@ def _load_component(name):
 
 authoring=component("authoring")
 adaptive=component("adaptive")
+access=component("access")
 cron_guard=component("cron_guard")
 reporting=component("reporting")
 voice=component("voice")
