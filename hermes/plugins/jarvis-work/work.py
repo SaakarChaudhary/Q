@@ -492,6 +492,12 @@ def manage(origin,chat,anchor,a):
     action=a["action"]
     if action=="create":
         return create(origin,a,chat,anchor)
+    if action=='edit' and a.get('id'):
+        with db() as c:
+            if c.execute("SELECT 1 FROM work WHERE chat=? AND origin='q' AND id=? AND kind='reminder'",(chat,a['id'])).fetchone():
+                if set(a)-{'action','id','revision','title','at'}:
+                    raise ValueError('Only title and at can be changed on a reminder.')
+                action='edit_reminder'
     if action in ('pause','resume_watch','edit_reminder'):
         if origin!='q' or chat!=owner():raise ValueError('Owner only')
         op={'pause':'pause','resume_watch':'resume','edit_reminder':'edit'}[action]

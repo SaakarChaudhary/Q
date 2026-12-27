@@ -123,6 +123,16 @@ class TestPlans(unittest.TestCase):
             with self.assertRaises(ValueError):self.a.preflight(self.w,'777','10',a)
             self.assertEqual(reader.call_count,2)
         with self.assertRaises(ValueError):self.a.preflight(self.w,'777','10',dict(a,effect='notify'))
+    def test_generic_edit_does_not_replace_id(self):
+        w=self.w
+        rec=w.continuity.reminder_receipt(w,'777','105',[(NOW+600,'Collect a package')])['records'][0]
+        args=dict(action='edit',id=rec['id'],revision=rec['revision'],title=rec['title'],at='2026-12-28T12:15:00+05:30')
+        saved=w.manage('q','777','106',args)
+        self.assertEqual((saved['id'],saved['revision']),(rec['id'],2))
+        with self.assertRaisesRegex(ValueError,'reminder'):
+            w.operations.stage(w,'q',dict(action='revoke',id=rec['id']))
+        self.assertEqual(self.get(rec['id'])['status'],'waiting')
+        with self.assertRaises(ValueError):w.manage('q','777','106',args)
     def test_repeat_receipt(self):
         w=self.w
         def receipt(mid,due):return w.continuity.reminder_receipt(w,'777',str(mid),[(due,'Demo')])

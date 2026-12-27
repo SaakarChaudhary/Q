@@ -127,6 +127,8 @@ def stage(w,origin,a,*,job=None):
                 c.execute("UPDATE approvals SET state='cancelled' WHERE state IN ('pending','ready') AND json_extract(payload,'$.chat_id')=?",(a["chat_id"],))
                 return {"trusted":False}
             count=c.execute("UPDATE approvals SET state='cancelled' WHERE id=? AND state IN ('ready','pending','share')",(a["id"],)).rowcount
+            if not count and c.execute("SELECT 1 FROM work WHERE id=? AND origin='q' AND kind='reminder' AND chat=?",(a['id'],w.owner())).fetchone():
+                raise ValueError("That is a reminder. Use get then stop with its id and current revision. No action was taken.")
             return {"cancelled":bool(count)}
         payload={k:a[k] for k in FIELDS[kind].split()}
         for k,v in payload.items():
