@@ -1,0 +1,13 @@
+[Unit]
+Description=Q offline project recall
+
+[Service]
+ExecStart=/bin/bash %h/.local/share/q-brain/v2/deploy/q_brain_engine.sh serve
+Restart=always
+RestartSec=5
+UMask=0077
+NoNewPrivileges=true
+TimeoutStopSec=30
+
+[Install]
+WantedBy=default.target

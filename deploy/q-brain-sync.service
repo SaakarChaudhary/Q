@@ -1,0 +1,8 @@
+[Unit]
+Description=Refresh Q private memory and run local dream cycle
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -B %h/.local/share/q-brain/v2/deploy/q_brain_live.py sync
+UMask=0077
+TimeoutStartSec=25min

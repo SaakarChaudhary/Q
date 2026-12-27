@@ -1,0 +1,183 @@
+"""Build immutable projections. Publish only after an offline index and broker check."""
+import collections
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import socket
+import sqlite3
+import subprocess
+import sys
+import time
+
+import q_brain_capture
+import q_brain_notes
+
+ROOT = Path(__file__).resolve().parents[1]
+HOME = Path.home() / '.hermes'
+PROFILE = HOME / 'profiles/q/brain'
+ALIASES = {'quartermaster': ['Q', 'Quartermaster', 'Jarvis'], 'formula-works': ['Formula Works', 'Formula-Works']}
+TOPICS = set('spaces space memory deployment release search website workflow design agent telegram graph recall app testing database automation backend integration dashboard api monitoring review watch'.split())
+
+
+def outcomes(path, owner, now):
+    # Only count validated work that has a corresponding persisted result.
+    with sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=2) as db:
+        rows = db.execute("""SELECT (w.cadence IS NOT NULL AND w.cadence>0), count(*), max(r.created),
+                 max(lower(v.report) LIKE '%source%' OR lower(v.report) LIKE '%url%'),
+                 max(lower(v.report) LIKE '%time%' OR lower(v.report) LIKE '%date%'),
+                 max(lower(v.report) LIKE '%count%' OR lower(v.report) LIKE '%total%')
+          FROM validations v JOIN work w ON v.task=w.id
+          JOIN results r ON r.task=v.task AND r.slot=v.slot AND r.revision=v.rev
+          WHERE v.ok=1 AND w.origin='q' AND w.worker='q' AND w.kind='watch'
+          AND w.chat=? AND r.created BETWEEN ? AND ? GROUP BY 1""", (owner, now-2592000, now))
+        for recurring, count, stamp, source, dates, totals in rows:
+            topics = [term for present,term in ((source,'sources'),(dates,'time or dates'),(totals,'counts or totals')) if present]
+            lesson = (' Past review evidence mentioned '+', '.join(topics)+'.') if topics else ''
+            label = 'Recurring' if recurring else 'One-time'
+            yield dict(id='validated-'+label.lower(), project='quartermaster', revision=int(stamp),
+                       source='validator', kind='outcome', expires=int(stamp)+2592000,
+                       text=f'{label} watch workflow history. {count} saved results passed independent review in the last 30 days.{lesson} Check the stored result and validation together before reporting success. Delivery is separate.')
+
+
+def graph(items):
+    rows = {}
+    for item in items:
+        key = hashlib.sha256((item['project']+'/'+item['id']).encode()).hexdigest()[:32]
+        rows['notes/'+key] = item
+    tags = {k: TOPICS.intersection(re.findall('[a-z]+', r['text'].lower())) for k,r in rows.items()}
+    for k,r in rows.items():
+        edges = [(len(tags[k]&tags[j]),j) for j,t in rows.items()
+                 if k!=j and t['project']==r['project'] and tags[k]&tags[j]]
+        r['related'] = {j:sorted(tags[k]&tags[j]) for _,j in sorted(edges,reverse=True)[:3]}
+    return rows
+
+
+def snapshot():
+    owner = re.search(r"""(?m)^TELEGRAM_HOME_CHANNEL=["']?([0-9]+)""", (HOME/'.env').read_text())[1]
+    folder = Path(json.loads((ROOT.parent.parent/'obsidian-brain/config.json').read_text())['folder'])
+    now = time.time()
+    items = list(json.loads((ROOT.parent/'qpublic1/index/manifest.json').read_bytes()).values())
+    items.extend(q_brain_notes.collect(folder, now))
+    items.extend(q_brain_capture.collect(HOME, owner, now))
+    items.extend(outcomes(HOME/'shared-context/work.sqlite3', owner, now))
+    print(collections.Counter(r.get('source','baseline') for r in items),flush=True)
+    return graph(items)
+
+
+def prepare(rows, raw):
+    gen = ROOT / ('gen-'+os.urandom(8).hex())
+    (gen/'pages/notes').mkdir(parents=True)
+    (gen/'ipc').mkdir()
+    (gen/'manifest.json').write_bytes(raw)
+    for key, item in rows.items():
+        links = ' '.join('[['+target+']]' for target in item['related'])
+        body = re.sub(r'[\[\]<>#\r\n]', ' ', item['text'])
+        (gen/'pages'/(key+'.md')).write_text('# '+item['project']+' '+item.get('kind','reference')+'\n\n'+body+'\n\n'+links+'\n')
+    subprocess.run(['bash', ROOT/'deploy/q_brain_engine.sh','build',gen.name],check=True)
+    return gen
+
+
+def write(path, data):
+    temp = path.with_suffix('.next')
+    temp.write_bytes(data)
+    temp.replace(path)
+
+
+def check(gen, digest, rows):
+    with socket.socket(socket.AF_UNIX) as client:
+        client.settimeout(2)
+        client.connect(str(gen/'ipc/brain.sock'))
+        client.sendall(json.dumps(dict(index=digest, project='quartermaster', terms=['docker'])).encode()+b'\n')
+        keys = json.loads(client.makefile('rb').readline(2048))
+        return bool(keys) and all(rows[k]['project']=='quartermaster' for k in keys)
+
+
+def publish(gen, raw, rows, old):
+    pointer = ROOT/'current'
+    path = PROFILE/'config.json'
+    digest = hashlib.sha256(raw).hexdigest()
+    previous = pointer.read_bytes() if pointer.exists() else None
+    ctl = ['systemctl','--user']
+    if previous != gen.name.encode():
+        write(pointer, gen.name.encode())
+        subprocess.run(ctl+['restart','q-brain-live.service'],check=True)
+    try:
+        for _ in range(60):
+            try:
+                if check(gen, digest, rows):
+                    break
+            except (OSError, ValueError):
+                pass
+            time.sleep(1)
+        else:
+            raise RuntimeError('broker unavailable')
+        if json.loads(path.read_bytes()) != old:
+            raise RuntimeError('configuration changed')
+        cfg = dict(index=digest, projects=ALIASES, mode='live', owner_enabled=True,
+                   since=old.get('since',int(time.time())), suppressed=old.get('suppressed',[]),
+                   valid_until=int(time.time())+3600)
+        link = PROFILE/'new.sock'
+        link.unlink(missing_ok=True)
+        link.symlink_to(gen/'ipc/brain.sock')
+        link.replace(PROFILE/'brain.sock')
+        write(PROFILE/'manifest.json',raw)
+        write(path,json.dumps(cfg).encode())
+    except Exception:
+        if previous and previous != gen.name.encode():
+            write(pointer,previous)
+            subprocess.run(ctl+['restart','q-brain-live.service'],check=True)
+        raise
+    for stale in ROOT.glob('gen-*'):
+        if stale!=gen and re.fullmatch('gen-[a-f0-9]{16}',stale.name):
+            shutil.rmtree(stale)
+    print('Ready', gen.name, len(rows),flush=True)
+
+
+def share(rows):
+    # A stable keyed record avoids importing the aggregate back as new evidence.
+    import runpy
+    for r in rows.values():
+        if r.get('source')!='validator':
+            continue
+        key = 'q-validation/'+r['id']+'/'+str(r['revision'])
+        marker = ROOT/('last-'+r['id'])
+        if marker.exists() and marker.read_text()==key:
+            continue
+        ledger = runpy.run_path(str(ROOT.parent.parent/'obsidian-brain/brain.py'))
+        result = ledger['save']('Jarvis',r['text'],origin='Hermes',key=key,labels=['Workflow review'])
+        if result.get('saved') or result.get('duplicate'):
+            write(marker,key.encode())
+
+
+def main(action):
+    os.umask(0o077)
+    with (ROOT/'sync.lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        config = PROFILE/'config.json'
+        old = json.loads(config.read_bytes())
+        if action=='sync':
+            if old.get('mode')!='live' or old.get('owner_enabled') is not True:
+                return
+        elif action!='enable':
+            raise ValueError('choose sync or enable')
+        if not (ROOT/'rollback').exists():
+            shutil.copytree(PROFILE, ROOT/'rollback',symlinks=True)
+        rows = snapshot()
+        raw = json.dumps(rows,sort_keys=True).encode()
+        for gen in sorted(ROOT.glob('gen-*'),key=lambda d:d.stat().st_mtime,reverse=True):
+            ready = gen/'ready.json'
+            if (ready.is_file() and time.time()-ready.stat().st_mtime<86400
+                    and (gen/'manifest.json').read_bytes()==raw):
+                break
+        else:
+            gen = prepare(rows,raw)
+        publish(gen,raw,rows,old)
+        share(rows)
+
+
+if __name__=='__main__':
+    main(sys.argv[1])

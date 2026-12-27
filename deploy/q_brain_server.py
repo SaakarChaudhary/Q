@@ -1,4 +1,5 @@
 """Single-project, read-only MCP bridge. Run inside Q's offline memory container."""
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as SearchTimeout
 import hashlib
 import json
 import os
@@ -55,12 +56,26 @@ def serve(index=Path('/index'),ipc=Path('/ipc'),hybrid=False):
     if hybrid:
         import q_brain_vectors
         import numpy as np
+        executor=ThreadPoolExecutor(max_workers=1)
+        pending=None
         keys=list(records)
         matrix=np.array(q_brain_vectors.encode([records[k]['text'] for k in keys]),dtype=np.float32)
         memberships=[set(re.findall(r'[\w-]{2,48}',records[k]['text'].casefold())) for k in keys]
 
-    def rank(project,terms,hits):
+    def rank(project,terms):
+        nonlocal pending
+        # One MCP call at a time. Bound the optional keyword bonus so a
+        # slow database never queues a backlog of private search requests.
+        future=None
+        if pending is None or pending.done():
+            pending=future=executor.submit(brain.find,' '.join(terms))
+        hits=[]
+        terms=[t for t in terms if t not in {'decide','decided','handle','handled','history','suggest','discuss','happened','project','plan','ideas','previously','changed','recommend'}] or terms
+
         query=np.array(q_brain_vectors.encode([' '.join(terms)])[0],dtype=np.float32)
+        if future:
+            try:hits=future.result(timeout=.025)
+            except SearchTimeout:pass
         scores={}
         for i,sim in enumerate(matrix @ query):
             k=keys[i]
@@ -83,10 +98,10 @@ def serve(index=Path('/index'),ipc=Path('/ipc'),hybrid=False):
                 if not all(isinstance(t,str) and re.fullmatch(r'[\w-]{2,48}',t) for t in terms):return
                 # Process watchdog is independent of the much shorter caller deadline.
                 signal.alarm(5)
-                hits=brain.find(' '.join(terms))
+                hits=[] if hybrid else brain.find(' '.join(terms))
                 active=[k for k in hits if k in records and
                         (records[k]['expires'] is None or records[k]['expires']>time.time())]
-                if hybrid:active=rank(data['project'],terms,hits)
+                if hybrid:active=rank(data['project'],terms)
                 self.wfile.write(json.dumps(active[:3]).encode()+b'\n')
             except (OSError,ValueError,KeyError,TypeError):
                 if brain.proc.poll() is not None:os._exit(1)

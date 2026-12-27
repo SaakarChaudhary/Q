@@ -63,14 +63,14 @@ def main():
         ordered=sorted(x[3] for x in sample)
         p95=ordered[(95*len(ordered)-1)//100] if ordered else None
         if args.report:
-            print(json.dumps(dict(mode=cfg['mode'],expired=cfg.get('until',0)<=time.time(),
+            print(json.dumps(dict(mode=cfg['mode'],expired=cfg.get('valid_until',cfg.get('until',0))<=time.time(),
                 samples=len(sample),hits=sum(r[1]=='hit' for r in sample),
                 unavailable=sum(r[1]=='unavailable' for r in sample),p95_ms=p95)))
             return
     if args.off:cfg['mode']='off'
     if args.suppress:
         cfg['suppressed']=sorted(set(cfg['suppressed']+[args.suppress]))
-        cfg['mode']='shadow'
+        if cfg['mode']!='live':cfg['mode']='shadow'
         cfg.pop('reviewed_index',None)
     if args.review:
         review=json.loads(args.review.read_text())

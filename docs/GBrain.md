@@ -2,7 +2,42 @@
 
 Q can compare its existing recall against a local [GBrain](https://github.com/garrytan/gbrain) index. This is opt-in. The portable installer leaves memory off. Telegram routing, reminders, approval checks and delivery receipts stay with Q. There is no global Hermes prompt hook.
 
-## Isolation
+## Live work recall
+
+An owner can explicitly opt into live recall independently of the scored shadow trial below. This does not certify the trial or provide a quality benchmark. The deployment operator controls the private host. Each generation contains only that owner's eligible work records. A query must resolve to one configured project. Q checks the manifest digest, expiry, suppression and exact turn again before adding any evidence. Selected summaries can reach Q's configured chat model. The offline index never receives an API key.
+
+The host reads selected Codex and Hermes records from the existing Obsidian bridge, a rolling 30-day projection of recognized owner work statements, and aggregates of validated watch results. The Telegram archive keeps the latest structured statement per topic. Raw transcription is disabled. The validator exports keyed, anonymous aggregate reports back through the shared ledger. Full drafts still require manual review. No email, contact graph or personal profile is imported. Filtering cannot guarantee that deliberately saved work summaries contain no private information.
+
+Each changed snapshot and at least one daily rebuild runs local GBrain backlinks, extract, embed and orphan checks. The broker uses MiniLM vectors, keyword matches and links between work topics. It returns at most three IDs. There is no generative dream phase. Unchanged snapshots reuse the same database. A failed refresh stops contributing context once the hour-long lease expires.
+
+### Operator setup
+
+Requires the pinned binary and image below, a qpublic1 baseline with the Docker reference, a local recall-encoder model, the Obsidian bridge and Q work schema. Check ALIASES and the collector allowlists before activation. The scripts use the standard Linux profile layout. With these prerequisites installed, run from the checkout.
+
+```bash
+set -eu
+umask 077
+base="$HOME/.local/share/q-brain/v2"
+units="$HOME/.config/systemd/user"
+mkdir -p "$base/deploy" "$units"
+install -m 600 deploy/q_brain_*.py deploy/q_brain_engine.sh "$base/deploy/"
+install -m 600 deploy/q-brain-live.service deploy/q-brain-sync.{service,timer} "$units/"
+for unit in jarvis-work jarvis-events; do
+  mkdir -p "$units/$unit.service.d"
+  printf '[Service]\\nEnvironment=Q_BRAIN_OUTCOMES=1\\n' > "$units/$unit.service.d/brain.conf"
+done
+systemctl --user daemon-reload
+python3 -B "$base/deploy/q_brain_live.py" enable
+systemctl --user enable q-brain-live.service
+systemctl --user enable --now q-brain-sync.timer
+systemctl --user disable --now q-brain.service
+```
+
+Inspect q-brain-sync.service logs and the current generation's ready.json. To stop recall use `python3 deploy/q_brain_control.py --off` and disable the live timer and service. The first enable saves the original private profile in v2/rollback. Keep the original database available for manual recovery. Suppression affects prompt inclusion. For permanent removal retire the upstream record and rebuild.
+
+## Single-project shadow trial
+
+### Isolation
 
 Use one private Q owner and one project per index. The approved Markdown folder is the source of truth. Do not point the importer at a home directory, a live Obsidian vault or a repository. Export only selected, reviewed notes. The approval field is a human attestation. The scanner cannot classify arbitrary prose. Keep credentials, personal relationships, raw messages, attachments and private client data out. The manifest and database contain plaintext. Protect and retain them accordingly.
 

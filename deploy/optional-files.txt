@@ -74,3 +74,16 @@ docs/GBrain.md
 docs/VOICE.md
 test/q_upcoming_browser.mjs
 docs/OUTCOMES.md
+deploy/q-brain-live.service
+deploy/q-brain-sync.service
+deploy/q-brain-sync.timer
+deploy/q_brain_capture.py
+deploy/q_brain_engine.py
+deploy/q_brain_live.py
+deploy/q_brain_notes.py
+deploy/q_brain_vectors.py
+deploy/q_brain_engine.sh
+test/q_brain_capture.py
+test/q_brain_live.py
+test/q_brain_notes.py
+test/q_brain_vectors.py

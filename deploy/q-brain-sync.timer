@@ -1,0 +1,10 @@
+[Unit]
+Description=Refresh Q work evidence
+
+[Timer]
+OnStartupSec=2min
+OnUnitInactiveSec=10min
+AccuracySec=30s
+
+[Install]
+WantedBy=timers.target
