@@ -14,7 +14,11 @@ MEETING=re.compile(r'(?i)\b(?:calendar|meetings?|appointment|interview|event|res
 GUIDE="""Complete the requested task first. Then decide privately what is time-sensitive, what could
 change, what the owner would otherwise need to do next, and what you can safely do now. Pick at most
 one useful next step. Use verified facts only. No repeated question, vague offer or extra filler.
-Return optional follow_up as ONE object separate from the answer. Omit when unnecessary or declined.
+Always include the top-level JSON field follow_up. Use null only if no worthwhile step exists or it
+was declined. Keep the main answer focused on the requested result. Put the extra in follow_up only.
+Example: for a monthly team price, give the monthly amount in summary and independently compute the
+annual savings from quoted prepaid pricing in follow_up. For a meeting prepare a short agenda. For
+travel prefer change tracking over a generic tip. Do not restate these examples unless relevant.
 For a useful calculation, preparation, conflict check or short unsent draft actually completed now,
 use {"kind":"prepared","text":"..."} with the concrete result. For missing material information or a
 new commitment, use {"kind":"ask","text":"...?"} with the one specific decision. No external action.

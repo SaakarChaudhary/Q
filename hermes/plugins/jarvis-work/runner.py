@@ -257,7 +257,7 @@ evidence: source names, observed facts and dates, up to 800 characters.
             prompt+="Build the deduplicated shortlist first. Use details.batch.size as the ceiling. Exclude details.batch.exclude. Return active listings with label, source and detail. Other workers check them individually. If size is zero, focus on outstanding next steps only.\n"
     try:
         context["untrusted_records"]=work.coord.linked_context(work,row)
-        if row['details'].get('plus_policy',{}).get('calendar') and not row.get('cadence'):
+        if row.get("details",{}).get("plus_policy",{}).get("calendar") and not row.get("cadence"):
             work.plus.calendar_baseline(work,row,context["untrusted_records"],time.time())
     except work.site.HumanStep:
         raise
