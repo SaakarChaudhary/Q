@@ -37,22 +37,22 @@
     let lastZone;
     let retrying = false;
     let timer;
-    let filter = 'All';
+    let filter = 'Active';
     let snapshot;
     let lastRender;
     const root = node('div', 'qr-view');
     const heading = node('h1', 'qr-heading');
-    heading.append(node('span', 'qr-mark', 'Q'), ' Upcoming');
+    heading.append(node('span', 'qr-mark', 'Q'), ' Reminders');
     const filters = node('div', 'qr-filters');
     filters.setAttribute('role', 'group');
-    filters.setAttribute('aria-label', 'Filter upcoming work');
+    filters.setAttribute('aria-label', 'Filter reminders');
     const notice = node('div', 'qr-notice');
     notice.setAttribute('role', 'status');
     const loader = node('div', 'q-loader', 'Loading reminders…');
     loader.setAttribute('role', 'status');
     const content = node('div', 'qr-content');
     const sync = node('div', 'qr-sync');
-    const labels = ['All', 'Active', 'History'];
+    const labels = ['Active', 'History'];
     const buttons = labels.map(label => {
       const button = node('button', 'qr-filter', label);
       button.type = 'button';
@@ -71,7 +71,7 @@
     feedback.setAttribute('role','status');
     const dialog = node('dialog','qr-dialog');
     let queued;
-    root.append(heading, node('div', 'qr-hint', 'Reminders and scheduled work · Local time'), feedback, dialog,
+    root.append(heading, feedback, dialog,
       filters, loader, notice, content, sync);
     host.classList.add('qr-host');
     host.append(root);
@@ -96,7 +96,7 @@
         return;
       }
       const form = node('form');
-      form.append(node('h2','',labelOf(action) + (item.group ? ' task' : ' reminder')),
+      form.append(node('h2','',labelOf(action) + ' reminder'),
         node('p','',item.title));
       function field(label,type,value) {
         const wrapper = node('label','',label);
@@ -108,19 +108,13 @@
         form.append(wrapper);
         return input;
       }
-      let title, due, minutes, initial;
+      let title, due, initial;
       if (action === 'edit') {
-        if (item.group) {
-          minutes = field('Interval in minutes','number',item.minutes);
-          minutes.min = 1;
-          minutes.max = 525600;
-        } else {
-          title = field('Title','text',item.title);
-          title.maxLength = 200;
-          const d = date(item.due);
-          initial = new Date(+d - d.getTimezoneOffset()*60000).toISOString().slice(0,16);
-          due = field('Due in ' + lastZone,'datetime-local',initial);
-        }
+        title = field('Title','text',item.title);
+        title.maxLength = 200;
+        const d = date(item.due);
+        initial = new Date(+d - d.getTimezoneOffset()*60000).toISOString().slice(0,16);
+        due = field('Due in ' + lastZone,'datetime-local',initial);
       }
       const error = node('div','qr-info');
       error.setAttribute('role','alert');
@@ -135,7 +129,6 @@
         event.preventDefault();
         if (queued || submit.disabled) return;
         const fields = {};
-        if (minutes) fields.minutes = minutes.valueAsNumber;
         if (title && title.value !== item.title) fields.title = title.value.trim();
         if (due && due.value !== initial) {
           const parsed = new Date(due.value);
@@ -167,12 +160,12 @@
     }
 
     function draw() {
-      const { items, asOf, work = [] } = snapshot;
+      const { items, asOf } = snapshot;
       const now = date(asOf);
       const today = now.toDateString();
       const zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
       lastZone = zone;
-      const key = JSON.stringify([filter, today, zone, items, work,
+      const key = JSON.stringify([filter, today, zone, items,
         items.map(i => active(i) && i.due !== null && i.due < asOf)]);
       if (key === lastRender) return;
 
@@ -215,8 +208,7 @@
 
       const upcoming = items.filter(active);
       const history = items.filter(i => !active(i));
-      const completed = work.filter(i => i.group==='completed').length;
-      const counts = [items.length+work.length, upcoming.length+work.length-completed, history.length+completed];
+      const counts = [upcoming.length, history.length];
       buttons.forEach((button, index) => {
         button.setAttribute('aria-pressed', String(labels[index] === filter));
         button.setAttribute('aria-label', labels[index] + ', ' + counts[index]);
@@ -248,57 +240,12 @@
           list.append(row(item));
         }
       }
-      const stamp = value => value ? date(value).toLocaleString(undefined,
-        {month:'short', day:'numeric', hour:'numeric', minute:'2-digit'}) : '—';
-      function section(group, label) {
-        const records = work.filter(i => i.group===group);
-        if (!records.length) return;
-        const list = node('div','qr-list');
-        fragment.append(node('h2','qr-day',label),list);
-        for (const item of records) {
-          const entry = node('div','qr-row');
-          const body = node('div','qr-body');
-          const line = text => body.append(node('div','qr-info',text));
-          body.append(node('div','qr-title',item.title));
-          if (group==='completed') line('Completed ' + stamp(item.changed));
-          else if (group==='approval') line('Review in Q chat · Expires ' + stamp(item.approval));
-          else {
-            line([labelOf(item.status),item.health,item.minutes && 'Every '+item.minutes+' min'].filter(Boolean).join(' · '));
-            line('Next slot ' + stamp(item.due) + ' · Last slot ' + stamp(item.last));
-            line('Last success ' + stamp(item.success));
-            if (item.coverage || group==='monitor') line('Coverage · ' + (item.coverage || 'Not reported'));
-            if (group==='blocked') line('Review in Q chat');
-          }
-          for (const id of item.linked || []) {
-            const reminder = upcoming.find(r => r.id === id);
-            if (reminder) line('Reminder · ' + reminder.title + ' · ' + stamp(reminder.due));
-          }
-          controls(body,item);
-          entry.append(body);
-          list.append(entry);
-        }
-      }
-      if (filter !== 'History') {
-        section('approval','Pending approvals');
-        section('blocked','Blocked tasks');
-        if (upcoming.length) fragment.append(node('h2','qr-history','Reminders'));
-        groups(upcoming, false);
-        section('monitor','Monitors');
-        section('routine','Scheduled routines');
-      }
-      if (filter !== 'Active') {
-        section('completed','Recent completions');
-        if (history.length) {
-          fragment.append(node('h2', 'qr-history', 'Reminder history'));
-        }
-        groups(history, true);
-      }
+      const past = filter === 'History';
+      groups(past ? history : upcoming, past);
       if (!fragment.childElementCount) {
         const empty = node('div', 'qr-empty');
-        empty.append(node('strong', '', filter === 'History' ? 'No history yet'
-          : filter === 'Active' ? 'No active work' : 'Nothing upcoming'),
-          filter === 'History' ? 'Completed tasks and reminder history appear here.'
-            : 'Ask Q in chat to set a reminder.');
+        empty.append(node('strong', '', past ? 'No history yet' : 'No active reminders'),
+          past ? 'Past reminders will appear here.' : 'Ask Q in chat to set a reminder.');
         fragment.append(empty);
       }
       content.replaceChildren(fragment);
@@ -308,7 +255,6 @@
     function showSync() {
       retrying = false;
       notice.textContent = [snapshot.truncated && 'Showing 200 reminders. Pending items come first.',
-        snapshot.workWarning && 'Task updates are unavailable.', snapshot.workTruncated && 'Showing the first 200 tasks.', snapshot.cronWarning && 'Some routines are unavailable.',
         Date.now()/1000 - snapshot.asOf > 300 && 'Updates are delayed. Check Q before making changes.'].filter(Boolean).join(' ');
       sync.textContent = 'Updated ' + date(snapshot.asOf).toLocaleTimeString() + ' · Local time';
     }

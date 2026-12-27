@@ -106,7 +106,7 @@ async function exercise(browser, width, mobile) {
     const row = title => page.locator('.qr-row').filter({has:page.getByText(title,{exact:true})});
     const open = async () => {
       await button(page,'Open Reminders').click();
-      await page.getByRole('heading',{name:'Q Upcoming'}).waitFor();
+      await page.getByRole('heading',{name:'Q Reminders'}).waitFor();
     };
     const denied = page.waitForResponse(r => r.url().endsWith('/session'));
     await page.goto(launch('888',width));
@@ -117,16 +117,14 @@ async function exercise(browser, width, mobile) {
     const snapshot = page.waitForResponse(r => r.url().endsWith('/reminders'));
     await open();
     assert.doesNotMatch(await (await snapshot).text(),/Foreign record|Hidden goal|Hidden preview|ownerHash|"chat"|"target"/);
-    for (const name of ['Pending approvals','Blocked tasks','Monitors','Scheduled routines','Recent completions']) {
-      await page.getByRole('heading',{name,exact:true}).waitFor();
-    }
-    for (const title of ['Approval','Blocked item','Finished item']) {
-      await row(title).waitFor();
-      assert.equal(await row(title).getByRole('button').count(),0);
-    }
-    const monitor = row('Feed monitor');
-    await monitor.getByText('Coverage · partial').waitFor();
-    assert.match(await monitor.innerText(),/Next slot [^—]+Last slot [^—]+Last success [^—]/);
+    const remindersOnly = async () => {
+      assert.doesNotMatch(await page.locator('.qr-host').innerText(),
+        /Pending approvals|Blocked tasks|Monitors|Scheduled routines|Recent completions|Approval|Blocked item|Finished item|Feed monitor|Daily report/);
+    };
+    await row('Read report').waitFor();
+    await remindersOnly();
+    assert.equal(await page.locator('.qr-filter').count(),2);
+    assert.equal(await page.locator('.qr-filter[aria-pressed=true]').getAttribute('aria-label'),'Active, 1');
     assert.ok(await page.locator('.qr-host').evaluate(el => el.scrollWidth <= el.clientWidth));
     assert.equal(await page.locator('iframe').count(),0);
     const dialog = page.getByRole('dialog');
@@ -159,26 +157,22 @@ async function exercise(browser, width, mobile) {
     await row(fields.title).waitFor();
     assert.equal(await row(fields.title).locator('time').getAttribute('datetime'),new Date(fields.due*1000).toISOString());
 
-    const watch = 'Feed monitor';
-    assert.equal((await change(watch,watch,1,'Pause')).status,'paused');
-    assert.equal((await change(watch,watch,2,'Resume')).status,'waiting');
-    await button(monitor,'Pause').waitFor();
-    assert.equal((await change(watch,watch,3,'Edit',{minutes:30},
-      () => dialog.getByLabel('Interval in minutes').fill('30'))).cadence,30);
-    await monitor.getByText(/Every 30 min/).waitFor();
-    assert.equal((await change(watch,watch,4,'Cancel')).status,'cancelled');
-    await monitor.waitFor({state:'detached'});
     assert.equal((await change(fields.title,reminder,2,'Cancel')).status,'cancelled');
-    await row(fields.title).getByText('Cancelled').waitFor();
-    await page.getByRole('button',{name:/^Active,/}).click();
-    await row(fields.title).waitFor({state:'detached'});
-    await row('Daily report').waitFor();
+    await page.getByText('No active reminders').waitFor();
+    await remindersOnly();
+    assert.equal(await row(fields.title).count(),0);
     await page.getByRole('button',{name:/^History,/}).click();
     await row(fields.title).getByText('Cancelled').waitFor();
+    await remindersOnly();
     await page.locator('#back').click();
     await open();
-    await row(fields.title).getByText('Cancelled').waitFor();
-    assert.equal(await monitor.count(),0);
+    await page.getByText('No active reminders').waitFor();
+    assert.equal(await row(fields.title).count(),0);
+    await remindersOnly();
+    const final = worker(home,'tick');
+    for (const id of Object.keys(initial)) {
+      if (id !== reminder) assert.deepEqual(final[id],initial[id]);
+    }
     assert.deepEqual(errors,[]);
     console.log('PASS Upcoming', mobile ? 'mobile' : 'desktop', width, 'signed owner, projection, worker controls and history');
   } finally {
