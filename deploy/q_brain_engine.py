@@ -25,7 +25,10 @@ def build():
     dream = json.loads(run('dream --dir /brain/pages --phase backlinks --phase extract --phase embed --phase orphans --json'))
     phases = {item['phase']:item['status'] for item in dream['phases']}
     print(phases, flush=True)
-    if not all(phases.get(k)=='ok' for k in ('backlinks','extract','embed','orphans')):
+    # An orphan warning reports standalone pages. Never invent edges just
+    # to make a checklist green.
+    if (not all(phases.get(k)=='ok' for k in ('backlinks','extract','embed'))
+            or phases.get('orphans') not in ('ok','warn')):
         raise RuntimeError('incomplete maintenance cycle')
     stats = json.loads(run('stats --json'))
     print(stats, flush=True)
