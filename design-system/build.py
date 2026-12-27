@@ -64,3 +64,17 @@ if __name__=='__main__':
             raise SystemExit('Regenerate shared Space menu type')
     else:
         client.write_text(new)
+
+    native = root.parent/'hermes/q-mini/reminders.css'
+    old = native.read_text()
+    before, tail = old.split('/* BEGIN SEGMENTS */')
+    _, after = tail.split('/* END SEGMENTS */')
+    rules = read('components/navigation/style.css')
+    segments = rules[rules.index('.q-segments '):].replace('.q-segments','.qr-filters:not([hidden])')
+    segments = segments.replace('--q-line','--qr-line').replace('--q-surface','--qr-card')
+    new = before+'/* BEGIN SEGMENTS */\n'+segments+'\n/* END SEGMENTS */'+after
+    if '--check' in sys.argv:
+        if old!=new:
+            raise SystemExit('Regenerate native Space controls')
+    else:
+        native.write_text(new)
