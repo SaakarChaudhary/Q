@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Audience</title>
+<style>
+[hidden]{display:none!important}
+.q-panel .q-list{padding-inline:0}
+.q-segments{width:192px;max-width:100%}
+figure{gap:16px}
+figure label{display:grid;grid-template-columns:5em 1fr 3em;align-items:center;gap:12px}
+figure strong{text-align:right}
+@media(min-width:760px){article{display:grid;grid-template-columns:3fr 2fr;gap:24px}}
+@media(max-width:759px){article{display:grid;gap:24px}}
+</style>
+</head>
+<body>
+<main class="q-page q-stack">
+  <header class="q-row">
+    <h1>Audience</h1>
+    <div class="q-segments" role="group" aria-label="Period">
+      <button aria-pressed="true">7 days</button>
+      <button aria-pressed="false" data-example-action>30 days</button>
+    </div>
+  </header>
+  <section class="q-panel q-stack">
+    <div><h2>Site visits</h2>
+      <p class="q-value" data-example-result aria-live="polite"></p>
+      <p class="q-muted" id="trend"></p>
+    </div>
+    <article>
+      <figure class="q-chart"><figcaption><strong>Traffic sources</strong></figcaption></figure>
+      <section><h2>Top pages</h2><ul class="q-list"></ul></section>
+    </article>
+  </section>
+</main>
+<script>
+const $ = selector => document.querySelector(selector)
+const periods = [
+  { sources: [684, 342, 228, 114], previous: 1200, pages: [580, 311, 186] },
+  { sources: [2480, 1550, 1240, 930], previous: 5900, pages: [2510, 1630, 840] }
+]
+const number = n => n.toLocaleString('en-US')
+const buttons = document.querySelectorAll('button')
+function show(i) {
+  buttons.forEach((button, j) => button.setAttribute('aria-pressed', i === j))
+  const { sources, previous, pages } = periods[i]
+  const total = sources.reduce((a, b) => a + b)
+  $('[data-example-result]').textContent = number(total)
+  $('#trend').textContent = '+' + Math.round(100 * (total / previous - 1)) +
+    '% vs. previous ' + buttons[i].textContent
+  $('figure').replaceChildren($('figcaption'))
+  sources.forEach((count, j) => {
+    const label = document.createElement('label')
+    const share = Math.round(100 * count / total)
+    label.innerHTML = `${['Search','Direct','Social','Referral'][j]}
+      <progress value="${count}" max="${total}"></progress><strong>${share}%</strong>`
+    $('figure').append(label)
+  })
+  $('ul').innerHTML = pages.map((count, j) =>
+    `<li class="q-row">${['Journal','Archive','About'][j]}<strong>${number(count)}</strong></li>`).join('')
+}
+buttons.forEach((button, i) => button.onclick = () => show(i))
+show(0)
+</script>
+</body>
+</html>

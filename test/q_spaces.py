@@ -35,6 +35,12 @@ def check(root):
         assert call('design',pattern='game',chapter='games')['chapter'][0]=='Play'
         assert 'palette' not in call('design',style='custom')
         assert 'Liquid Glass' in call('design',pattern='calendar')['classes']
+        for pattern in ('tracker','settings','finance','dashboard','productivity'):
+            kit=call('design',pattern=pattern)
+            assert 'starter' in kit['index'] and len(kit['skills'])==4
+            sample=call('design',pattern=pattern,chapter='starter')['html']
+            assert 'data-example-action' in sample
+            assert 'Replace the sample' in call('publish',pattern=pattern,html=sample,title='Sample')['error']
         suggestion=w.space_links.suggest(w,'Create a subscription tracker','777')
         assert 'receipts' in suggestion['next_step']
         assert not w.space_links.suggest(w,'Create a subscription tracker','888')

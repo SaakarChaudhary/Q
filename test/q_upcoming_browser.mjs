@@ -3,13 +3,13 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { generateKeyPairSync, sign } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const { chromium } = createRequire(import.meta.url)('playwright');
+const chromium = createRequire(import.meta.url)('playwright')[process.env.Q_ENGINE||'chromium'];
 const origin = 'https://q.example.invalid';
 process.env.Q_PUBLIC_ORIGIN = origin;
 const { miniServer } = await import('../hermes/q-mini/server.mjs');
@@ -79,13 +79,17 @@ async function exercise(browser, width, mobile) {
   let server, page;
   try {
     const initial = worker(home,'seed');
+    const id='b'.repeat(32), title='Weekly project planning and expense tracker';
+    writeFileSync(join(profile,'spaces',id+'.json'),JSON.stringify({
+      id,title,expires:4102444800,html:'<main><header><h1>'+title+'</h1></header><button>Record</button></main>'
+    }));
     const reminder = Object.values(initial).find(r => r.title === 'Read report').id;
     server = miniServer({ bot,owner,key,appDir:join(profile,'spaces'),stateDir:join(profile,'space-state') });
     server.listen(0,'127.0.0.1');
     await once(server,'listening');
     const loopback = 'http://127.0.0.1:' + server.address().port;
     page = await browser.newPage({ viewport:{width,height:840}, isMobile:mobile, hasTouch:mobile,
-      timezoneId:'Asia/Kolkata', locale:'en-US', serviceWorkers:'block' });
+      timezoneId:'Asia/Kolkata', locale:'en-US' });
     page.setDefaultTimeout(8000);
     const errors = [];
     page.on('pageerror', error => errors.push(error.message));
@@ -93,6 +97,7 @@ async function exercise(browser, width, mobile) {
     await page.route('**/*', async route => {
       const req = route.request();
       const url = new URL(req.url());
+      if (url.origin === origin && url.protocol === 'blob:') return route.continue();
       if (url.origin !== origin || !url.pathname.startsWith('/q-app/')) return route.abort();
       const response = await fetch(loopback + url.pathname, {
         method:req.method(), headers:req.headers(), body:req.postDataBuffer() || undefined, redirect:'error'
@@ -106,7 +111,7 @@ async function exercise(browser, width, mobile) {
     const row = title => page.locator('.qr-row').filter({has:page.getByText(title,{exact:true})});
     const open = async () => {
       await button(page,'Open Reminders').click();
-      await page.getByRole('heading',{name:'Q Reminders'}).waitFor();
+      await page.getByRole('heading',{name:'Reminders',exact:true}).waitFor();
     };
     const denied = page.waitForResponse(r => r.url().endsWith('/session'));
     await page.goto(launch('888',width));
@@ -169,6 +174,28 @@ async function exercise(browser, width, mobile) {
     await page.getByText('No active reminders').waitFor();
     assert.equal(await row(fields.title).count(),0);
     await remindersOnly();
+    const bar = () => page.locator('header').evaluate(el => {
+      const title=el.querySelector('h1'), r=title.getBoundingClientRect(), style=getComputedStyle(title);
+      return [el.offsetHeight,style.fontSize,style.fontFamily,style.fontWeight,
+              Math.round(r.left+r.width/2),el.scrollWidth];
+    });
+    const native=await bar();
+    assert.equal(native[0],56);
+    assert.equal(native[1],'17px');
+    assert.equal(native[4],width/2);
+    assert.equal(native[5],width);
+    await page.locator('#more').click();
+    await button(page,title).click();
+    await page.frameLocator('iframe').getByText('Record').waitFor();
+    assert.equal(await page.frameLocator('iframe').locator('h1').isVisible(),false);
+    assert.deepEqual(await bar(),native);
+    await page.locator('#more').click();
+    await page.keyboard.press('Escape');
+    await page.locator('#space-menu').waitFor({state:'hidden'});
+    await page.locator('#more').click();
+    await button(page,'Reminders').click();
+    await page.getByText('No active reminders').waitFor();
+    assert.deepEqual(await bar(),native);
     const final = worker(home,'tick');
     for (const id of Object.keys(initial)) {
       if (id !== reminder) assert.deepEqual(final[id],initial[id]);
@@ -189,6 +216,7 @@ const browser = await chromium.launch({executablePath:process.env.Q_CHROMIUM});
 try {
   await exercise(browser,1280,false);
   await exercise(browser,390,true);
+  await exercise(browser,320,true);
 } finally {
   await browser.close();
 }

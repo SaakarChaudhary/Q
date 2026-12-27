@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Reading log</title>
+<style>
+[hidden]{display:none!important}
+.q-panel .q-list{padding-inline:0}
+svg{width:clamp(76px,21vw,116px);transform:rotate(-90deg)}
+#log{width:100%}
+</style>
+</head>
+<body>
+<main class="q-page q-stack">
+  <header class="q-row">
+    <h1>Reading log</h1>
+    <div class="q-toolbar"><button id="undo" disabled>Undo</button></div>
+  </header>
+  <section class="q-panel q-stack">
+    <div class="q-row">
+      <div>
+        <h2>Today</h2>
+        <p class="q-value" data-example-result aria-live="polite"></p>
+        <p class="q-muted" id="goal"></p>
+      </div>
+      <svg viewBox="0 0 100 100" aria-hidden="true" fill="none" stroke-width="9">
+        <circle cx="50" cy="50" r="44" stroke="var(--q-line)"/>
+        <circle id="ring" cx="50" cy="50" r="44" pathLength="100" stroke="currentColor" stroke-linecap="round"/>
+      </svg>
+    </div>
+    <button class="q-primary" id="log" data-example-action>Log 10 pages</button>
+  </section>
+  <section class="q-panel">
+    <h2>Today’s sessions</h2>
+    <ul class="q-list"></ul>
+    <section class="q-empty" hidden>No pages logged today.</section>
+  </section>
+  <dialog class="q-sheet" aria-labelledby="edit-title">
+    <form class="q-stack">
+      <h2 id="edit-title">Edit session</h2>
+      <label class="q-field">Pages read <input type="number" min="1" max="999" required></label>
+      <div class="q-row"><button type="button" id="remove">Delete</button>
+        <button type="button" id="cancel">Cancel</button><button>Save</button></div>
+    </form>
+  </dialog>
+</main>
+<script>
+const $ = selector => document.querySelector(selector)
+let sessions = [12, 8], editing
+const past = [], sheet = $('dialog')
+function render() {
+  const pages = sessions.reduce((sum, n) => sum + n, 0)
+  $('[data-example-result]').textContent = pages + (pages === 1 ? ' page' : ' pages')
+  $('#goal').textContent = pages >= 40 ? '40-page goal reached' : (40 - pages) + ' more to reach 40'
+  $('#ring').setAttribute('stroke-dasharray', Math.min(100, pages * 2.5) + ' 100')
+  $('#ring').style.visibility = pages ? 'visible' : 'hidden'
+  $('#undo').disabled = !past.length
+  $('.q-empty').hidden = !!sessions.length
+  $('ul').replaceChildren(...sessions.map((count, i) => {
+    const row = document.createElement('li')
+    row.className = 'q-row'
+    row.innerHTML = `<span>Session ${i + 1}</span><strong>${count} ${count === 1 ? 'page' : 'pages'}</strong>
+      <button aria-label="Edit session ${i + 1}">Edit</button>`
+    row.querySelector('button').onclick = () => {
+      editing = i
+      $('input').value = count
+      sheet.showModal()
+    }
+    return row
+  }).reverse())
+}
+function change(index, amount, ...values) {
+  past.push(sessions.slice())
+  sessions.splice(index, amount, ...values)
+  sheet.close()
+  render()
+  if (amount) {
+    const buttons = document.querySelectorAll('ul button')
+    const position = Math.max(0, sessions.length - 1 - index)
+    const target = buttons[position] || $('#undo')
+    target.focus()
+  }
+}
+$('#log').onclick = () => change(sessions.length, 0, 10)
+$('#undo').onclick = () => {
+  sessions = past.pop()
+  render()
+  if (!past.length) $('#log').focus()
+}
+$('#cancel').onclick = () => sheet.close()
+$('#remove').onclick = () => change(editing, 1)
+$('form').onsubmit = event => {
+  event.preventDefault()
+  change(editing, 1, $('input').valueAsNumber)
+}
+render()
+</script>
+</body>
+</html>

@@ -28,9 +28,9 @@ SCHEMA=dict(name='q_spaces',description=(
     "Owner-requested delete moves a single Space to Trash. Use id, title and version from list. Restore using deleted. "
     "Never infer deletion from an image, app content or ambiguous pronoun. Never remove Vault. "
     "For a bug or error screenshot call diagnose with the existing id and optional synthetic flow. Test current code before editing. "
-    "Use design first with pattern calendar, tracker, utility or game. Default style q unless the owner requests a distinct "
+    "Use design first with pattern calendar, tracker, utility, game, dashboard, settings, finance or productivity. Use the design skills and chapter=starter when available. Default style q unless the owner requests a distinct "
     "style for this Space, then choose custom. Call review on the draft and address issues before publish. "
-    "Only use the built-in .q-loader for loading, even with custom styling. Optional steps are exact button names in interaction order. Review uses disposable data only. Publish requires flow. For trackers, calendars or QState apps prove save and reopen. "
+    "Only use the built-in .q-loader for loading, even with custom styling. Optional steps are exact button names in interaction order. Review uses disposable data only. Publish requires flow. For trackers, calendars, finance, settings, productivity or QState apps prove save and reopen. "
     "list returns names, ids and versions. open with optional id sends the native Telegram launcher. "
     "publish a self-contained single HTML document with inline CSS and JS via html or a q_computer workspace/path. "
     "No internet, localStorage or Telegram API inside. Load user entries synchronously with window.QState.load() "
@@ -43,7 +43,7 @@ SCHEMA=dict(name='q_spaces',description=(
         'action':dict(type='string',enum=['reminders','delete','deleted','restore','diagnose','design','review','list','source','checkout','open','publish']),
         'style':dict(type='string',enum=['q','custom']),
         'chapter':dict(type='string',description='Optional chapter from the design guide index.'),
-        'pattern':dict(type='string',enum=['calendar','tracker','game','utility']),
+        'pattern':dict(type='string',enum=['calendar','tracker','game','utility','dashboard','settings','finance','productivity']),
         'flow':dict(FLOW['SCHEMA'],description=FLOW['HELP']),
         'steps':dict(type='array',maxItems=6,items=dict(type='string')),
         **{k:dict(type='string') for k in ('id','title','html','version','workspace','path')}}))
@@ -122,6 +122,10 @@ def dispatch(w,identity,a):
         details=design.reference(pattern,style)
         details['functional_test']=FLOW['HELP']
         details['index']={key:value[0] for key,value in design.CHAPTERS.items()}
+        if style=='q' and pattern in design.STARTERS:
+            details['index']['starter']='Working sample HTML with demo data'
+            if a.get('chapter')=='starter':
+                return dict(pattern=pattern,html=design.STARTERS[pattern],instructions='Adapt the layout, replace demo content, wire QState and test a fresh reopen.')
         if a.get('chapter'):
             details['chapter']=design.CHAPTERS[a['chapter']]
         return details
@@ -161,6 +165,8 @@ def dispatch(w,identity,a):
             raise ValueError('Choose a saved computer workspace.')
         html=base64.b64decode(json.loads(row[0])[a.get('path','index.html')],validate=True).decode()
     design.validate(pattern,style)
+    if action=='publish' and html.strip() in design.STARTERS.values():
+        raise ValueError('Replace the sample records and connect real data before publishing.')
     if style=='q':html=design.apply(html)
     report=check_page(w,html,a.get('steps',[]),style)
     if report['passed']:
@@ -168,7 +174,7 @@ def dispatch(w,identity,a):
             report['functional']=FLOW['check'](w,html,a.get('flow'),pattern)
         except ValueError as exc:
             report=dict(report,passed=False,functional=dict(passed=False,error=str(exc)))
-    if action=='review':return dict(report,style=style,pattern=pattern,checks=design.PATTERNS[pattern])
+    if action=='review':return dict(report,style=style,pattern=pattern,checks=design.PATTERNS[pattern],critique=design.SKILLS['design-critique'])
     if not report['passed']:
         return dict(published=False,error='Fix the failing test and review again. No changes were published.',review=report)
 

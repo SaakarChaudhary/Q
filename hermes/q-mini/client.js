@@ -17,7 +17,7 @@
     const insets = { safe_area_changed: {}, content_safe_area_changed: {} };
     const inset = n => Number.isFinite(n) ? Math.min(300, Math.max(0, n)) : 0;
     function receive(type, data) {
-      if (type === 'back_button_pressed' && selection) return spaces();
+      if (type === 'back_button_pressed' && selection) return menu.open ? menu.close() : spaces();
       if (!data || typeof data !== 'object') return;
       if (type === 'viewport_changed' && Number.isFinite(data.height) && data.height > 100) {
         style.setProperty('--viewport', data.height + 'px');
@@ -73,8 +73,23 @@
   }
 
   // Serialized into the opaque frame. Keep this function free of parent bindings.
-  function bootstrap(initial, host) {
+  function bootstrap(initial, host, title) {
     'use strict';
+    // Leave actionable, dynamic and game headings alone.
+    document.addEventListener('DOMContentLoaded', () => {
+      const heading = document.querySelector('header h1, main > h1');
+      if (heading && !heading.children.length && heading.textContent.trim().toLowerCase() === title.trim().toLowerCase()) {
+        const syncTitle = () => {
+          if (!heading.children.length && heading.textContent.trim().toLowerCase() === title.trim().toLowerCase()) {
+            heading.style.setProperty('display','none','important');
+          } else {
+            heading.style.removeProperty('display');
+          }
+        };
+        syncTitle();
+        new MutationObserver(syncTitle).observe(heading,{subtree:true,childList:true,characterData:true});
+      }
+    }, {once:true});
     for (const name of ['TelegramWebviewProxy', 'TelegramGameProxy', 'Telegram', 'external', 'webkit']) {
       try { Object.defineProperty(window, name, { value: undefined, configurable: false, writable: false }); }
       catch {
@@ -123,6 +138,22 @@
     parent.postMessage('q-state', host, [port2]);
   }
 
+  const menuStyle = `<style>/* BEGIN MENU TYPE */
+:root{--q-menu-family:-apple-system,BlinkMacSystemFont,"Segoe UI",system-ui,sans-serif;}
+:is(nav, [role=menu], [role=menubar], [role=toolbar], .q-toolbar, .q-segments, dialog),
+:is(nav, [role=menu], [role=menubar], [role=toolbar], .q-toolbar, .q-segments, dialog) :is(button, a, select, [role=menuitem]) {
+  font-family:var(--q-menu-family)!important;
+  font-size:1rem!important;
+  line-height:1.3!important;
+  letter-spacing:normal!important;
+}
+:is(nav, [role=menu], [role=menubar], [role=toolbar], .q-toolbar, .q-segments, dialog) :is(button, [role=menuitem]) {
+  min-height:44px;
+  font-weight:500;
+}
+[role=menu] {padding:6px;border-radius:22px}
+[role=menuitem]{padding:10px 12px;border-radius:12px}
+/* END MENU TYPE */</style>`;
   let loaderStyle;
   function render(view, app) {
     const frame = document.createElement('iframe');
@@ -142,9 +173,9 @@
     }
     const source = '<!doctype html><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="' + csp +
       '"><meta name="referrer" content="no-referrer"><script>(' + bootstrap.toString() +
-      ')(' + initial + ',' + JSON.stringify(location.origin) + ')</script>';
+      ')(' + initial + ',' + JSON.stringify(location.origin) + ',' + JSON.stringify(app.title).replaceAll('<','\\u003c') + ')</script>';
 
-    const local = URL.createObjectURL(new Blob([source, app.html, loaderStyle || ''],{type:'text/html;charset=utf-8'}));
+    const local = URL.createObjectURL(new Blob([source, app.html, menuStyle, loaderStyle || ''],{type:'text/html;charset=utf-8'}));
     frame.src = local;
     const timer = setTimeout(() => {
       if (selection === view && !port && !status.textContent) {
@@ -250,7 +281,41 @@
 
   function spaces() { return show('spaces'); }
 
+  const menu = $('#space-menu');
+  menu.onclick = event => {
+    if (event.target !== menu) return;
+    const box = menu.getBoundingClientRect();
+    if (event.clientX < box.left || event.clientX > box.right ||
+        event.clientY < box.top || event.clientY > box.bottom) menu.close();
+  };
+  $('#reload-space').onclick = () => show(selection.id);
+  $('#more').onclick = async () => {
+    const view = selection;
+    const choices = $('#switch-list');
+    const caption = $('#switch-label');
+    choices.replaceChildren();
+    caption.textContent = 'Loading Spaces…';
+    menu.showModal();
+    try {
+      const apps = await request('library');
+      if (!menu.open || selection !== view) return;
+      for (const app of apps) {
+        if (app.id === view.id) continue;
+        const option = document.createElement('button');
+        option.type = 'button';
+        option.textContent = app.title;
+        option.dir = 'auto';
+        option.onclick = () => show(app.id);
+        choices.append(option);
+      }
+      caption.textContent = choices.childElementCount ? 'Switch Space' : 'No other Spaces';
+    } catch {
+      if (selection === view) caption.textContent = 'Couldn’t load Spaces. Reopen to retry.';
+    }
+  };
+
   async function show(id) {
+    menu.close();
     selection?.close?.();
     const library = id === 'spaces';
     const view = selection = { id };

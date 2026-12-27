@@ -22,7 +22,7 @@ def git(*args):
 def validate(name, data):
     path = Path(name)
     if (path.is_absolute() or ".." in path.parts or path.parts[0] not in
-            {"hermes", "deploy", "test", "docs", "examples", "README.md", "THIRD_PARTY.md",
+            {"design-system", "hermes", "deploy", "test", "docs", "examples", "README.md", "THIRD_PARTY.md",
              "SECURITY.md", "CONTRIBUTING.md", "requirements.txt", "requirements-browser.txt",
              ".gitignore", ".gitattributes", ".github", "LICENSE"} or
             any(part.startswith((".env", ".q-host", ".q-production")) or
@@ -47,7 +47,7 @@ def publish(push):
         def stage(*args):
             return subprocess.check_output(["git",*args],cwd=ROOT,env=env,text=True).strip()
         stage("read-tree","HEAD")
-        stage("add","-u","--","hermes","test","deploy","docs","examples","README.md")
+        stage("add","-u","--","design-system","hermes","test","deploy","docs","examples","README.md")
         tree=stage("write-tree")
         root=Path(tmp)/"release"
         root.mkdir()
@@ -56,6 +56,7 @@ def publish(push):
         for path in root.rglob("*"):
             if path.is_symlink():raise SystemExit("Symlink in release")
             if path.is_file():validate(str(path.relative_to(root)),path.read_bytes())
+        subprocess.run([sys.executable,"-B","design-system/build.py","--check"],cwd=root,check=True)
         for script in ("test/q_runtime_install.py","test/q_vm_jobs.py","test/q_brain_project.py",
                        "test/q_brain_capture.py","test/q_brain_notes.py","test/q_brain_vectors.py",
                        "test/q_brain_live.py","test/q_brain_control.py","test/q_brain_eval.py","test/q_document_events.py",

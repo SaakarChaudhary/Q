@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Weekly spending</title>
+<style>
+[hidden]{display:none!important}
+.q-panel .q-list{padding-inline:0}
+li span{flex:1}
+</style>
+</head>
+<body>
+<main class="q-page q-stack">
+  <header class="q-row">
+    <h1>This week</h1>
+    <div class="q-toolbar"><button id="undo" disabled>Undo</button><button id="custom">Add expense</button></div>
+  </header>
+  <section class="q-panel q-stack">
+    <div><h2>Available to spend</h2>
+      <p class="q-value" data-example-result aria-live="polite"></p>
+    </div>
+    <figure class="q-chart">
+      <progress max="25000" aria-label="Weekly budget used"></progress>
+      <figcaption class="q-muted"></figcaption>
+    </figure>
+    <button class="q-primary" data-example-action>Log coffee · $4.50</button>
+  </section>
+  <section class="q-panel">
+    <h2>Expenses</h2>
+    <ul class="q-list"></ul>
+  </section>
+  <dialog class="q-sheet" aria-labelledby="title">
+    <form class="q-stack">
+      <h2 id="title">Add expense</h2>
+      <label class="q-field">Description<input required pattern=".*\S.*" maxlength="60" autofocus></label>
+      <label class="q-field">Amount in USD<input type="number" min="0.01" max="99999" step="0.01" inputmode="decimal" required></label>
+      <div class="q-row"><button type="button">Cancel</button><button>Record expense</button></div>
+    </form>
+  </dialog>
+</main>
+<script>
+const $ = selector => document.querySelector(selector)
+const expenses = [['Lunch', 1650], ['Train pass', 3200], ['Groceries', 6275]]
+const initial = expenses.length, sheet = $('dialog'), bar = $('progress')
+const money = cents => (cents < 0 ? '−$' : '$') + (Math.abs(cents) / 100).toFixed(2)
+function render() {
+  const spent = expenses.reduce((sum, [, cents]) => sum + cents, 0)
+  bar.value = spent
+  $('[data-example-result]').textContent = money(bar.max - spent)
+  $('figcaption').textContent = money(spent) + ' spent of ' + money(bar.max) +
+    (spent > bar.max ? ' · Over budget' : '')
+  $('#undo').disabled = expenses.length === initial
+  $('ul').replaceChildren(...expenses.map(([name, cents]) => {
+    const row = document.createElement('li')
+    row.className = 'q-row'
+    row.append(document.createElement('span'), document.createElement('strong'))
+    row.firstChild.textContent = name
+    row.lastChild.textContent = money(cents)
+    return row
+  }))
+}
+function add(name, cents) {
+  expenses.unshift([name, cents])
+  render()
+}
+$('.q-primary').onclick = () => add('Coffee', 450)
+$('#undo').onclick = () => {
+  expenses.shift()
+  render()
+  if ($('#undo').disabled) $('.q-primary').focus()
+}
+$('#custom').onclick = () => sheet.showModal()
+$('dialog button').onclick = () => sheet.close()
+$('form').onsubmit = event => {
+  event.preventDefault()
+  add($('input').value.trim(), Math.round($('[type=number]').valueAsNumber * 100))
+  event.target.reset()
+  sheet.close()
+}
+render()
+</script>
+</body>
+</html>

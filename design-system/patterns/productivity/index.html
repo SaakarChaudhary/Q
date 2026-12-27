@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Launch checklist</title>
+<style>
+[hidden]{display:none!important}
+.q-panel .q-list{padding-inline:0}
+progress{width:100%;height:8px;accent-color:currentColor}
+input{width:100%}
+li span{flex:1}
+li button{min-width:76px}
+li.done span{text-decoration:line-through;color:var(--q-muted)}
+</style>
+</head>
+<body>
+<main class="q-page q-stack">
+  <header class="q-row">
+    <h1>Launch checklist</h1>
+    <div class="q-toolbar"><button id="new">New task</button></div>
+  </header>
+  <section class="q-panel q-stack">
+    <div><h2>Tasks remaining</h2>
+      <p class="q-value" data-example-result aria-live="polite"></p>
+    </div>
+    <progress aria-label="Tasks completed"></progress>
+    <button class="q-primary" data-example-action>Complete next task</button>
+  </section>
+  <input class="q-search" type="search" aria-label="Search tasks" placeholder="Search tasks">
+  <section class="q-panel">
+    <ul class="q-list"></ul>
+    <section class="q-empty" hidden>No matching tasks. Try another search.</section>
+  </section>
+  <dialog class="q-sheet" aria-labelledby="title">
+    <form class="q-stack">
+      <h2 id="title">New task</h2>
+      <label class="q-field">Task name<input required maxlength="100" pattern=".*\S.*" autofocus></label>
+      <div class="q-row"><button type="button">Cancel</button><button>Add task</button></div>
+    </form>
+  </dialog>
+</main>
+<script>
+const $ = selector => document.querySelector(selector)
+const search = $('.q-search'), next = $('.q-primary'), sheet = $('dialog')
+function add(name, done = false) {
+  const row = document.createElement('li')
+  row.className = 'q-row'
+  row.innerHTML = '<span></span><button></button>'
+  row.firstChild.textContent = name
+  row.classList.toggle('done', done)
+  row.lastChild.onclick = () => {
+    row.classList.toggle('done')
+    render()
+  }
+  $('ul').append(row)
+}
+function render() {
+  const rows = [...$('ul').children]
+  const remaining = rows.filter(row => !row.classList.contains('done')).length
+  $('[data-example-result]').textContent = remaining + ' of ' + rows.length
+  $('progress').max = rows.length
+  $('progress').value = rows.length - remaining
+  rows.forEach(row => {
+    const name = row.firstChild.textContent
+    row.hidden = !name.toLowerCase().includes(search.value.trim().toLowerCase())
+    const action = row.classList.contains('done') ? 'Reopen' : 'Done'
+    row.lastChild.textContent = action
+    row.lastChild.setAttribute('aria-label', action + ' · ' + name)
+  })
+  $('.q-empty').hidden = !!$('li:not([hidden])')
+  next.disabled = !$('li:not([hidden],.done)')
+  next.textContent = !remaining ? 'All tasks complete' : next.disabled ? 'No open matches' : 'Complete next task'
+}
+next.onclick = () => {
+  const button = $('li:not([hidden],.done) button')
+  button.click()
+  if (next.disabled) button.focus()
+}
+search.oninput = render
+$('#new').onclick = () => sheet.showModal()
+$('dialog button').onclick = () => sheet.close()
+$('form').onsubmit = event => {
+  event.preventDefault()
+  add($('dialog input').value.trim())
+  search.value = ''
+  event.target.reset()
+  sheet.close()
+  render()
+  $('li:last-child button').focus()
+}
+add('Proofread release notes')
+add('Check mobile layout')
+add('Schedule announcement')
+add('Export screenshots', true)
+render()
+</script>
+</body>
+</html>

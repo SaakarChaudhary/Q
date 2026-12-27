@@ -18,6 +18,7 @@ jobs:
           .venv/bin/python -m pip install -r requirements.txt
       - name: Exercise the goal lifecycle, approvals and portable installation
         run: |
+          .venv/bin/python -B design-system/build.py --check
           .venv/bin/python -B examples/demo.py
           .venv/bin/python -B deploy/q_portable.py --check
           .venv/bin/python -B test/jarvis_work_audit.py

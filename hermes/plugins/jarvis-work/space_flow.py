@@ -36,7 +36,7 @@ def runtime(root):
 def check(w,html,flow,pattern):
     if not isinstance(flow,list) or not 2<=len(flow)<=30:
         raise ValueError(HELP)
-    persistent=pattern in ('calendar','tracker') or bool(re.search(r'\bQState\b|\.save\s*\(',html))
+    persistent=pattern in ('calendar','tracker','settings','finance','productivity') or bool(re.search(r'\bQState\b|\.save\s*\(',html))
     acted=observed=reopened=restored=False
     for step in flow:
         if not isinstance(step,dict) or step.get('op') not in SCHEMA['items']['properties']['op']['enum']:

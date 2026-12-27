@@ -1,0 +1,7 @@
+button,input,select,textarea {font:inherit;color:inherit;max-width:100%}
+  button,input:not([type=checkbox],[type=radio],[type=range]),select,textarea {
+    min-height:var(--q-hit);border-radius:12px;background:var(--q-surface);border:1px solid var(--q-line);padding:9px 14px}
+
+.q-field{display:grid;gap:6px;min-width:0;font-weight:500}
+.q-field :is(input,select,textarea){font-weight:400;min-width:0;width:100%}
+.q-field [aria-invalid=true]{outline:2px solid currentColor}

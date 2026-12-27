@@ -1,0 +1,5 @@
+dialog {max-height:90dvh;width:min(94vw,460px);overflow:auto;padding:24px}
+  dialog::backdrop {background:#0005}
+
+dialog.q-sheet{margin:auto;overscroll-behavior:contain}
+@media(max-width:540px){dialog.q-sheet{margin:auto auto 0;border-radius:24px 24px 0 0;width:100%;max-width:100%;padding:20px 20px calc(20px + env(safe-area-inset-bottom))}}

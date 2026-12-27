@@ -1,0 +1,4 @@
+.q-list{margin:0;padding:0 var(--q-gap);background:var(--q-surface);border-radius:var(--q-radius);list-style:none}
+.q-list>li{display:flex;align-items:center;justify-content:space-between;gap:12px;min-height:52px;padding-block:8px;overflow-wrap:anywhere}
+.q-list>li+li{border-block-start:1px solid var(--q-line)}
+.q-list>li>*{min-width:0}

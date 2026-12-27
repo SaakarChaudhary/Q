@@ -1,0 +1,12 @@
+:root {color-scheme:dark;background:var(--q-ground);color:var(--q-ink);
+    --q-family:-apple-system,BlinkMacSystemFont,"Segoe UI",system-ui,sans-serif;
+    font:16px/1.45 var(--q-family);
+    font-variant-numeric:tabular-nums;-webkit-text-size-adjust:100%}
+  *,*::before,*::after {box-sizing:border-box}
+  body,h1,h2,h3,p {margin:0}
+  h1 {font-size:clamp(26px,5vw,34px);font-weight:650;letter-spacing:-.035em;line-height:1.12}
+  h2 {font-size:20px;letter-spacing:-.02em;line-height:1.25}
+  img,video,canvas {max-width:100%}
+  .q-muted {color:var(--q-muted);font-size:14px}
+  .q-value {font-weight:650;letter-spacing:-.04em;font-size:clamp(32px,8vw,52px);line-height:1.15;overflow-wrap:anywhere}
+  .q-danger {color:var(--q-danger)}

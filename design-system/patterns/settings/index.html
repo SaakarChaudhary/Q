@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Focus settings</title>
+<style>
+[hidden]{display:none!important}
+.q-panel .q-list{padding-inline:0}
+[aria-pressed=true]{background:var(--q-accent);color:var(--q-onaccent)}
+li button{min-width:72px}
+</style>
+</head>
+<body>
+<main class="q-page q-stack">
+  <header class="q-row">
+    <h1>Focus settings</h1>
+    <div class="q-toolbar"><button id="reset">Reset</button></div>
+  </header>
+  <section class="q-panel q-stack">
+    <div><h2>Work session</h2>
+      <p class="q-value" data-example-result aria-live="polite"></p>
+      <p class="q-muted" id="summary"></p>
+    </div>
+    <button class="q-primary" data-example-action></button>
+  </section>
+  <section class="q-panel q-stack">
+    <label class="q-field"><strong>Break length</strong>
+      <select><option>5 minutes</option><option>10 minutes</option><option>15 minutes</option></select>
+    </label>
+    <ul class="q-list">
+      <li class="q-row"><span id="auto">Start breaks automatically</span><button aria-labelledby="auto" aria-pressed="true">On</button></li>
+      <li class="q-row"><span id="quiet">Silence reminders</span><button aria-labelledby="quiet" aria-pressed="false">Off</button></li>
+    </ul>
+  </section>
+</main>
+<script>
+const $ = selector => document.querySelector(selector)
+const preset = $('.q-primary'), toggles = document.querySelectorAll('li button')
+let minutes = 25
+function render() {
+  $('[data-example-result]').textContent = minutes + ' min'
+  preset.textContent = minutes === 25 ? 'Switch to 50 minutes' : 'Switch to 25 minutes'
+  const enabled = button => button.getAttribute('aria-pressed') === 'true'
+  toggles.forEach(button => button.textContent = enabled(button) ? 'On' : 'Off')
+  $('#summary').textContent = (enabled(toggles[0]) ? 'Automatic' : 'Manual') +
+    ' break · ' + $('select').value + (enabled(toggles[1]) ? ' · Quiet' : ' · Reminders on')
+}
+preset.onclick = () => {
+  minutes = minutes === 25 ? 50 : 25
+  render()
+}
+$('select').onchange = render
+toggles.forEach(button => button.onclick = () => {
+  button.setAttribute('aria-pressed', button.getAttribute('aria-pressed') !== 'true')
+  render()
+})
+$('#reset').onclick = () => {
+  minutes = 25
+  $('select').selectedIndex = 0
+  toggles.forEach((button, i) => button.setAttribute('aria-pressed', i === 0))
+  render()
+}
+render()
+</script>
+</body>
+</html>

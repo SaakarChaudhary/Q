@@ -41,8 +41,6 @@
     let snapshot;
     let lastRender;
     const root = node('div', 'qr-view');
-    const heading = node('h1', 'qr-heading');
-    heading.append(node('span', 'qr-mark', 'Q'), ' Reminders');
     const filters = node('div', 'qr-filters');
     filters.setAttribute('role', 'group');
     filters.setAttribute('aria-label', 'Filter reminders');
@@ -71,7 +69,7 @@
     feedback.setAttribute('role','status');
     const dialog = node('dialog','qr-dialog');
     let queued;
-    root.append(heading, feedback, dialog,
+    root.append(feedback, dialog,
       filters, loader, notice, content, sync);
     host.classList.add('qr-host');
     host.append(root);

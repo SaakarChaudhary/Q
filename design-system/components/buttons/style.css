@@ -1,0 +1,8 @@
+button {font-weight:600;cursor:pointer;touch-action:manipulation;transition:opacity .14s ease}
+  button:disabled {opacity:.5;cursor:default}
+  button:active:not(:disabled) {opacity:.72}
+  :focus-visible {outline:2px solid var(--q-accent);outline-offset:3px}
+  .q-primary {color:var(--q-onaccent);background:var(--q-accent);border:0}
+
+button{min-width:var(--q-hit);transition:opacity 100ms,transform .25s ease;transition-timing-function:var(--q-spring,ease)}
+button:enabled:active{transform:scale(.98)}
