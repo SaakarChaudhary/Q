@@ -41,16 +41,37 @@ class Brain:
         return list(dict.fromkeys(r['slug'] for r in rows if r.get('source_id')=='default'))
 
 
-def serve():
+def serve(index=Path('/index'),ipc=Path('/ipc'),hybrid=False):
     os.umask(0o077)
-    raw=Path('/index/manifest.json').read_bytes()
+    raw=(index/'manifest.json').read_bytes()
     digest=hashlib.sha256(raw).hexdigest()
     records=json.loads(raw)
-    if len({x['project'] for x in records.values()})!=1:raise ValueError('One project per index')
+    if not hybrid and len({x['project'] for x in records.values()})!=1:raise ValueError('One project per index')
     brain=Brain()
     signal.alarm(45)
     brain.find('readiness')
     signal.alarm(0)
+
+    if hybrid:
+        import q_brain_vectors
+        import numpy as np
+        keys=list(records)
+        matrix=np.array(q_brain_vectors.encode([records[k]['text'] for k in keys]),dtype=np.float32)
+        memberships=[set(re.findall(r'[\w-]{2,48}',records[k]['text'].casefold())) for k in keys]
+
+    def rank(project,terms,hits):
+        query=np.array(q_brain_vectors.encode([' '.join(terms)])[0],dtype=np.float32)
+        scores={}
+        for i,sim in enumerate(matrix @ query):
+            k=keys[i]
+            r=records[k]
+            if r['project']!=project or (r['expires'] and r['expires']<=time.time()):continue
+            overlap=len(memberships[i].intersection(terms))/len(terms)
+            if sim<.42 and overlap<.5:continue
+            scores[k]=float(sim)+.32*overlap+.15*(k in hits)+.04*(r.get('kind')=='correction')
+        if not scores:return []
+        related=records[max(scores,key=scores.get)].get('related',{})
+        return sorted(scores,key=lambda k:scores[k]+.06*(k in related),reverse=True)
 
     class Request(socketserver.StreamRequestHandler):
         def handle(self):
@@ -65,12 +86,13 @@ def serve():
                 hits=brain.find(' '.join(terms))
                 active=[k for k in hits if k in records and
                         (records[k]['expires'] is None or records[k]['expires']>time.time())]
+                if hybrid:active=rank(data['project'],terms,hits)
                 self.wfile.write(json.dumps(active[:3]).encode()+b'\n')
             except (OSError,ValueError,KeyError,TypeError):
                 if brain.proc.poll() is not None:os._exit(1)
             finally:signal.alarm(0)
 
-    path=Path('/ipc/brain.sock')
+    path=ipc/'brain.sock'
     path.unlink(missing_ok=True)
     with socketserver.UnixStreamServer(str(path),Request) as server:
         print('Memory ready',len(records),flush=True)
