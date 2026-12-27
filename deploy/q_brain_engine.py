@@ -22,12 +22,17 @@ def build():
     info = json.loads(run('import /brain/pages --no-embed --workers 1 --json'))
     if info['errors'] or info['imported'] != len(json.loads(Path('manifest.json').read_bytes())):
         raise RuntimeError('incomplete import')
-    run('dream --phase backlinks --phase extract --phase embed --phase orphans --json')
+    dream = json.loads(run('dream --dir /brain/pages --phase backlinks --phase extract --phase embed --phase orphans --json'))
+    phases = {item['phase']:item['status'] for item in dream['phases']}
+    print(phases, flush=True)
+    if not all(phases.get(k)=='ok' for k in ('backlinks','extract','embed','orphans')):
+        raise RuntimeError('incomplete maintenance cycle')
     stats = json.loads(run('stats --json'))
     print(stats, flush=True)
     if (stats['page_count'] != info['imported'] or not stats['chunk_count']
             or stats['chunk_count'] != stats['embedded_count']):
         raise RuntimeError('incomplete index')
+    stats['dream'] = phases
     Path('ready.json').write_text(json.dumps(stats))
 
 

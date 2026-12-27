@@ -14,10 +14,21 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT/'deploy'))
 sys.path.insert(0,str(ROOT/'hermes/plugins/jarvis-work'))
 import q_brain_live as live
+import q_brain_engine as engine
 import project_memory as memory
 
 
 class Live(unittest.TestCase):
+    def test_skipped_maintenance_is_not_ready(self):
+        from types import SimpleNamespace
+        def invoke(cmd, **kwargs):
+            replies = {'import':dict(errors=0,imported=1),
+                       'dream':dict(phases=[dict(phase='backlinks',status='skipped')])}
+            return SimpleNamespace(stdout=json.dumps(replies.get(cmd[1],{})))
+        with patch.object(engine.subprocess,'run',side_effect=invoke), patch.object(Path,'read_bytes',return_value=b'{"one":1}'):
+            with self.assertRaisesRegex(RuntimeError,'incomplete maintenance'):
+                engine.build()
+
     def test_projection(self):
         with tempfile.TemporaryDirectory() as td:
             path = Path(td)/'work.db'

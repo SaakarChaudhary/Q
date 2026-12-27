@@ -171,7 +171,7 @@ def main(action):
         for gen in sorted(ROOT.glob('gen-*'),key=lambda d:d.stat().st_mtime,reverse=True):
             ready = gen/'ready.json'
             if (ready.is_file() and time.time()-ready.stat().st_mtime<86400
-                    and (gen/'manifest.json').read_bytes()==raw):
+                    and json.loads(ready.read_bytes()).get('dream') and (gen/'manifest.json').read_bytes()==raw):
                 break
         else:
             gen = prepare(rows,raw)
