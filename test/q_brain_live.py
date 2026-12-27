@@ -4,6 +4,7 @@ import hashlib
 import json
 from pathlib import Path
 import sqlite3
+from contextlib import closing
 import sys
 import tempfile
 import time
@@ -32,7 +33,7 @@ class Live(unittest.TestCase):
     def test_projection(self):
         with tempfile.TemporaryDirectory() as td:
             path = Path(td)/'work.db'
-            with sqlite3.connect(path) as db:
+            with closing(sqlite3.connect(path)) as db, db:
                 db.executescript("""
                 CREATE TABLE work(id,origin,worker,kind,cadence,chat);
                 CREATE TABLE results(task,slot,revision,created);

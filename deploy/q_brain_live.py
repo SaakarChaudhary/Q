@@ -9,6 +9,7 @@ import re
 import shutil
 import socket
 import sqlite3
+from contextlib import closing
 import subprocess
 import sys
 import time
@@ -25,7 +26,7 @@ TOPICS = set('spaces space memory deployment release search website workflow des
 
 def outcomes(path, owner, now):
     # Only count validated work that has a corresponding persisted result.
-    with sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=2) as db:
+    with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=2)) as db:
         rows = db.execute("""SELECT (w.cadence IS NOT NULL AND w.cadence>0), count(*), max(r.created),
                  max(lower(v.report) LIKE '%source%' OR lower(v.report) LIKE '%url%'),
                  max(lower(v.report) LIKE '%time%' OR lower(v.report) LIKE '%date%'),
