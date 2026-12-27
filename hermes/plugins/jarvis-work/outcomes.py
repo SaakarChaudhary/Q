@@ -293,6 +293,10 @@ def check(w,row,result,judge):
 
 
 def hold(row,reason):
+    # A different occurrence's verdict is not a retry on this occurrence.
+    if row.get("cadence") and not row.get("expires"):
+        return dict(state="blocked",temporary=True,summary=reason,evidence="Outcome not confirmed.",
+                    signal="review",plan=dict(step="wait",reason=reason,notify=False),_gap=reason)
     decision_count=int(bool(row["details"]["outcome"]["prior_check"]))
     retry=decision_count<1 and (not row["expires"] or row["expires"]>time.time()+120)
     return dict(state="blocked",temporary=retry,summary=reason,evidence="Outcome not confirmed.",

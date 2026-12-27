@@ -189,3 +189,5 @@ If you’ve taught Q a useful routine or connected a tool you rely on, [send a p
 **MIT licensed** · Copyright © 2026 [SaakarChaudhary](https://github.com/SaakarChaudhary) · [License text](LICENSE)
 
 For optional project recall, the seven-day read-only trial and receipt reconciliation, see [Project memory](docs/GBrain.md).
+
+[Outcome plans and Upcoming](docs/OUTCOMES.md) covers monitored events, private reminders, review and reversible Space controls.

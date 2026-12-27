@@ -1,10 +1,12 @@
-"""Owner-only, one-way views. Generated HTML never receives the work ledger."""
+"""Owner-only, native views. Generated HTML never receives the work ledger."""
 import fcntl
 import hashlib
 from functools import lru_cache
 import stat
 import json
 import marshal
+import importlib.util
+from pathlib import Path
 import os
 import re
 import sqlite3
@@ -28,6 +30,15 @@ def atomic(folder,path,value):
         return signature(path.lstat())
 
 
+@lru_cache(maxsize=1)
+def _dashboard():
+    # Reminder commits also call sync through the minimal globals adapter.
+    spec=importlib.util.spec_from_file_location('upcoming',Path(__file__).with_name('upcoming.py'))
+    module=importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 def refresh(w,c):
     folder=w.home('q')/'spaces'
     global _last_snapshot
@@ -42,7 +53,7 @@ def refresh(w,c):
         owner=w.owner()
         cursor=c.cursor()
         cursor.row_factory=None
-        rows=cursor.execute("""SELECT r.id,r.title,coalesce(r.due,d.slot) due,
+        rows=cursor.execute("""SELECT r.id,r.revision,r.title,coalesce(r.due,d.slot) due,
             max(r.changed,coalesce(d.updated,0)) changed,
             CASE WHEN r.status='cancelled' THEN 'cancelled'
               WHEN d.status='accepted' THEN 'delivered'
@@ -50,13 +61,21 @@ def refresh(w,c):
               WHEN r.status='waiting' THEN 'waiting' ELSE 'queued' END status
             FROM work r LEFT JOIN deliveries d ON d.task=r.id AND d.revision=r.revision
              AND d.target=r.chat AND d.channel='telegram'
-            WHERE r.origin='q' AND r.chat=? AND r.kind='reminder'
+            WHERE r.origin='q' AND r.worker='q' AND r.chat=? AND r.kind='reminder'
             ORDER BY r.status='waiting' DESC, CASE WHEN r.status='waiting' THEN r.due END, changed DESC
             LIMIT 201""",(owner,)).fetchall()
         now=int(time.time())
         # Always query under flock, even within the same second. Skip decoding
         # the last file only if both the committed projection and file match.
-        digest=hashlib.sha256(marshal.dumps(rows,2)).digest()
+        dashboard=_dashboard()
+        try:
+            extra=dashboard.project(w,c,owner,now)
+            editable={r[0] for r in rows[:200] if r[-1]=='waiting' and dashboard.eligible(c,r[0],now)}
+        except (sqlite3.Error,ValueError,TypeError,KeyError,RecursionError):
+            # A partial migration must not freeze reminder delivery history.
+            extra=dict(work=[],workWarning=True,ownerHash=hashlib.sha256(owner.encode()).hexdigest())
+            editable=set()
+        digest=hashlib.sha256(marshal.dumps((rows,extra,sorted(editable)),2)).digest()
         try:stamp=signature(out.lstat())
         except FileNotFoundError:stamp=None
         last=_last_snapshot
@@ -64,15 +83,17 @@ def refresh(w,c):
         if known and last[2]==digest and 0<=now-last[3]<90:return
         names=[col[0] for col in cursor.description]
         items=[dict(zip(names,row)) for row in rows[:200]]
+        for item in items:
+            item['actions']=['edit','cancel'] if item['id'] in editable else []
         truncated=len(rows)>200
         try:
             if stamp and not known and not out.is_symlink():
                 prev=json.loads(out.read_text())
-                if prev.get('items')==items and prev.get('truncated')==truncated and 0<=now-prev['asOf']<90:
+                if all(prev.get(k)==v for k,v in extra.items()) and prev.get('items')==items and prev.get('truncated')==truncated and 0<=now-prev['asOf']<90:
                     _last_snapshot=(out,stamp,digest,prev['asOf'])
                     return
         except (OSError,ValueError,KeyError,AttributeError,TypeError):pass
-        stamp=atomic(folder,out,dict(items=items,asOf=now,truncated=truncated))
+        stamp=atomic(folder,out,dict(items=items,asOf=now,truncated=truncated,**extra))
         _last_snapshot=(out,stamp,digest,now)
 
 
@@ -102,7 +123,7 @@ def sync(w,c,*,requested=False):
                     raise ValueError('A custom Reminders Space already exists. Rename it to use the linked view.')
                 atomic(folder,target,dict(id=REMINDERS,title='Reminders',version='native-reminders-v1',pattern='tracker',
                     style='q',html='',updated=int(time.time()),expires=4102444800,
-                    purpose='Show reminders from Q chat and their Telegram delivery status.'))
+                    purpose='Upcoming reminders, monitors, routines and work needing attention.'))
         finally:c.commit()
     refresh(w,c)
     return json.loads(target.read_text()) if requested else None

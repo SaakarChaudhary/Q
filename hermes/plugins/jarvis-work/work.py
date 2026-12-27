@@ -32,6 +32,7 @@ def _load_component(name):
     spec.loader.exec_module(mod)
     return mod
 
+authoring=component("authoring")
 adaptive=component("adaptive")
 cron_guard=component("cron_guard")
 voice=component("voice")
@@ -372,6 +373,7 @@ def _init_schema(con):
     shortlist.schema(con)
     campaign.schema(con)
     discovery.schema(con)
+    con.executescript(authoring.SCHEMA)
     planner.schema(con)
     outcomes.schema(con)
     resume.schema(con)
@@ -431,13 +433,17 @@ def create(origin, args, chat=None, anchor=None, *, selection=None):
     mode=args.get("mode","change")
     if (expires and expires<=max(due,now)) or cadence<0 or (cadence and not ongoing and (not expires or expires<=max(now,due))) or mode not in ("change","each"):
         raise ValueError("Use a positive interval, stop condition and expiry beyond the first check")
+    plan=authoring.compile_plan(globals_adapter(),args,title,goal,cadence,now)
+    if plan['windows']:
+        due=authoring.slot(plan,due-1)
+        if expires and due>=expires:raise ValueError("No permitted check before expiry.")
     with db() as c:
         previous=c.execute("SELECT * FROM work WHERE origin=? AND source=? AND worker=? AND kind=?",
                            (origin,source,worker,kind)).fetchone()
         # Store declared timing separately from the current wake or retry time.
         scheduled=due if args.get("at") else None
         automatic=not args.get("expires") and expires is not None
-        scope=key({k:args[k] for k in ("allow_proposals","steps","routes","criteria","format","expected_rows",
+        scope=key({k:args[k] for k in (*authoring.FIELDS,"allow_proposals","steps","routes","criteria","format","expected_rows",
                   "review","parallel","family","links","target","unit","metric") if args.get(k) is not None})
         if not previous and not source.startswith("mobile:") and not selection:
             for candidate in c.execute("""SELECT w.*,p.automatic_deadline,p.scheduled_at,p.scope AS request_scope
@@ -451,7 +457,8 @@ def create(origin, args, chat=None, anchor=None, *, selection=None):
                     previous=candidate
                     break
         if previous:
-            return dict(view(previous),duplicate=True,dispatch=previous["status"],found=True)
+            return dict(view(previous),duplicate=True,dispatch=previous["status"],found=True,
+                        plan=authoring.describe(c,previous['id']))
         task=uuid.uuid4().hex
         c.execute("""INSERT INTO work(id,origin,source,worker,kind,goal,title,due,cadence,mode,stop,expires,chat,anchor,changed)
             VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
@@ -474,13 +481,28 @@ def create(origin, args, chat=None, anchor=None, *, selection=None):
             if profile_id and c.execute("SELECT 1 FROM job_profiles WHERE id=? AND active=1",(profile_id,)).fetchone():
                 c.execute("INSERT INTO job_runs VALUES(?,?,1,?)",(task,profile_id,"listed:"+task))
             shortlist.enqueue(c,globals_adapter(),{"id":task},goals.candidates(globals_adapter(),{"items":items}))
-        return dict(view(c.execute("SELECT * FROM work WHERE id=?",(task,)).fetchone()),found=True,dispatch="queued",duplicate=False)
+        current=c.execute("SELECT * FROM work WHERE id=?",(task,)).fetchone()
+        report=authoring.attach(c,current,plan,now)
+        actual=c.execute("SELECT * FROM work WHERE id=?",(task,)).fetchone()
+        return dict(view(actual),found=True,dispatch="queued" if actual['status']=='waiting' else 'approval',
+                    duplicate=False,plan=report,**({'show_exactly':report['show_exactly']} if 'show_exactly' in report else {}))
 
 
 def manage(origin,chat,anchor,a):
     action=a["action"]
     if action=="create":
         return create(origin,a,chat,anchor)
+    if action in ('pause','resume_watch','edit_reminder'):
+        if origin!='q' or chat!=owner():raise ValueError('Owner only')
+        op={'pause':'pause','resume_watch':'resume','edit_reminder':'edit'}[action]
+        fields={}
+        if op=='edit':
+            with db() as c:
+                if not c.execute("SELECT 1 FROM work WHERE id=? AND kind='reminder' AND chat=?",(a['id'],chat)).fetchone():
+                    raise ValueError('Choose an existing reminder.')
+            if 'at' in a:fields['due']=timestamp(a['at'])
+            if 'title' in a:fields['title']=a['title']
+        return authoring.control(globals_adapter(),a['id'],a['revision'],op,**fields)
     now=int(time.time())
     with db(readonly=action in ("overview","timeline","list","goal_status","get")) as c:
         if action=="overview":
@@ -498,7 +520,7 @@ def manage(origin,chat,anchor,a):
             return continuity.goal(c,row)
         if action=="get":
             receipts=[dict(r) for r in c.execute("SELECT slot,channel,status,receipt FROM deliveries WHERE task=? ORDER BY slot DESC LIMIT 8",(task,))]
-            return dict(view(row),goal_state=continuity.goal(c,row),timeline=continuity.timeline(c,chat,task),replies=continuity.followup_history(c,task),goal=row["goal"],deliveries=receipts,context=coord.detail(c,task),outcome=outcomes.context(c,row),planning=planner.details(c,row),quantity=goals.context(c,task))
+            return dict(view(row),plan=authoring.describe(c,task),goal_state=continuity.goal(c,row),timeline=continuity.timeline(c,chat,task),replies=continuity.followup_history(c,task),goal=row["goal"],deliveries=receipts,context=coord.detail(c,task),outcome=outcomes.context(c,row),planning=planner.details(c,row),quantity=goals.context(c,task))
         if a.get("revision")!=row["revision"]:
             raise ValueError("Task changed. Read it again before editing.")
         if row["kind"]!="watch":
@@ -533,7 +555,7 @@ def manage(origin,chat,anchor,a):
                 checks=[clean(x,360) for x in criteria]
                 if not c.execute("UPDATE contracts SET criteria=? WHERE task=?",(json.dumps(checks),task)).rowcount:
                     raise ValueError("Missing verification contract")
-            if not set(a).intersection({"minutes","expires","at","mode","instructions","stop","target","routes","criteria"}):
+            if not set(a).intersection({*authoring.FIELDS,"minutes","expires","at","mode","instructions","stop","target","routes","criteria"}):
                 return dict(view(row),unchanged=True)
             cadence=int(a.get("minutes",row["cadence"]))
             expires=timestamp(a["expires"]) if a.get("expires") else row["expires"]
@@ -572,6 +594,20 @@ def manage(origin,chat,anchor,a):
                     due=now
             if "routes" in a and any(SECRET.search(str(x)) for x in a.get("criteria",[])):
                 raise ValueError("Keep secrets out of task checks.")
+            prior=authoring.load(c,task,row['revision'])
+            if prior and goal!=row['goal']:
+                prior=dict(prior,objective=goal,trigger=goal)
+            if prior and prior['effect']=='reminder' and 'instructions' in a and 'trigger' not in a:
+                raise ValueError("Include the revised observation trigger to change this event watch.")
+            if prior and prior['windows'] and 'minutes' in a and 'windows' not in a:
+                raise ValueError("Edit the full windows, not only minutes.")
+            saved=outcomes.contract(c,task)
+            proposed={**saved,**a,'mode':mode,'until_stopped':bool(ongoing and not expires)}
+            if g:proposed['target']=g['target']
+            plan=authoring.compile_plan(globals_adapter(),proposed,row['title'],goal,cadence,now,prior)
+            if plan['windows']:
+                due=authoring.slot(plan,due-1)
+                if expires and due>=expires:raise ValueError('No permitted check before expiry.')
             execution.revise(c,task,a)
             keep=cadence>=row["cadence"] and "at" not in a and goal==row["goal"] and expires==row["expires"] and stop==row["stop"] and mode==row["mode"]
             c.execute("""UPDATE work SET goal=?,cadence=?,stop=?,mode=?,expires=?,due=?,revision=revision+1,
@@ -582,7 +618,19 @@ def manage(origin,chat,anchor,a):
         c.execute("DELETE FROM previews WHERE task=?",(task,))
         coord.revise(c,task,"correct" if action=="edit" and goal!=row["goal"] else action)
         c.execute("UPDATE deliveries SET status='cancelled' WHERE task=? AND status='queued'",(task,))
-        return view(c.execute("SELECT * FROM work WHERE id=?",(task,)).fetchone())
+        updated=c.execute("SELECT * FROM work WHERE id=?",(task,)).fetchone()
+        if action=='edit':
+            if row['status']=='paused' and plan['effect']!='reminder':
+                c.execute("UPDATE work SET status='paused' WHERE id=?",(task,))
+            report=authoring.attach(c,updated,plan,now)
+            if row['status']=='paused' and plan['effect']!='reminder':
+                c.execute("UPDATE outcome_plans SET health='paused' WHERE task=?",(task,))
+                report['health']='paused'
+            updated=c.execute("SELECT * FROM work WHERE id=?",(task,)).fetchone()
+            return dict(view(updated),plan=report,**({'show_exactly':report['show_exactly']} if 'show_exactly' in report else {}))
+        c.execute('DELETE FROM outcome_grants WHERE task=?',(task,))
+        return view(updated)
+
 
 def claim(task):
     now=int(time.time())
@@ -593,12 +641,23 @@ def claim(task):
         if c.execute("""SELECT 1 FROM work w JOIN plans p ON p.task=w.id WHERE p.parent=?
                          AND w.status IN ('running','waiting')""",(task,)).fetchone():
             return
+        plan=authoring.load(c,task,row['revision'])
+        if plan and plan.get('effect')=='reminder' and not plan.get('granted'):
+            c.execute("UPDATE work SET status='paused',due=NULL WHERE id=?",(task,))
+            return
+        if plan and not authoring.allowed(plan,now) and (not row["expires"] or now<row["expires"]):
+            nxt=authoring.slot(plan,now)
+            c.execute("UPDATE work SET due=? WHERE id=?",(min(nxt,row["expires"] or nxt),task))
+            return
         token=uuid.uuid4().hex
         c.execute("UPDATE work SET status='running',claim=?,lease=? WHERE id=?",(token,now+840,task))
         details=coord.detail(c,task)
+        if plan:details["authored"]=plan
         details["goal_state"]=continuity.goal(c,row)
         details["planning"]=planner.details(c,row)
         details["outcome"]=outcomes.context(c,row)
+        if row["cadence"] and not row["expires"]:
+            details["outcome"]["prior_check"]=None
         details["outcome"]["reply_evidence"]=continuity.followup_history(c,task)
         planning=details["planning"]
         planning.update(routes=execution.next_routes(details["outcome"],planning["allowed_previews"]),
@@ -621,7 +680,7 @@ def claim(task):
 
 def globals_adapter():
     from types import SimpleNamespace
-    return SimpleNamespace(home=home,owner=owner,continuity=continuity,execution=execution,shortlist=shortlist,goals=goals,batches=batches,SECRET=SECRET,key=key,planner=planner,timestamp=timestamp,clean=clean)
+    return SimpleNamespace(home=home,owner=owner,component=component,db=db,site=site,view=view,continuity=continuity,execution=execution,shortlist=shortlist,goals=goals,batches=batches,SECRET=SECRET,key=key,planner=planner,timestamp=timestamp,clean=clean)
 
 
 def finish(job, result, *, proofs=()):
@@ -631,6 +690,10 @@ def finish(job, result, *, proofs=()):
                       (job["id"],job["claim"],job["revision"])).fetchone()
         if not row:
             return
+        authored=authoring.load(c,row['id'],row['revision'])
+        ongoing=bool(row['cadence'] and not row['expires'])
+        if ongoing and authored:
+            authoring.observed(globals_adapter(),c,row,result,authored,now)
         decision=planner.decide(globals_adapter(),c,row,result,now)
         if goals.get(c,row["id"]):
             return goals.progress(c,globals_adapter(),row,result,proofs,now,decision)
@@ -649,6 +712,10 @@ def finish(job, result, *, proofs=()):
         evidence=clean(result["evidence"],900)
         signal=clean(result["signal"],300)
         done=state=="done"
+        if ongoing and blocked:
+            # A failed occurrence has no authority to retire its parent.
+            retry=True
+            decision.update(step="wait",notify=False)
         if retry:
             status="waiting"
             due=planner.wake(row,decision,now,row["failures"]+1,bool(row["cadence"]))
@@ -671,6 +738,8 @@ def finish(job, result, *, proofs=()):
             due=first+period*((now-first)//period+1)
             if retry and row["failures"]<4:
                 due=min(due,now+(30,90,300,900)[row["failures"]])
+        if due and authored and authored['windows']:
+            due=authoring.slot(authored,now)
         if row["expires"] and (now>=row["expires"] or (due and due>=row["expires"])):
             if now>=row["expires"]:
                 status="blocked"
@@ -688,9 +757,17 @@ def finish(job, result, *, proofs=()):
                 (decision.get("notify",True) and signal!=row["prior"] and coord.normal(summary)!=coord.normal(row["summary"]))))
         if decision.get("step")=="approval":
             notify=False
+        if authored:
+            authoring.log_run(c,row,result,now,blocked)
+        if ongoing and blocked and row['failures']==1:
+            # One health message per failure streak, not a fake result or a flood.
+            msg="I couldn’t verify "+row['title'][:130]+". I’m still checking. Next check "+continuity.instant(due)+"."
+            c.execute("""INSERT OR IGNORE INTO deliveries(task,slot,channel,target,revision,body,updated)
+                       VALUES(?,?,'telegram',?,?,?,?)""",(row['id'],slot,row['chat'],row['revision'],msg,now))
         planner.record(c,row,decision,now,due,notify,signal!=row["prior"] and not blocked)
         coord.checkpoint(c,row,result,status,now)
         outcomes.record(c,row,result,status,now)
+        if result.get("_checks"):component("verified_outcomes").record(globals_adapter(),c,row,result,now)
         if (done or (row["cadence"] and state=="watch")) and result.get("_checks"):
             outcomes.learn(globals_adapter(),c,row,result,now)
         if retry or row["kind"]=="review":
@@ -730,8 +807,10 @@ def due_work():
         c.execute("""UPDATE deliveries SET status='cancelled' WHERE status='queued' AND EXISTS
             (SELECT 1 FROM work WHERE work.id=deliveries.task AND
             (work.revision!=deliveries.revision OR work.status='cancelled'))""")
+        authoring.repair(c,now)
         c.execute("DELETE FROM previews WHERE expires<?",(now,))
         c.execute("DELETE FROM artifacts WHERE created<? AND NOT EXISTS (SELECT 1 FROM plans WHERE plans.artifact=artifacts.digest AND plans.task=artifacts.task)",(now-30*86400,))
+        c.execute("DELETE FROM outcome_runs WHERE stamp<?",(now-90*86400,))
         c.execute("DELETE FROM results WHERE created<?",(now-30*86400,))
         c.execute("UPDATE deliveries SET body='' WHERE body!='' AND status NOT IN ('queued','sending') AND updated<?",(now-86400,))
         return [r[0] for r in c.execute("SELECT id FROM work WHERE status='waiting' AND origin='q' AND worker='q' AND kind='watch' AND due<=? AND NOT EXISTS (SELECT 1 FROM work child JOIN plans p ON p.task=child.id WHERE p.parent=work.id AND child.status IN ('running','waiting')) ORDER BY due LIMIT 12",(now,))]

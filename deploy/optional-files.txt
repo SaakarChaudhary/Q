@@ -72,3 +72,5 @@ test/q_receipt_feed.py
 test/q_subscription_sync.py
 docs/GBrain.md
 docs/VOICE.md
+test/q_upcoming_browser.mjs
+docs/OUTCOMES.md

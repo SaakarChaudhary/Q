@@ -132,3 +132,14 @@
   .qr-body { width: 100% }
   .qr-filters .qr-filter { font-size: .875rem; padding-inline: 3px }
 }
+.qr-controls { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px }
+.qr-controls button { background: var(--qr-bg); color: var(--qr-text); padding: 6px 14px; font-size: .9375rem }
+.qr-dialog { width: min(92%, 26rem); border: 0; border-radius: 20px; padding: 22px; color: var(--qr-text); background: var(--qr-card) }
+.qr-dialog::backdrop { background: #0009 }
+.qr-dialog h2 { margin: 0; font-size: 1.25rem }
+.qr-dialog p { margin: 8px 0 18px; white-space: pre-wrap; overflow-wrap: anywhere }
+.qr-dialog label { display: block; margin: 12px 0; font-size: .9375rem }
+.qr-dialog input { display: block; width: 100%; min-width: 0; margin-top: 4px; padding: 10px; min-height: 44px;
+  border: 1px solid var(--qr-line); border-radius: 10px; background: var(--qr-bg); color: inherit; font: 1rem system-ui }
+.qr-dialog .qr-controls { justify-content: flex-end; margin-top: 18px }
+.qr-dialog .qr-submit { color: var(--qr-bg); background: var(--qr-text) }

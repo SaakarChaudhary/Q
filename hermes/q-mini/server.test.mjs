@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { generateKeyPairSync, sign } from 'node:crypto';
+import { createHash, generateKeyPairSync, sign } from 'node:crypto';
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -272,4 +272,31 @@ test('warm library respects edits, deletion and symlink replacement', async t =>
   publish(b);
   symlinkSync(join(appDir, b + '.json'), path);
   assert.deepEqual(await list(), ['Private title']);
+});
+
+test('Upcoming admits only scoped, supported revision-bound controls and persists one request', async t => {
+  const { login, post, publish, appDir, stateDir } = await fixture(t);
+  const token = await login();
+  const id = '0'.repeat(31)+'1';
+  publish(id);
+  const snapshot = { ownerHash: createHash('sha256').update(owner).digest('hex'), asOf: now,
+    items: [{ id:a, revision:2, actions:['edit','cancel'] }], work:[] };
+  const save = () => writeFileSync(join(appDir,'.reminders'), JSON.stringify(snapshot));
+  save();
+  const edit = {task:a,revision:2,action:'edit',fields:{title:'New title'}};
+  const send = changes => post('upcoming',token,JSON.stringify({...edit,...changes}));
+  assert.equal((await post('upcoming',null,JSON.stringify(edit))).status,403);
+  assert.equal((await send({revision:1})).status,409);
+  assert.equal((await send({action:'resume'})).status,409);
+  assert.equal((await send({fields:{title:'Example',target:'123'}})).status,400);
+  assert.equal((await send({owner:'123'})).status,400);
+  const response = await send({});
+  assert.equal(response.status,202);
+  const { key } = await response.json();
+  const record = JSON.parse(readFileSync(join(stateDir,'.upcoming-'+key)));
+  assert.deepEqual(record.value, {...edit,owner,at:record.value.at});
+  assert.equal((await send({})).status,409);
+  snapshot.ownerHash = 'bad';
+  save();
+  assert.equal((await post('reminders',token)).status,403);
 });

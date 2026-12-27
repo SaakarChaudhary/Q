@@ -977,9 +977,17 @@ def incoming(event,gateway,**kwargs):
     memory.warm_client(work)
     reply=str(event.reply_to_message_id or "") if event.reply_to_is_own_message else ""
     raw=getattr(event,"raw_message",None)
-    if any(getattr(raw,k,None) for k in ("forward_origin","forward_date","via_bot")):
+    if any(getattr(raw,k,None) for k in ('forward_origin','forward_date','via_bot','forward_from','forward_from_chat','forward_sender_name','is_automatic_forward')):
         return
     plain=not getattr(event,"media_urls",None) and not getattr(event,"media_types",None)
+    grant=re.fullmatch(r"/?watch ([a-f0-9]{12})",(event.text or "").strip())
+    if grant and plain and not getattr(raw,"quote",None) and origin=="q":
+        try:answer=work.authoring.activate(work,owner,grant[1])
+        except ValueError as exc:answer=str(exc)
+        return dict(_quick='status',text=answer)
+    if plain and not getattr(raw,'quote',None) and origin=='q' and 0<len(event.text or '')<=4000:
+        brief=re.sub(r'https?://\S+', '[source]', event.text)
+        if memory.safe(work,brief):work.authoring.remember_request(owner,event.message_id,brief)
     call_command=phone.COMMAND.fullmatch((event.text or "").strip())
     if call_command and origin=="q" and plain and not getattr(raw,"quote",None):
         return dict(_quick="phone",command=call_command.groups())
@@ -996,18 +1004,12 @@ def incoming(event,gateway,**kwargs):
         entry=start_clock(gateway,event,start)
         if entry:timing.append(entry)
     if (origin=='q' and plain and (not event.reply_to_message_id or reply) and not getattr(raw,'quote',None)
-            and re.search(r'(?i)\b(delete|deleted|remove|restore|undelete|bring back)\b',event.text or '')):
+            and not any(getattr(raw,k,None) for k in ('forward_from','forward_from_chat','forward_sender_name','is_automatic_forward'))):
         try:
-            outcome=work.component('spaces').management(work,lambda:('q',owner,str(event.message_id)),event.text,reply=reply)
-        except (ValueError,OSError,sqlite3.Error):
+            outcome=work.component('spaces').management(work,lambda:('q',owner,str(event.message_id)),event.text or '',reply=reply)
+        except (ValueError,OSError,sqlite3.Error,KeyError,TypeError):
             outcome='I couldn’t confirm that change. Check Spaces before retrying.'
         if outcome:return dict(_quick='status',text=outcome,route='space_management')
-        # Tool fallback for a named request such as "please delete the space called ...".
-        named=re.fullmatch(r"(?i)(?:please |can u |could u |pls )?(delete|remove|restore) (?:the |my )?space (?:called |named )?(.{1,52}?)\s*[.!?]*",event.text.strip())
-        if named:
-            op='restore' if named[1].lower()=='restore' else 'delete'
-            _space_permissions[owner,str(event.message_id)]=(op,work.key(named[2].casefold()))
-            if len(_space_permissions)>64:_space_permissions.pop(next(iter(_space_permissions)))
     if plain and not event.reply_to_message_id and not getattr(raw,'quote',None):
         answer=last_space_answer(event.text)
         if answer:return dict(_quick='status',text=answer,route='space_receipt')
@@ -1356,9 +1358,7 @@ def handle(a,**kwargs):
                 if due<=time.time() or re.search(r"(?i)\b(password|passcode|otp|pin)\b",body):
                     raise ValueError('Use a future time and omit sensitive codes.')
                 if (due,body) not in plans:plans.append((due,body))
-            if not work.continuity.save_reminders(work,chat,anchor,plans):
-                return json.dumps(dict(duplicate=True,created=0,reason='Request already handled. Check existing records before retrying.'))
-            result=dict(created=len(plans),times=[work.continuity.instant(t) for t,_ in plans])
+            result=work.continuity.reminder_receipt(work,chat,anchor,plans)
         elif action=="google_accounts":
             result=work.connected.google_accounts()
         elif action=="agenda":
@@ -1408,6 +1408,8 @@ def handle(a,**kwargs):
             if action=="create":
                 label=a.get("source_id") or "task-"+work.key(json.dumps(a,sort_keys=True,ensure_ascii=False))[:20]
                 a=dict(a,source_id=f"telegram:{anchor}:"+work.clean(label,100))
+            if action in ('create','edit'):
+                a=work.authoring.preflight(work,chat,anchor,a)
             result=work.manage(origin,chat,anchor,a)
         if action in ("create","get","edit","goal_status") and isinstance(result,dict) and result.get("id"):
             with work.db() as c:
@@ -1448,6 +1450,11 @@ def whatsapp(a,chat,anchor):
             raise ValueError("Counted goal reports stay private.")
         if not task or task["revision"]!=a.get("revision"):
             raise ValueError("Select a current Q watch and revision")
+        authored=work.authoring.load(c,task["id"],task["revision"])
+        if action=="share" and (not task["expires"] or (authored and (authored["windows"] or authored["effect"]=="reminder"))):
+            raise ValueError("Only bounded fixed-interval public flight watches may be shared.")
+        if authored:
+            c.execute("UPDATE outcome_plans SET rev=rev+1 WHERE task=? AND rev=?",(task["id"],task["revision"]))
         c.execute("DELETE FROM previews WHERE task=?",(task["id"],))
         c.execute("UPDATE deliveries SET status='cancelled' WHERE task=? AND status='queued' AND channel='whatsapp'",(task["id"],))
         c.execute("""UPDATE work SET audience=?,scope=?,approved=0,revision=revision+1,claim=NULL,status='waiting' WHERE id=?""",
@@ -1599,6 +1606,11 @@ def before_turn(**kwargs):
         follow=work.space_links.suggest(work,message,chat)
     except (OSError,ValueError,sqlite3.Error,AttributeError):
         follow={}
+    if re.search(r"(?i)\b(monitor|watch|track|every|recurring|regularly|repeat|periodically|whenever|keep checking)\b",message):
+        result["context"]+=" "+work.authoring.GUIDE
+    if len(message)>12 and work.voice.acknowledgement(message):
+        hint=work.component("next_step").suggest(message,{'calendar':False,'web':True})
+        if hint:result["context"]+=" "+hint
     if work.voice.acknowledgement(message) and not (follow.get("purpose") or follow.get("related")):
         result["context"]+=(" For delegated work, do the request plus one. Before replying, complete one useful, "
             "safe and reversible follow-through within the owner's scope. Check related work, remove a duplicate, "
@@ -1785,17 +1797,17 @@ def register(ctx):
         "description":"public_page or site_read only. Follow up to three exact same-origin URLs from successive navigation.links."}
     props['reminders']=dict(type='array',maxItems=12,items=dict(type='object',required=['title','at'],
         properties=dict(title=string,at=dict(type='string',description='ISO 8601 with timezone offset')),additionalProperties=False))
-    props.update(action={"type":"string","enum":[*work.campaign.ACTIONS,"set_reminders","job_discover","overview","timeline","goal_status","start_goal","google_accounts","agenda","create","list","get","edit","stop","report","public_page","site_read","export","group","send","receipt","share","unshare",*work.operations.ACTIONS,*work.coord.ACTIONS,*work.outcomes.ACTIONS]},
+    props.update(work.authoring.FIELDS)
+    props.update(action={"type":"string","enum":["pause","resume_watch","edit_reminder",*work.campaign.ACTIONS,"set_reminders","job_discover","overview","timeline","goal_status","start_goal","google_accounts","agenda","create","list","get","edit","stop","report","public_page","site_read","export","group","send","receipt","share","unshare",*work.operations.ACTIONS,*work.coord.ACTIONS,*work.outcomes.ACTIONS]},
         revision={"type":"integer"},minutes={"type":"integer","minimum":0},mode={"type":"string","enum":["change","each"]},
 
         headers={"type":"array","items":string},rows={"type":"array","items":{"type":"array","items":string}})
     spaces=work.component("spaces")
     widgets=work.component("widgets")
+    if (work.home('q')/'spaces'/'.trash').is_dir():
+        try:spaces.recover(work)
+        except (OSError,ValueError,sqlite3.Error):pass  # Recheck on the next management request.
     def space_tool(args,**kwargs):
-        if args.get('action') in ('delete','restore'):
-            origin,chat,mid=identity()
-            if origin!='q' or _space_permissions.get((chat,str(mid)))!=(args['action'],work.key(str(args.get('title','')).casefold())):
-                return json.dumps(dict(error="Use an explicit owner request with the Space title, or a reply to its launch button."))
         return spaces.handle(work,identity,args)
     follow=work.component("follow_through")
     def follow_tool(args,**kwargs):
@@ -1820,7 +1832,7 @@ def register(ctx):
                       lambda args,**kwargs:computer.handle(work,identity,args))
     ctx.register_tool("jarvis_work","jarvis-work",{
         "name":"jarvis_work",
-        "description":("Private Telegram work. For one-off reminders call set_reminders once with all reminders (title, at ISO with offset). These also appear in Spaces. start_goal creates a durable outcome across turns with title, instructions and criteria. goal_status with id checks actual progress, evidence and next step. Native research, monitoring, reporting, scheduling and outreach use the same goal flow. job_renew reissues an expired job profile for fresh approval only. overview for current status, receipts, decisions and progress across tasks. timeline with id for an event history. Use source for a public vacancy URL when staging an application. google_accounts checks all live Google Super identities directly without browsing mail. agenda brings together open decisions, due tasks and pending approvals. job_access with url and account checks an exact Workday employer against prior candidate notices and Vault before registration. It never logs in or resets a password. job_discover with terms (roles, locations) and optional public board url ranks recent employer listings. Verify pay and eligibility independently. job_status distinguishes uploaded_cv and vault_cv. Only use resume=vault for an owner-selected active Vault PDF. Never substitute a chat upload for a Vault request. public_page with url reads public form fields and HTTP status without signing in. job_profile with task binds an open displayed shortlist only. job_profile previews saved settings (account,name,resume uploaded, vault or HTTPS link,phone,linkedin,message,roles,locations,min_lpa,max_lpa,required literal terms,exclude,skills,work_mode,instructions for review criteria,domains,target,daily,start_now,published,forms,register,verification_senders,discover_employers,signup_email). Echo show_exactly. job_start takes target from a direct apply request only. job_pause revokes saved runs. job_answers lists blockers. For browser work use create with links [{kind:site,id:exact approved HTTPS URL}]. Site verification pauses and resumes on reconnection. site_read automatically uses a matching Q Vault login without a separate approval before reading. Use the exact hostname, never pass credentials. web_form needs url/post/verify_url/expected plus fields as JSON text, never credentials. create supports criteria, format, expected_rows and ordered steps (subset of allow_proposals), one approval per write. outcome with task reads evidence. deliverable with file creates and reopens xlsx/pptx/pdf/docx. lesson/priority value with family, optional expires, lessons/priorities/remove_lesson/remove_priority. opportunities and screening_status (last collection, coverage and schedule). report resolves a quoted result or recent reports. For numerical goals create with target, unit, metric (applications requires employer receipt, research requires sources, sent requires verified sent items), and optional expires in IST. Edit target by id and revision. Never mark progress from prose. create: title, stable source_id, instructions, optional family, at ISO with offset. Bounded watches require minutes, stop and expires ISO. For ongoing read-only checks use minutes and until_stopped=true. Use mode change for alerts or each for scheduled reports. No external action by workers. list/get. edit/stop require id & revision. export CSV with headers and rows. Q only: group by group_name, stage a send with exact chat_id, group_name and message on explicit owner request. receipt with chat_id + operation_id. share a recurring public watch using id, revision, group_name, chat_id and scope, echo show_exactly for approval. unshare by id & revision. create supports allow_proposals for explicitly requested drafts of sensitive actions. Never grants authority. A task without a fixed cadence can choose wake times. Provide an expiry when needed. Use links (kind gmail thread or calendar event with account, id, baseline updated timestamp for calendar, or whatsapp chat id, notion or obsidian). recall, remember name/value, forget name. commitments and history paginate via offset. document task and optional body + latest digest to edit. External actions are previews. Echo show_exactly verbatim. email account/to/subject/body. Use resume=uploaded to attach the owner's latest uploaded CV PDF directly, without a link. Use task + employer for counted sends, create_event account/subject/start/end, move_event account/event_id/start/end, peer chat_id/name/expires, coordinate chat_id/topic/date/slot/intent, revoke id, peers and actions."),
+        "description":("Private Telegram work. Use edit_reminder with id, revision and at or title for a correction; stop with id and revision for cancellation. pause/resume_watch apply to watches. Read back get after changes. For ongoing public event reminders supply effect=reminder, objective, trigger, timezone, source_url, until_stopped=true and minutes. Supply windows for timed intervals. Echo show_exactly with approval if returned. For one-off reminders call set_reminders once with all reminders (title, at ISO with offset). These also appear in Spaces. start_goal creates a durable outcome across turns with title, instructions and criteria. goal_status with id checks actual progress, evidence and next step. Native research, monitoring, reporting, scheduling and outreach use the same goal flow. job_renew reissues an expired job profile for fresh approval only. overview for current status, receipts, decisions and progress across tasks. timeline with id for an event history. Use source for a public vacancy URL when staging an application. google_accounts checks all live Google Super identities directly without browsing mail. agenda brings together open decisions, due tasks and pending approvals. job_access with url and account checks an exact Workday employer against prior candidate notices and Vault before registration. It never logs in or resets a password. job_discover with terms (roles, locations) and optional public board url ranks recent employer listings. Verify pay and eligibility independently. job_status distinguishes uploaded_cv and vault_cv. Only use resume=vault for an owner-selected active Vault PDF. Never substitute a chat upload for a Vault request. public_page with url reads public form fields and HTTP status without signing in. job_profile with task binds an open displayed shortlist only. job_profile previews saved settings (account,name,resume uploaded, vault or HTTPS link,phone,linkedin,message,roles,locations,min_lpa,max_lpa,required literal terms,exclude,skills,work_mode,instructions for review criteria,domains,target,daily,start_now,published,forms,register,verification_senders,discover_employers,signup_email). Echo show_exactly. job_start takes target from a direct apply request only. job_pause revokes saved runs. job_answers lists blockers. For browser work use create with links [{kind:site,id:exact approved HTTPS URL}]. Site verification pauses and resumes on reconnection. site_read automatically uses a matching Q Vault login without a separate approval before reading. Use the exact hostname, never pass credentials. web_form needs url/post/verify_url/expected plus fields as JSON text, never credentials. create supports criteria, format, expected_rows and ordered steps (subset of allow_proposals), one approval per write. outcome with task reads evidence. deliverable with file creates and reopens xlsx/pptx/pdf/docx. lesson/priority value with family, optional expires, lessons/priorities/remove_lesson/remove_priority. opportunities and screening_status (last collection, coverage and schedule). report resolves a quoted result or recent reports. For numerical goals create with target, unit, metric (applications requires employer receipt, research requires sources, sent requires verified sent items), and optional expires in IST. Edit target by id and revision. Never mark progress from prose. create: title, stable source_id, instructions, optional family, at ISO with offset. Bounded watches require minutes, stop and expires ISO. For ongoing read-only checks use minutes and until_stopped=true. Use mode change for alerts or each for scheduled reports. No external action by workers. list/get. edit/stop require id & revision. export CSV with headers and rows. Q only: group by group_name, stage a send with exact chat_id, group_name and message on explicit owner request. receipt with chat_id + operation_id. share a recurring public watch using id, revision, group_name, chat_id and scope, echo show_exactly for approval. unshare by id & revision. create supports allow_proposals for explicitly requested drafts of sensitive actions. Never grants authority. A task without a fixed cadence can choose wake times. Provide an expiry when needed. Use links (kind gmail thread or calendar event with account, id, baseline updated timestamp for calendar, or whatsapp chat id, notion or obsidian). recall, remember name/value, forget name. commitments and history paginate via offset. document task and optional body + latest digest to edit. External actions are previews. Echo show_exactly verbatim. email account/to/subject/body. Use resume=uploaded to attach the owner's latest uploaded CV PDF directly, without a link. Use task + employer for counted sends, create_event account/subject/start/end, move_event account/event_id/start/end, peer chat_id/name/expires, coordinate chat_id/topic/date/slot/intent, revoke id, peers and actions."),
         "parameters":{"type":"object","required":["action"],"properties":props,"additionalProperties":False}},handle)
     ctx.register_hook("transform_llm_output",reply_voice)
     ctx.register_hook("pre_llm_call",before_turn)

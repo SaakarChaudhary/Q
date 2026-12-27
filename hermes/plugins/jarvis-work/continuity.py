@@ -948,6 +948,34 @@ def insert_reminders(w,c,chat,mid,plans,*,focus=True):
     return True
 
 
+def reminder_receipt(w,chat,mid,plans):
+    """Bind each request to readable records. Never reinterpret replay as permission to edit."""
+    with w.db() as c:
+        def receipt(r):
+            return dict(id=r["id"],revision=r["revision"],status=r["status"],title=r["title"],
+                        at=instant(r["due"]) if r["due"] else None)
+        existing=c.execute("""SELECT * FROM work WHERE origin='q' AND chat=? AND kind='reminder'
+                              AND anchor=? ORDER BY source""",(chat,str(mid))).fetchall()
+        if existing:
+            return dict(duplicate=True,created=0,records=[receipt(r) for r in existing],
+                        reason="Use edit_reminder with the existing id and revision for a correction.")
+        new,records=[],[]
+        for due,body in plans:
+            found=c.execute("""SELECT * FROM work WHERE origin='q' AND chat=? AND kind='reminder'
+                AND status='waiting' AND due=? AND title=?""",(chat,due,body)).fetchone()
+            if found:records.append(receipt(found))
+            else:new.append((due,body))
+        if not insert_reminders(w,c,chat,mid,new,focus=bool(new)):
+            return dict(duplicate=True,created=0,records=records,reason="Check the earlier request before retrying.")
+        for i,(due,body) in enumerate(new):
+            saved=c.execute("""SELECT * FROM work WHERE source=? AND origin='q' AND chat=?
+                AND kind='reminder' AND status='waiting' AND due=? AND title=?""",
+                (f"reminder:{mid}:{i}",chat,due,body)).fetchone()
+            if not saved:raise ValueError("Could not verify the reminder. No change saved.")
+            records.append(receipt(saved))
+        return dict(created=len(new),duplicate=not new,records=records,times=[instant(t) for t,_ in plans])
+
+
 def save_reminders(w,chat,mid,plans):
     """Commit the whole set only after every clause has been resolved."""
     with w.db() as c:

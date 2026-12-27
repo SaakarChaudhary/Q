@@ -262,78 +262,251 @@ def diagnose(w,app,flow=None,*,probe_only=False):
     return report
 
 
-def move(w,folder,chat,anchor,a):
-    """Atomically unpublish or restore. The server only serves active <id>.json files."""
-    action,key=a['action'],a.get('id','')
-    if not re.fullmatch('[a-f0-9]{32}',key):
-        raise ValueError('Choose a Space by its exact id.')
+# Only the authenticated incoming handler calls resolve. A prepared row survives
+# a crash for verification, but its single-use authority dies with this process.
+_grants=set()
+
+
+def _schema(c):
+    c.execute("""CREATE TABLE IF NOT EXISTS space_moves(
+        chat TEXT,anchor TEXT,action TEXT,space TEXT,version TEXT,PRIMARY KEY(chat,anchor))""")
+    c.execute("""CREATE TABLE IF NOT EXISTS space_requests(
+        owner TEXT,chat TEXT,anchor TEXT,action TEXT,space TEXT,title TEXT,version TEXT,
+        code TEXT UNIQUE,status TEXT,created INTEGER,app_hash TEXT,state_hash TEXT,
+        parent TEXT, PRIMARY KEY(chat,anchor))""")
+    c.execute("CREATE INDEX IF NOT EXISTS space_request_status ON space_requests(status,chat)")
+
+
+def _paths(folder,row):
     trash=folder/'.trash'
-    if trash.is_symlink():raise ValueError('Invalid trash directory.')
-    trash.mkdir(mode=0o700,exist_ok=True)
-    src,dst=(folder,trash) if action=='delete' else (trash,folder)
+    if folder.is_symlink() or trash.is_symlink():
+        raise ValueError('Invalid Spaces directory.')
+    name=row['space']+'.json'
+    paths=folder/name,trash/name
+    return paths if row['action']=='delete' else paths[::-1]
+
+
+def _digest(path):
+    if path.is_symlink() or path.parent.is_symlink():
+        raise ValueError('Invalid Space file.')
+    if not path.exists():return None
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _verify(folder,row):
+    src,dst=_paths(folder,row)
+    if src.exists() or src.is_symlink() or _digest(dst)!=row['app_hash']:
+        raise ValueError('Unable to verify the Space location.')
+    app=read(dst.parent,row['space'])
+    if any(app[k]!=row[col] for k,col in (('id','space'),('version','version'),('title','title'))):
+        raise ValueError('Unable to verify the Space version.')
+    if _digest(folder.parent/'space-state'/dst.name)!=row['state_hash']:
+        raise ValueError('The saved data changed during the move. Check Spaces.')
+
+
+def _finish(c,folder,row):
+    _verify(folder,row)
+    c.execute('INSERT INTO space_moves VALUES(?,?,?,?,?)',
+              tuple(row[k] for k in ('chat','anchor','action','space','version')))
+    c.execute("UPDATE space_requests SET status='done' WHERE code=?",(row['code'],))
+
+
+def _recover(c,folder,owner):
+    for row in c.execute("SELECT * FROM space_requests WHERE status='ready' AND owner=? AND chat=?",
+                         (owner,owner)).fetchall():
+        if row['code'] in _grants:continue
+        try:_finish(c,folder,row)
+        except (ValueError,OSError,KeyError,TypeError):
+            c.execute("UPDATE space_requests SET status='failed' WHERE code=?",(row['code'],))
+
+
+def recover(w):
+    """Reconcile the observed destination only. Never execute a stored intent."""
     with w.db() as c:
-        c.execute("""CREATE TABLE IF NOT EXISTS space_moves(
-            chat TEXT,anchor TEXT,action TEXT,space TEXT,version TEXT,PRIMARY KEY(chat,anchor))""")
-        old=c.execute('SELECT action,space,version FROM space_moves WHERE chat=? AND anchor=?',
-                      (chat,str(anchor))).fetchone()
-        if old:
-            if tuple(old)!=(action,key,a.get('version')):
-                raise ValueError('This message already changed a Space. Send a separate request.')
+        _schema(c)
+        _recover(c,w.home('q')/'spaces',w.owner())
+
+
+def move(w,folder,chat,anchor,a):
+    key=a.get('id','')
+    if chat!=w.owner() or not re.fullmatch('[a-f0-9]{32}',key):
+        raise ValueError('Choose a Space by its exact id.')
+    with w.db() as c:
+        _schema(c)
+        row=c.execute('SELECT * FROM space_requests WHERE owner=? AND chat=? AND anchor=?',
+                      (w.owner(),chat,str(anchor))).fetchone()
+        if not row or (row['action'],row['space'],row['title'],row['version'])!=(
+                a['action'],key,a.get('title'),a.get('version')):
+            raise ValueError('Use an explicit owner request for this Space and version.')
+        if row['status']=='done':
             return dict(duplicate=True,changed=False,active=(folder/(key+'.json')).is_file())
-        item=read(src,key)
-        if (item['version']!=a.get('version') or item['title']!=a.get('title') or
-                item['id']!=key or item['title'].casefold()=='vault'):
+        if row['status']!='ready' or row['code'] not in _grants or not 0<=time.time()-row['created']<60:
+            raise ValueError('Send a fresh owner request or confirm the pending choice.')
+        _grants.remove(row['code'])
+        if c.execute("""SELECT 1 FROM space_requests WHERE chat=? AND space=? AND status='done'
+                        AND rowid>(SELECT rowid FROM space_requests WHERE code=?)""",
+                     (chat,key,row['code'])).fetchone():
+            raise ValueError('That Space changed. Send a new request.')
+        src,dst=_paths(folder,row)
+        item=read(src.parent,key)
+        if (item['id']!=key or item['version']!=row['version'] or item['title']!=row['title']
+                or item['title'].strip().casefold()=='vault' or _digest(src)!=row['app_hash']
+                or _digest(folder.parent/'space-state'/src.name)!=row['state_hash']):
             raise ValueError('The Space changed. Check the current title and version.')
-        target=dst/(key+'.json')
-        if target.exists() or target.is_symlink():raise ValueError('A conflicting Space exists.')
-        if action=='restore':
+        if dst.exists() or dst.is_symlink():raise ValueError('A conflicting Space exists.')
+        if a['action']=='restore':
             paths=list(folder.glob('*.json'))
             if len(paths)>=MAX_SPACES:
                 raise ValueError('Library full. Remove a Space before restoring.')
-            folded=item['title'].casefold()
-            if any(w.space_links.metadata(p)['title'].casefold()==folded for p in paths):
+            if any(w.space_links.metadata(p)['title'].casefold()==item['title'].casefold() for p in paths):
                 raise ValueError('Rename the active Space with this title before restoring.')
-        c.execute('INSERT INTO space_moves VALUES(?,?,?,?,?)',(chat,str(anchor),action,key,item['version']))
-        os.rename(src/(key+'.json'),target)
-        return dict(id=key,title=item['title'],changed=True,active=action=='restore',recoverable=True)
+        dst.parent.mkdir(mode=0o700,exist_ok=True)
+        os.rename(src,dst)
+        _finish(c,folder,row)
+    return dict(id=key,title=item['title'],changed=True,active=a['action']=='restore',
+                recoverable=True,undo=row['code'])
+
+
+_REQUEST=re.compile(
+    r"(?:(?:great|thanks?|thank you|ok(?:ay)?|sure|alright|hey q|q|please|pls)[,.! ]+)*"
+    r"(?:(maybe|perhaps|should (?:we|i)|i might want to) |"
+    r"(?:(?:can|could|would|will) (?:you|u) |i want (?:you )?to )?(?:please )?)"
+    r"(delete|remove|trash|get rid of|restore|undelete|bring back|move) "
+    r"(.{1,90}?)(?:,? please)?[.!?]*",re.I)
+_CHOICE=re.compile(r'(confirm|cancel|undo) ([a-f0-9]{12})',re.I)
+_REFERENCE=re.compile(r"(?:(?:the|my|this|that) )?(?:it|this|that|one|game|app|space|mini app)"
+                      r"(?: you (?:just )?(?:created|made|built))?")
+
+
+def _target(w,c,folder,chat,action,name,reply):
+    root=folder if action=='delete' else folder/'.trash'
+    if folder.is_symlink() or root.is_symlink():raise ValueError('Invalid Spaces directory.')
+    literal=name.strip(' “”"')
+    short=re.sub(r'^(?:the|my) ','',literal)
+    title=re.sub(r'^(?:space|app) (?:named |called )?| (?:space(?: app)?|app)$','',short,count=1).strip(' “”"')
+    if 'vault' in (literal,short,title):return 'Vault is a protected part of Spaces.'
+    if title in ('all','everything','these','them',''):return
+    ref=bool(_REFERENCE.fullmatch(literal))
+    link=None
+    if (reply or ref) and c.execute("SELECT 1 FROM sqlite_master WHERE name='space_launches'").fetchone():
+        if reply:
+            link=c.execute('SELECT space,version FROM space_launches WHERE chat=? AND mid=?',
+                           (chat,str(reply))).fetchone()
+        elif 'just' in literal or 'game' in literal or 'space' in literal:
+            link=c.execute('SELECT space,version FROM space_launches WHERE chat=? ORDER BY rowid DESC LIMIT 1',
+                           (chat,)).fetchone()
+    if reply and not link:
+        if 'space' in literal:return 'Reply to the current Space launcher or send a separate request.'
+        return
+    if ref and not link:
+        if 'space' in literal:return 'Which Space do you mean? Reply to its launcher or send its exact title.'
+        return
+    matches=[]
+    for path in root.glob('*.json'):
+        item=w.space_links.metadata(path)
+        if item['id']!=path.stem:continue
+        if (ref and item['id']==link[0]) or (not ref and item['title'].casefold() in (literal,short,title)):
+            matches.append(item)
+    if len(matches)!=1:
+        if link or matches or re.search(r'\bspace\b',literal):return 'Which Space do you mean? Send its exact title.'
+        return
+    item=matches[0]
+    if link and (item['id'],item['version'])!=tuple(link):
+        return 'That launcher is out of date or refers to another Space. Check My Spaces.'
+    if item['title'].strip().casefold()=='vault':return 'Vault is a protected part of Spaces.'
+    if item.get('expires',4102444800)<=time.time():return 'That Space has expired.'
+    return item,ref and not reply
+
+
+def _prompt(row):
+    label='Move “'+row['title']+'” to Trash' if row['action']=='delete' else 'Restore “'+row['title']+'”'
+    return f"{label}? Reply “Confirm {row['code']}” or “Cancel {row['code']}” within 10 minutes."
+
+
+def resolve(w,identity,text,reply=None):
+    """Interpret one entire owner turn. Tool arguments never enter this resolver."""
+    raw=text.strip().replace('’',"'").casefold()
+    if len(raw)>200 or '\n' in raw:return
+    choice=_CHOICE.fullmatch(raw)
+    raw=re.sub(r"^i (?:don't|do not) need (?:this|that) (game|space|app) anymore[,!.] +"
+               r"(remove|delete) it[.!]?$",r"\2 that \1",raw)
+    request=_REQUEST.fullmatch(raw)
+    if not choice and not request:return
+    origin,chat,mid=identity()
+    if origin!='q' or chat!=w.owner() or not mid:raise ValueError('Use your private Telegram chat.')
+    anchor=str(mid)
+    folder=w.home('q')/'spaces'
+    now=int(time.time())
+    with w.db() as c:
+        _schema(c)
+        _recover(c,folder,chat)
+        prior=c.execute('SELECT * FROM space_requests WHERE chat=? AND anchor=?',(chat,anchor)).fetchone()
+        if prior:
+            if prior['status']=='unresolved':return
+            if prior['status']=='failed':return 'That move was not verified. Check Spaces before sending a new request.'
+            if prior['status']=='done' and prior['action']=='delete':
+                _,dst=_paths(folder,prior)
+                if dst.is_file() and _digest(dst)==prior['app_hash']:
+                    return f"I already handled that request. Reply “Undo {prior['code']}” to restore {prior['title']}."
+            if prior['status']=='pending' and now-prior['created']<600:return _prompt(prior)
+            return 'I already handled that request. Check Spaces for its current status.'
+        if c.execute('SELECT 1 FROM space_moves WHERE chat=? AND anchor=?',(chat,anchor)).fetchone():
+            return 'I already handled that request.'
+        parent=None
+        uncertain=False
+        if choice:
+            verb,parent=choice.groups()
+            row=c.execute('SELECT rowid,* FROM space_requests WHERE owner=? AND chat=? AND code=?',
+                          (chat,chat,parent)).fetchone()
+            if not row:return 'That Space choice is unavailable.'
+            if verb=='undo':
+                if row['status']!='done' or row['action']!='delete':return 'That Undo is unavailable.'
+            elif row['status']!='pending' or not 0<=now-row['created']<600:
+                return 'That choice is closed. Send a new request.'
+            else:
+                c.execute("UPDATE space_requests SET status='closed' WHERE code=?",(parent,))
+                if verb=='cancel':return 'Cancelled. No Space was moved.'
+            if c.execute("""SELECT 1 FROM space_requests WHERE chat=? AND space=? AND rowid>?
+                            AND status IN ('ready','done')""",(chat,row['space'],row['rowid'])).fetchone():
+                return 'That Space changed. Send a new request.'
+            action='restore' if verb=='undo' else row['action']
+            item=dict(id=row['space'],version=row['version'],title=row['title'])
+        else:
+            hedge,verb,name=request.groups()
+            action='restore' if verb in ('restore','undelete','bring back') else 'delete'
+            if verb=='move':
+                if not name.endswith(' to trash'):return
+                name=name[:-9]
+            target=_target(w,c,folder,chat,action,name,reply)
+            if not isinstance(target,tuple):
+                # A later publication must never make a replay authoritative.
+                c.execute('INSERT INTO space_requests(owner,chat,anchor,status,created) VALUES(?,?,?,?,?)',
+                          (chat,chat,anchor,'unresolved',now))
+                return target
+            item,implicit=target
+            question=raw.endswith('?') and not re.search(r'\b(?:can|could|would|will) (?:you|u) ',raw)
+            uncertain=implicit or bool(hedge) or question
+        src,dst=_paths(folder,dict(space=item['id'],action=action))
+        digest=_digest(src)
+        state=_digest(folder.parent/'space-state'/src.name)
+        if not digest or (choice and (digest!=row['app_hash'] or state!=row['state_hash'])):
+            return 'That Space changed. Send a new request.'
+        code=uuid.uuid4().hex[:12]
+        status='pending' if uncertain else 'ready'
+        c.execute('INSERT INTO space_requests VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                  (chat,chat,anchor,action,item['id'],item['title'],item['version'],code,status,now,digest,state,parent))
+        if uncertain:return _prompt(dict(action=action,title=item['title'],code=code))
+        _grants.add(code)
+        return dict(action=action,id=item['id'],title=item['title'],version=item['version'])
 
 
 def management(w,identity,text,reply=None):
-    """Only full, explicit owner commands with one exact target reach the move operation."""
-    raw=text.strip()
-    if re.fullmatch(r'(?i)(?:show |list )?(?:my )?deleted spaces[.?!]*',raw):
+    if re.fullmatch(r'(?i)(?:show |list )?(?:my )?deleted spaces[.?!]*',text.strip()):
         items=dispatch(w,identity,dict(action='deleted'))
         return 'Deleted Spaces\n'+'\n'.join(x['title'] for x in items) if items else 'No deleted Spaces.'
-    request=re.fullmatch(r"(?i)(?:(?:can|could|would) you |please )?(delete|remove|restore|undelete|bring back) "
-                         r"(?:(?:the|my) )?([^\n]{1,80}?)[.!?]*(?:\n+delete it[.!?]*)?",raw)
-    if not request:return
-    action='restore' if request[1].lower() in ('restore','undelete','bring back') else 'delete'
-    name=request[2].strip().casefold()
-    literal=name.strip(' “”.!?')
-    explicit=name.startswith('space ') or name.endswith((' space',' space app'))
-    name=re.sub(r'^space (?:named |called )?' if name.startswith('space ') else r' space(?: app)?$','',name).strip(' “”"\'')
-    entries=None
-    if name in ('it','this','that') and action=='delete' and reply:
-        with w.db() as c:
-            if not c.execute("SELECT 1 FROM sqlite_master WHERE name='space_launches'").fetchone():return
-            target=c.execute('SELECT space,version FROM space_launches WHERE chat=? AND mid=?',
-                             (w.owner(),str(reply))).fetchone()
-        if not target:return
-        entries=dispatch(w,identity,dict(action='list'))
-        linked=next((x for x in entries if x['id']==target[0]),None)
-        if not linked or linked['version']!=target[1]:return 'That link is out of date. Which Space should I remove?'
-        name=literal=linked['title'].casefold()
-    if name in ('it','this','that','all','everything','these','them','vault',''):
-        if name=='vault':return 'Vault is a protected part of Spaces.'
-        return
-    if entries is None:entries=dispatch(w,identity,dict(action='deleted' if action=='restore' else 'list'))
-    found=[x for x in entries if x['title'].casefold()==literal]
-    if not found:found=[x for x in entries if x['title'].casefold()==name]
-    if len(found)!=1:
-        if explicit:return 'Which Space do you mean? Send its exact title.'
-        return
-    item=found[0]
-    result=dispatch(w,identity,dict(action=action,**item))
+    args=resolve(w,identity,text,reply)
+    if not isinstance(args,dict):return args
+    result=dispatch(w,identity,args)
     if not result['changed']:return 'I already handled that request.'
-    if action=='restore':return f"I restored {item['title']} with its saved data."
-    return f"I moved {item['title']} to Trash. Say “restore {item['title']}” to undo it."
+    if result['active']:return f"I restored {args['title']} with its saved data."
+    return f"I moved {args['title']} to Trash. Reply “Undo {result['undo']}” to restore it."

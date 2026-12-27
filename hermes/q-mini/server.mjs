@@ -130,6 +130,17 @@ function replaceState(path, value) {
   }
 }
 
+function validEdit(action, fields, reminder, now) {
+  const keys = Object.keys(fields);
+  if (action !== 'edit') return keys.length === 0;
+  if (!reminder) return keys.length === 1 && Number.isSafeInteger(fields.minutes)
+    && fields.minutes > 0 && fields.minutes <= 525600;
+  return keys.length > 0 && keys.every(k => k === 'title'
+    ? typeof fields.title === 'string' && fields.title.trim() && [...fields.title].length <= 200
+      && !/[\x00-\x1f\ud800-\udfff]/u.test(fields.title)
+    : k === 'due' && Number.isSafeInteger(fields.due) && fields.due > now && fields.due < 8640000000000);
+}
+
 async function body(req, limit) {
   const chunks = [];
   let size = 0;
@@ -232,12 +243,42 @@ export function miniServer({ bot, owner, appDir, stateDir, key = telegramKey }) 
       if (!until || until <= seconds()) return send(403);
       // Only the authenticated, trusted library can request reminder records.
       // Do not hand them to generated HTML or accept writes through QState.
-      if (req.url === '/q-app/reminders') {
+      if (req.url === '/q-app/reminders' || req.url === '/q-app/upcoming') {
+        const control = req.url === '/q-app/upcoming';
+        let input;
+        if (control) {
+          try { input = JSON.parse(await body(req, 4096)); } catch { return send(400); }
+          if (!object(input)) return send(400);
+          if (until <= seconds()) return send(403);
+        }
         if (!readApp(appDir, reminderId, metadata)) return send(404);
         try {
-          const { snapshot, tag } = readJSON(join(appDir, '.reminders'), 2 * 1024 * 1024, reminders,
-            snapshot => ({ snapshot, tag: digest(JSON.stringify(snapshot)) }));
+          const { snapshot, tag, ownerHash } = readJSON(join(appDir, '.reminders'), 2 * 1024 * 1024, reminders,
+            ({ownerHash, ...snapshot}) => ({ ownerHash, snapshot, tag: digest(JSON.stringify(snapshot)) }));
+          if (ownerHash !== undefined && ownerHash !== digest(owner)) return send(403);
           if (!Array.isArray(snapshot.items)) return send(503);
+          if (control) {
+            if (!ownerHash) return send(409);
+            if (typeof input.key === 'string' && /^[a-f0-9]{64}$/.test(input.key)) {
+              const record = readState(join(stateDir, '.upcoming-' + input.key));
+              return send(200, { result: record.value?.result || (record.value ? 'pending' : 'unknown') });
+            }
+            const { task, revision, action, fields } = input;
+            if (Object.keys(input).length !== 4 || typeof task !== 'string' || !Number.isSafeInteger(revision)
+                || !['edit','pause','resume','cancel'].includes(action) || !object(fields)) return send(400);
+            const at = seconds();
+            const reminder = snapshot.items.find(i => i.id === task);
+            const item = reminder || snapshot.work?.find(i => i.id === task);
+            if (!Number.isSafeInteger(snapshot.asOf) || at < snapshot.asOf || at - snapshot.asOf > 300 ||
+                item?.revision !== revision || !item.actions?.includes(action)) return send(409);
+            if (!validEdit(action, fields, reminder, at)) return send(400);
+            const key = digest(task + ':' + revision);
+            const path = join(stateDir, '.upcoming-' + key);
+            const previous = readState(path).value;
+            if (previous && previous.result !== 'refused') return send(409);
+            replaceState(path, { owner, at, task, revision, action, fields });
+            return send(202, { key });
+          }
           res.setHeader('X-Q-Snapshot', tag);
           if (req.headers['x-q-snapshot'] === tag) return send(204);
           return send(200, snapshot);

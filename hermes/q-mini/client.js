@@ -278,7 +278,7 @@
         if (result.native==='reminders') {
           const container=document.createElement('div');
           document.body.append(container);
-          const close=window.mountReminders(container,request);
+          const close=window.mountReminders(container,request, data => request('upcoming', JSON.stringify(data)));
           view.close=()=>{close();container.remove()};
         } else render(view, result);
       }

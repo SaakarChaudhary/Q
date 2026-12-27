@@ -150,3 +150,49 @@ def plan(text, spaces=(), connected=(), *, load_spaces=None):
         if _has(r"personal best|high scores?|overlap\w*|repeat|duplicate|presets?|settings", text):
             step = "Would you like a reset button with an undo option?" if "reset" not in text else ""
     return dict(purpose=purpose, next_step=step, related=related)
+
+
+def suggest(text, available):
+    """One advisory planning hint. Capability names never confer permission."""
+    request = _words(text)
+    if not request or _has(r"no suggestions?|nothing else|no follow ups?|don t|do not|never|"
+                           r"without suggestions?|no extra steps?|only do", request):
+        return ""
+    if not _has(r"research|investigate|compare|find|identify|shortlist|rank|monitor|watch|track|"
+                r"check|review|alert|notify|book|reserve|schedule|reschedule|plan|organize|"
+                r"build|make|create|set up|fix|debug|repair|resolve|move|arrange|keep an eye on", request):
+        return ""
+
+    if isinstance(available, dict):
+        available = [name for name, enabled in available.items() if enabled]
+    if isinstance(available, str):
+        available = [available]
+    tools = {_words(name) for name in available or ()}
+    calendar = bool(tools & {"calendar", "googlecalendar", "google calendar", "calendar read"})
+
+    if _has(r"prices?|fares?|discounts?|deals?|costs?|cheapest", request):
+        hint = "Compare totals including fees in one currency and flag whether the stated threshold is met."
+    elif _has(r"appointments?|reservations?|bookings?|reserve|book|reschedule", request):
+        hint = ("Flag calendar conflicts using permitted evidence." if calendar else
+                "Outline a calendar entry for review from confirmed details.")
+        hint = "Distinguish proposed times from confirmed changes. " + hint
+    elif _has(r"calendar|meetings?|time slots?|availability", request):
+        hint = "Flag overlaps and time zone conflicts in supplied times before proposing a slot."
+    elif _has(r"flights?|trains?|itinerary|travel", request):
+        hint = "Flag how confirmed delays affect connections and pickup times."
+    elif _has(r"subscriptions?|renewals?|recurring charges?", request):
+        hint = "List potential receipt sources for review and flag missing renewal dates."
+    elif _has(r"companies|company|firms?|prospects?|vendors?|startups?|suppliers?", request):
+        hint = "Identify relevant decision-makers from permitted public evidence and flag uncertain roles."
+    elif _has(r"research|investigate|compare|shortlist|rank", request):
+        hint = "Tie each recommendation to source evidence and flag the uncertainty most likely to change the decision."
+    elif _has(r"bugs?|regressions?|crashes?|defects?|broken", request):
+        hint = "Outline a minimal reproduction and a regression test for the original failure."
+    elif _has(r"spaces?|apps?|dashboards?|trackers?", request) and _has(r"build|create|make|set up", request):
+        hint = "Plan a synthetic test of the primary workflow and persistence after reopening."
+    elif _has(r"monitor|watch|track|keep an eye on", request) and _has(
+            r"remind\w*|alerts?|notify|announcements?|events?|deadlines?|resets?", request):
+        hint = "Verify the trigger, source time zone and local deadline before proposing one deduplicated reminder."
+    else:
+        return ""
+    return "Planning only. " + hint + " No external actions authorized."

@@ -95,19 +95,25 @@ def check(root):
         assert 'error' in call('publish',title='Broken',html='bad')
         assert len(call('list'))==2
         item=next(x for x in call('list') if x['id']==key)
+        assert 'error' in call('delete',**item)
+        spaces.resolve(w,owner,'Delete the Reading list Space')
+        assert 'error' in call('delete',**dict(item,version='wrong'))
         assert call('delete',**item)['changed']
         assert call('delete',**item)['duplicate']
         assert 'error' in call('restore',**item)
         assert 'error' in call('delete',**call('list')[0])
         assert 'error' in call('delete',**dict(item,version='different'))
         assert call('deleted')==[item] and len(call('list'))==1
-        restore=lambda:spaces.dispatch(w,lambda:('q','777','512'),dict(action='restore',**item))
+        def restore(mid):
+            identity=lambda:('q','777',mid)
+            spaces.resolve(w,identity,'Restore Reading list')
+            return spaces.dispatch(w,identity,dict(action='restore',**item))
         with patch.object(spaces,'MAX_SPACES',1):
-            try:restore()
+            try:restore('512')
             except ValueError as exc:assert 'Library full' in str(exc)
             else:raise AssertionError('Restore exceeded active library capacity')
             assert call('deleted')==[item]
-        assert restore()['active']
+        assert restore('513')['active']
         assert json.loads(entries.read_text())['entries']==[1,2,3]
     folder=q/'spaces'
     links=w.space_links

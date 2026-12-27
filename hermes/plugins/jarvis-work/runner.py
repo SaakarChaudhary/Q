@@ -83,6 +83,13 @@ evidence: source names, observed facts and dates, up to 800 characters.
         prompt+=("This is an ongoing read-only routine. Complete this occurrence now. "
                  "Use done for a complete verified report. The scheduler owns future occurrences. "
                  "Do not create a new schedule. Keep any reusable method in lesson, without personal data.\n")
+    authored=row.get("details",{}).get("authored",{})
+    if authored and row["cadence"] and not row["expires"]:
+        prompt+=" Report coverage as full, partial or unavailable in a separate coverage field. Judge this occurrence alone. "
+        if authored['effect']=='reminder':
+            context['goal']=authored['trigger']
+            prompt+=work.component('watch_events').prompt(authored)
+            prompt+=" If a verified announcement has no clock, use announcement_only=true, include the exact source link and omit observation. If a match is found, use state done and plan.step finish. Report only source facts, never claim scheduling."
     context["details"]=row.get("details",{})
     gap=context["details"].get("outcome",{}).get("prior_check")
     if gap:
@@ -212,6 +219,13 @@ def review(row,result):
         data["verified_local_artifact"]=dict(filename=path.name,size_bytes=len(actual),format=native["format"],
             sha256=native["digest"],reopened_count=native["count"],content_verified=True)
 
+    routine=bool(row.get("cadence") and not row.get("expires"))
+    if routine:
+        p=row["details"].get("authored",{})
+        if p.get("effect")=="reminder":
+            data["goal"]=p["trigger"]
+            data["required"]={"criteria":["Verify original source, author, quoted timing and relevance to trigger."]}
+            data["observation"]=result.get("observation")
     query="""Perform an independent PRE-DELIVERY acceptance review. Only review, never write or communicate.
 The owner only sees the summary and any delivered file. Check that requested links, concrete recommendations
 and all requested items are actually there. Private evidence alone cannot satisfy those delivery requirements.
@@ -236,6 +250,12 @@ wrong dates, mismatched counts, missing receipts and unsupported conclusions. Fo
 evaluate the actual draft against the requested constraints. Return plain JSON with pass (boolean),
 checks (a JSON array of short STRINGS, each giving one criterion and its supporting evidence), gap (smallest unresolved issue if any).
 """+json.dumps(data,ensure_ascii=False)[:56000]
+    if routine:
+        query=("Review ONLY the facts for this occurrence. The host separately verifies schedule, "
+               "time conversion, reminder creation, future continuation and delivery. Do not require any "
+               "of those receipts. Partial coverage does not invalidate a verified original post. "
+               "Never accept unsupported claims. For an observation independently verify the permalink and "
+               "exact text. The host derives the original X timestamp from the status ID.\n"+query)
     answer=subprocess.run([str(CLI),"-p","q","chat","--query-file","-","--oneshot","-Q",
                 "--max-turns","8","--run-budget","110","-t","web,work-source,whatsapp-history"],
                 input=query,text=True,capture_output=True,timeout=145,
@@ -301,6 +321,9 @@ def run_claim(row,slots):
         result["evidence"]=(prefix+row["evidence"].removeprefix(prefix))[:890]
     prior_evidence=result.get("evidence")
     try:
+        if row.get("details",{}).get("authored",{}).get("effect")=="reminder" and (result.get("observation") or result.get("announcement_only") is True):
+            result.update(state="done",plan=dict(step="finish"))
+            row["details"]["outcome"]["contract"].update(review=True,criteria=["Verify authoritative observation"])
         work.outcomes.check(work,row,result,review)
     except ValueError as exc:
         issue=str(exc) if type(exc)==ValueError and not work.SECRET.search(str(exc)) else "Review could not be completed."
@@ -493,7 +516,15 @@ def run_due(tasks,capacity):
 if __name__=="__main__":
     sys.path.insert(0,str(work.ROOT/"whatsapp"))
     if sys.argv[1:]==["--events"]:
+        try:
+            with work.db() as c:work.authoring.repair(c,int(time.time()))
+            upcoming=work.component('upcoming')
+            upcoming.process(work)
+            upcoming.refresh(work)
+        except Exception as exc:print('Upcoming check deferred',type(exc).__name__,file=sys.stderr)
         work.continuity.reminders(work)
+        try:work.component('verified_outcomes').flush(work)
+        except Exception as exc:print('Memory staging deferred',type(exc).__name__,file=sys.stderr)
         # Direct replies should not wait for a mailbox scan or another model call.
         with work.db() as c:
             ready=c.execute("""SELECT * FROM approvals WHERE state='ready' AND expires>?
