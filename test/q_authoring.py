@@ -123,6 +123,23 @@ class TestPlans(unittest.TestCase):
             with self.assertRaises(ValueError):self.a.preflight(self.w,'777','10',a)
             self.assertEqual(reader.call_count,2)
         with self.assertRaises(ValueError):self.a.preflight(self.w,'777','10',dict(a,effect='notify'))
+    def test_conversational_reschedule(self):
+        w=self.w
+        receipt=w.continuity.reminder_receipt(w,'777','510',[(NOW+7200,'Collect the printed maps.')])
+        key=receipt['records'][0]['id']
+        for n,request in enumerate(('Actually, move the printed maps reminder to 12:15 pm tomorrow.',
+                                    'Move my reminder to collect the printed maps to 2:40 pm tomorrow instead.',
+                                    'Please shift my printed maps reminder to tomorrow at 3 pm.')):
+            event=q_dispatch.Gateway.event(self,520+n,request)
+            response=self.plugin.incoming(event,self.gateway)
+            self.assertIn('Moved',response['text'])
+            self.assertEqual(self.get(key)['revision'],n+2)
+            with self.assertRaises(ValueError):
+                self.a.guard_replacement(w,'777',520+n,dict(action='stop',id=key))
+        self.assertEqual(self.get(key)['due'],epoch('2026-12-28T15:00:00+05:30'))
+        self.assertIsNone(self.a.reschedule(w,'777',555,'Do not move my printed maps reminder to 5 pm tomorrow',None))
+        with w.db() as c:self.assertEqual(c.execute("select count(*) from work").fetchone()[0],1)
+
     def test_generic_edit_does_not_replace_id(self):
         w=self.w
         rec=w.continuity.reminder_receipt(w,'777','105',[(NOW+600,'Collect a package')])['records'][0]

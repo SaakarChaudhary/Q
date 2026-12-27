@@ -106,7 +106,7 @@ def compile_plan(w,args,title,goal,cadence,now,previous=None):
            display_zone='Asia/Kolkata',source_url=data['source_url'] or '',cadence=cadence)
     zone(p['timezone'])
     p['start']=w.timestamp(args['at']) if args.get('at') else prev.get('start',0)
-    p['probe']=args.get('_source_probe') or 'not checked'
+    p['probe']=args.get('_source_probe') or (prev.get('probe') if p['source_url']==prev.get('source_url') else None) or 'not checked'
     if p['probe'] not in ('full','partial','not checked','not applicable'):raise ValueError('Invalid probe state.')
     if p['source_url']:
         u=urlsplit(w.clean(p['source_url'],1000))
@@ -220,7 +220,7 @@ def activate(w,chat,code):
         return 'Watch started. First check '+w.continuity.instant(due)+'. I’ll report any source access gaps.'
 
 
-def control(w,task,revision,action,**fields):
+def control(w,task,revision,action,*,_message_id=None,**fields):
     """Recheck the actual task inside the write lock. UI affordances aren't grants."""
     now=int(time.time())
     with w.db() as c:
@@ -232,6 +232,10 @@ def control(w,task,revision,action,**fields):
                 or c.execute("SELECT 1 FROM approvals WHERE task=? AND state IN ('ready','pending','sending','uncertain','waiting')",(task,)).fetchone()
                 or c.execute("SELECT 1 FROM deliveries WHERE task=? AND status IN ('sending','uncertain','queued')",(task,)).fetchone()):
             raise ValueError('Check the related action in chat first.')
+        if _message_id:
+            c.execute("CREATE TABLE IF NOT EXISTS quick_requests(chat TEXT,mid TEXT,stamp INTEGER,PRIMARY KEY(chat,mid))")
+            if not c.execute("INSERT OR IGNORE INTO quick_requests VALUES(?,?,?)",(r['chat'],str(_message_id),now)).rowcount:
+                raise ValueError('Already handled.')
         p=load(c,task,revision)
         status,due,cadence,title=r['status'],r['due'],r['cadence'],r['title']
         if action!='edit' and fields:raise ValueError('Unexpected changes.')
@@ -420,3 +424,54 @@ a search engine. Return only JSON {"pass":true,"probe":"full|partial|unavailable
         return json.loads(re.sub(r'(?m)^session_id:.*$','',response.stdout).strip().removeprefix('```json').removesuffix('```').strip())
     except (ValueError,OSError,subprocess.SubprocessError):
         raise ValueError("Plan review unavailable. Nothing scheduled. Retry after checking the source.") from None
+
+
+def rescheduling(text):
+    return bool(re.search(r'(?i)\b(?:move|reschedule|shift|push back|change|postpone|bring forward)\b',text)
+                and re.search(r'(?i)\breminder\b',text)
+                and not re.search(r"(?i)\b(?:cancel|stop|delete|remove|don't|never|not)\b",text))
+
+
+def guard_replacement(w,chat,mid,args):
+    with _lock:stamp,text,_=_requests.get((chat,str(mid)),(0,'',0))
+    if time.monotonic()-stamp>600 or not rescheduling(text):return
+    if args['action']=='stop':
+        with w.db() as c:
+            if not c.execute("SELECT 1 FROM work WHERE id=? AND chat=? AND kind='reminder'",(args.get('id'),chat)).fetchone():return
+    raise ValueError('Keep the existing reminder. Use edit_reminder with its id, revision and new at. Never stop it or create another.')
+
+
+def reschedule(w,owner,mid,text,received):
+    """Fast path for one uniquely named reminder and a complete local time."""
+    if not rescheduling(text) or len(text)>400 or w.SECRET.search(text):return
+    raw=' '.join(text.lower().strip(' .!').split())
+    request=re.fullmatch(r'(?:(?:actually|please|ok|okay|great)[, ]+)*(?:can you |could you )?'
+                         r'(?:move|reschedule|shift|change|postpone) (?:my |the )?(.+?) (?:to|for) '
+                         r'(?:(today|tomorrow)(?: at)? )?(\d{1,2}(?::\d\d)?\s*[ap]m)(?: ist)?'
+                         r'(?: (today|tomorrow))?(?: instead| please)?',raw)
+    if not request:return
+    name,before,clock,after=request.groups()
+    if bool(before)==bool(after):return
+    if name.startswith('reminder to '):name=name[12:]
+    elif name.endswith(' reminder'):name=name[:-9]
+    else:return
+    if re.search(r'\b(and|or|except|all|both|instead of)\b',name):return
+    when=w.continuity.dated_reminder(w,'Remind me '+(before or after)+' at '+clock+' to '+name,
+                                     received,int(time.time()))
+    if not when:return
+    def norm(s):return ' '.join(s.casefold().strip(' .!').split())
+    with w.db() as c:
+        rows=c.execute("""SELECT id,revision,title FROM work WHERE kind='reminder'
+            AND status='waiting' AND origin='q' AND worker='q' AND chat=?""",(owner,)).fetchall()
+        matches=[r for r in rows if norm(r['title'])==name]
+        if not matches and len(name.split())>=2:
+            matches=[r for r in rows if norm(r['title']).endswith(' '+name)]
+        if len(matches)>1:return 'Which reminder do you mean? Please give me the full title.'
+        if not matches:return
+        r=matches[0]
+    try:
+        result=control(w,r['id'],r['revision'],'edit',_message_id=mid,due=when[0])
+    except ValueError:
+        return 'I couldn’t verify that change. Please check the reminder in Upcoming.'
+    return 'Moved “'+r['title'].rstrip('.')+'” to '+datetime.fromtimestamp(
+        w.timestamp(result['due']),zone('Asia/Kolkata')).strftime('%d %b at %I:%M %p IST')+'.'

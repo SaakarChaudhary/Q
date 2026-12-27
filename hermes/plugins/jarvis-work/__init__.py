@@ -1062,6 +1062,8 @@ def incoming(event,gateway,**kwargs):
             answer=None
         if answer:return {"_quick":"status","text":answer}
     if plain and not event.reply_to_message_id and str(event.message_id).isdigit():
+        moved=work.authoring.reschedule(work,owner,event.message_id,event.text or '',getattr(event,'timestamp',None))
+        if moved:return dict(_quick='status',text=moved)
         absolute=work.continuity.dated_reminder(work,event.text or '',getattr(event,'timestamp',None),int(time.time()))
         if absolute:
             if not work.continuity.save_reminders(work,owner,event.message_id,[absolute]):
@@ -1346,6 +1348,7 @@ def handle(a,**kwargs):
             action="create"
             a=dict(a,action=action)
 
+        if action in ('stop','set_reminders'):work.authoring.guard_replacement(work,chat,anchor,a)
         if action=="set_reminders":
             items=a.get('reminders')
             if not isinstance(items,list) or not 1<=len(items)<=12:
