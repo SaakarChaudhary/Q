@@ -35,6 +35,7 @@ def _load_component(name):
 authoring=component("authoring")
 adaptive=component("adaptive")
 cron_guard=component("cron_guard")
+reporting=component("reporting")
 voice=component("voice")
 execution=component("execution")
 conversation=component("conversation")
@@ -341,6 +342,8 @@ def _init_schema(con):
       audience TEXT, scope TEXT, approved INTEGER DEFAULT 0, consumed INTEGER DEFAULT 0,
       UNIQUE(origin,source,worker,kind));
     CREATE INDEX IF NOT EXISTS due_work ON work(status,due);
+    CREATE TABLE IF NOT EXISTS coach_events(
+      fingerprint TEXT PRIMARY KEY, task TEXT UNIQUE, created INTEGER, expires INTEGER, disposition TEXT);
     CREATE TABLE IF NOT EXISTS watch_health(
       task TEXT PRIMARY KEY, rev INTEGER NOT NULL, started INTEGER NOT NULL,
       attempts INTEGER NOT NULL, notice INTEGER);
@@ -697,7 +700,7 @@ _WATCH_RETRIES=(30,90,300,900)
 
 
 def _health_hours(now):
-    return 6<=datetime.fromtimestamp(now,continuity.ZONE).hour<22
+    return not reporting.quiet(now)
 
 
 def _watch_episode(c,row,now,degraded):
@@ -913,15 +916,19 @@ def delivery():
     now=int(time.time())
     with db() as c:
         _health_notices(c,now)
+        c.execute("""UPDATE deliveries SET status='cancelled',body='',updated=?
+            WHERE status='queued' AND task IN (SELECT task FROM coach_events WHERE expires<=?)""",(now,now))
         row=c.execute("""SELECT d.*,d.rowid AS seq,w.origin,w.chat,w.approved,w.audience,w.status AS task_status
             FROM deliveries d JOIN work w ON w.id=d.task WHERE d.status='queued' AND d.revision=w.revision
-            AND w.status!='cancelled' AND NOT EXISTS (
+            AND w.status!='cancelled'
+            AND (? OR NOT EXISTS (SELECT 1 FROM coach_events ce WHERE ce.task=d.task))
+            AND NOT EXISTS (
                SELECT 1 FROM watch_health h WHERE h.task=d.task AND h.notice=d.slot
                AND (?=0 OR w.status NOT IN ('waiting','running') OR w.expires<=?))
             AND NOT EXISTS (
                SELECT 1 FROM deliveries pending WHERE pending.task=d.task AND pending.slot=d.slot
                AND pending.status='sending')
-            ORDER BY d.rowid LIMIT 1""",(_health_hours(now),now)).fetchone()
+            ORDER BY d.rowid LIMIT 1""",(_health_hours(now),_health_hours(now),now)).fetchone()
         if not row:
             return
         c.execute("UPDATE deliveries SET status='sending',updated=? WHERE rowid=?",(int(time.time()),row["seq"]))
@@ -934,6 +941,11 @@ def current(d):
                       (d["task"],)).fetchone()
         if not row or row["revision"]!=d["revision"] or row["status"]=="cancelled":
             return False
+        coach=c.execute("SELECT expires FROM coach_events WHERE task=?",(d['task'],)).fetchone()
+        if coach:
+            now=int(time.time())
+            return (not reporting.quiet(now) and coach[0]>now and d['channel']=='telegram'
+                    and d['target']==owner())
         return d["channel"]=="telegram" or (row["approved"] and row["audience"]==d["target"]
                                             and row["expires"] and row["expires"]>time.time())
 
