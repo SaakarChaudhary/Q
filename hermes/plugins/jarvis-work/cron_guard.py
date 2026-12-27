@@ -113,6 +113,22 @@ def notices(w):
     if not (folder/"jobs.json").exists():return
     jobs=json.loads((folder/"jobs.json").read_text())["jobs"]
     now=int(time.time())
+    reporting=w.component("reporting")
+    retry=[]
+    with w.db() as c:
+        reporting.flush(w,c,jobs,now)
+        c.execute("CREATE TABLE IF NOT EXISTS report_retry(job TEXT PRIMARY KEY, started INTEGER)")
+        for j in jobs:
+            key=j["id"]
+            if key not in REPORTS:continue
+            if j.get("last_status")=="ok":
+                c.execute("DELETE FROM report_retry WHERE job=?",(key,))
+            elif (j.get("failure_deliver")=="local" and j.get("deliver")=="telegram:"+str(w.owner())
+                  and reporting.retryable(j,now) and c.execute(
+                    "INSERT OR IGNORE INTO report_retry VALUES(?,?)",(key,now)).rowcount):
+                retry.append(j)
+    for job in retry:
+        reporting.recover(w,job)
     rescues=[item for job in jobs if (item:=silent_reminder(w,folder,job,now))]
     with w.db() as c:
         if rescues:
@@ -133,6 +149,8 @@ def notices(w):
             if j.get("last_status")!="error" and not j.get("last_delivery_error"):continue
             c.execute("INSERT OR IGNORE INTO q_report_issues VALUES(?,?,NULL)",(key,now))
             first,sent=c.execute("SELECT first_seen,notified FROM q_report_issues WHERE job=?",(key,)).fetchone()
+            tried=c.execute("SELECT started FROM report_retry WHERE job=?",(key,)).fetchone()
+            if reporting.quiet(now) or (tried and now-tried[0]<600):continue
             if sent is None and now-first>=180 and not j.get("fire_claim") and not j.get("manual_run_at"):
                 due.append(key)
         if not due:return

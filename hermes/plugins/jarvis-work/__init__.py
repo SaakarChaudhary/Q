@@ -1762,9 +1762,20 @@ def recovery_hint(*,tool_name,args,result,status="",**kwargs):
         return
 
 
+reporting=work.component("reporting")
+
+
 def reply_voice(*,response_text,platform="",**kwargs):
     if str(platform).lower()!="telegram":
-        return work.voice.transform(response_text=response_text,platform=platform,**kwargs)
+        filtered=work.voice.transform(response_text=response_text,platform=platform,**kwargs)
+        if str(platform).lower()=="cron" and isinstance(response_text,str):
+            try:
+                text=reporting.filter_report(work,filtered if filtered is not None else response_text)
+                return text if text!=response_text else filtered
+            except (OSError,ValueError,sqlite3.Error,ImportError,AttributeError,KeyError):
+                memory.LOG.warning("Scheduled report storage unavailable")
+                if reporting.quiet(time.time()):return reporting.SILENT
+        return filtered
     try:
         origin,chat,anchor=identity()
     except (ValueError,OSError,ImportError,sqlite3.Error):
@@ -1833,6 +1844,8 @@ def register(ctx):
         except (OSError,ValueError,KeyError,AttributeError,TypeError):
             return json.dumps(dict(error="Verified document feed unavailable. No watch started."))
         return follow.handle(work,identity,args)
+    ctx.register_tool("q_notepad","q-notes",reporting.SCHEMA,
+                      lambda args,**kwargs:reporting.tool(work,args))
     ctx.register_tool("q_follow_through","jarvis-work",follow.SCHEMA,follow_tool)
     ctx.register_tool("q_call","jarvis-work",phone.SCHEMA,
                       lambda args,**kwargs:phone.handle(work,identity,args))
@@ -1947,11 +1960,8 @@ def policy(tool_name,args,cron=False,*,scripts=False):
             "remote_workbench" in item or "remote_bash" in item or
             re.search(r"(?:^|_)(?:delete|remove|create|update|publish|execute|patch|insert|edit|share|invite|replace|cancel|upload|post|transfer|purchase|grant|revoke|modify|write|submit|add|archive|trash|pay)(?:_|$)",item)):
             if cron:
-                # Existing source-backed task maintenance and scheduler notepads.
+                # Notes have a separate job-bound tool. Never parse shell strings.
                 if item.endswith(("notion_create_pages","notion_update_page")):
-                    continue
-                if item=="terminal" and re.fullmatch(
-                    r"hermes cron notepad [a-zA-Z0-9_-]+ (?:set|delete|list|get)(?: [^;&|$\x60<>\n]*)?",str(args.get("command",""))):
                     continue
                 return {"action":"block","message":"Queue sensitive work for the owner's private review."}
             return {"action":"approve","message":"Can I "+approval_description(item,args)+" this once?",

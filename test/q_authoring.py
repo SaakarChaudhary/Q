@@ -85,7 +85,7 @@ class TestPlans(unittest.TestCase):
             self.assertGreater(self.get(task)['due'],self.clock.return_value)
         with self.w.db() as c:
             self.assertFalse(c.execute("select 1 from work where kind='reminder'").fetchone())
-            self.assertEqual(c.execute("select count(*) from deliveries").fetchone()[0],1)
+            self.assertEqual(c.execute("select count(*) from deliveries").fetchone()[0],0)
             c.execute("UPDATE work SET due=NULL WHERE id=?",(task,))
         self.w.close_db()
         self.w.due_work()

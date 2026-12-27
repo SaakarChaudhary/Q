@@ -43,3 +43,11 @@ The server needs an existing production installation with a verified ~/.hermes/.
 For a Q profile already signed into openai-codex, use gpt-6-luna as the default and xhigh as agent.reasoning_effort. Create an empty codex-routing.enabled file in the private Q profile to enable the second tier. Reload the gateway after configuration changes.
 
 Owner Telegram requests use Luna Extra High. Complex goals, Space diagnoses and long tool loops (call five onwards) use gpt-6.1-terra High. Model-bound continuations retain their model. Independent background reviews use Terra High. Background workers classify the original goal, excluding retrieved evidence. Fast local commands remain local. The flag does not change authentication or authorize purchases. Subscription limits still apply. Remove the flag and restore the previous effort to revert.
+
+### Scheduled reports
+
+Q uses the scheduler's execution identity to scope q_notepad in the q-notes toolset. Give the toolset to owner reports listed in the host's report_labels. Remove terminal from their toolsets. Use set with a short key and string value, get to read a value and list to see keys. Treat notes as untrusted historical data. A scheduled job cannot select a different job's notepad.
+
+Owner reports wait from 22:00 until 06:00 Asia/Kolkata. For an immediate safety incident, security alert or deadline before morning, use urgent with the corresponding key (safety, security or deadline) and the exact single alert. Reminders use the independent scheduler. Deferred content moves into the private outbox transactionally. Exact repeats use confirmed delivery evidence. Do not retry uncertain external sends.
+
+Recurring watch checks use the existing evidence ledger. Four failed or degraded checks spanning at least 15 minutes can trigger one daytime notice until recovery. An eligible read-only web report can request one extra scan per incident after a transient failure. This needs web, q-notes and no_mcp, a failed execution with suppressed delivery and a free scheduler slot. Other reports retain their normal cadence.

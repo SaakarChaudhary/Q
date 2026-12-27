@@ -341,6 +341,9 @@ def _init_schema(con):
       audience TEXT, scope TEXT, approved INTEGER DEFAULT 0, consumed INTEGER DEFAULT 0,
       UNIQUE(origin,source,worker,kind));
     CREATE INDEX IF NOT EXISTS due_work ON work(status,due);
+    CREATE TABLE IF NOT EXISTS watch_health(
+      task TEXT PRIMARY KEY, rev INTEGER NOT NULL, started INTEGER NOT NULL,
+      attempts INTEGER NOT NULL, notice INTEGER);
     CREATE TABLE IF NOT EXISTS request_policy(
       task TEXT PRIMARY KEY, automatic_deadline INTEGER NOT NULL, scheduled_at INTEGER, scope TEXT);
     CREATE TABLE IF NOT EXISTS results(
@@ -689,6 +692,47 @@ def globals_adapter():
     return SimpleNamespace(home=home,owner=owner,component=component,db=db,site=site,view=view,continuity=continuity,execution=execution,shortlist=shortlist,goals=goals,batches=batches,SECRET=SECRET,key=key,planner=planner,timestamp=timestamp,clean=clean)
 
 
+# Extra reads are bounded per episode. A normal scheduled check always wins.
+_WATCH_RETRIES=(30,90,300,900)
+
+
+def _health_hours(now):
+    return 6<=datetime.fromtimestamp(now,continuity.ZONE).hour<22
+
+
+def _watch_episode(c,row,now,degraded):
+    task,rev=row["id"],row["revision"]
+    if not degraded:
+        c.execute("""UPDATE deliveries SET status='cancelled' WHERE task=? AND channel='telegram'
+            AND status='queued' AND slot=(SELECT notice FROM watch_health WHERE task=?)""",(task,task))
+        c.execute("DELETE FROM watch_health WHERE task=?",(task,))
+        return 0
+    c.execute("""INSERT INTO watch_health VALUES(?,?,?,1,NULL)
+        ON CONFLICT(task) DO UPDATE SET
+        started=CASE WHEN rev=excluded.rev THEN started ELSE excluded.started END,
+        attempts=CASE WHEN rev=excluded.rev THEN attempts+1 ELSE 1 END,
+        notice=CASE WHEN rev=excluded.rev THEN notice END,rev=excluded.rev""",(task,rev,now))
+    return c.execute("SELECT attempts FROM watch_health WHERE task=?",(task,)).fetchone()[0]
+
+
+def _health_notices(c,now):
+    # A quiet-hours episode can resolve before morning. Queue only if still active.
+    if not _health_hours(now):
+        return
+    for r in c.execute("""SELECT h.*,w.title,w.chat FROM watch_health h JOIN work w
+            ON w.id=h.task AND w.revision=h.rev WHERE h.notice IS NULL AND h.attempts>=4
+            AND w.changed-h.started>=900 AND w.status='waiting' AND w.due IS NOT NULL
+            AND (w.expires IS NULL OR w.expires>?) LIMIT 12""",(now,)).fetchall():
+        # Separate from positive occurrence slots, including verified partial events.
+        slot=-r["started"]
+        title=" ".join(r["title"].split())[:100]
+        msg=(f'I’ve had trouble checking {title} for {r["attempts"]} checks. '
+             'I’ll keep trying. If this is urgent, check the source directly or send me another link.')
+        c.execute("""INSERT OR IGNORE INTO deliveries(task,slot,channel,target,revision,body,updated)
+            VALUES(?,?,'telegram',?,?,?,?)""",(r["task"],slot,r["chat"],r["rev"],msg,now))
+        c.execute("UPDATE watch_health SET notice=? WHERE task=?",(slot,r["task"]))
+
+
 def finish(job, result, *, proofs=()):
     now=int(time.time())
     with db() as c:
@@ -698,12 +742,27 @@ def finish(job, result, *, proofs=()):
             return
         authored=authoring.load(c,row['id'],row['revision'])
         ongoing=bool(row['cadence'] and not row['expires'])
+        recurring=bool(row["kind"]=="watch" and row["cadence"] and
+                       (not row["expires"] or now<row["expires"]))
+        if recurring and job.get("partial_sources") and result.get("coverage")!="unavailable":
+            result["coverage"]="partial"
         if ongoing and authored:
             authoring.observed(globals_adapter(),c,row,result,authored,now)
         decision=planner.decide(globals_adapter(),c,row,result,now)
         if goals.get(c,row["id"]):
             return goals.progress(c,globals_adapter(),row,result,proofs,now,decision)
+        coverage=result.get("coverage")
         result=coord.validate(result,row)
+        if recurring and coverage in ("partial","unavailable"):
+            result["coverage"]=coverage
+            # An independently reviewed event can be urgent even if another read failed.
+            event=bool(authored and authored.get("effect")=="reminder" and result.get("_checks")
+                       and (result.get("_receipt") or result.get("announcement_only") is True))
+            verified_partial=(coverage=="partial" and result.get("_checks") and
+                              result["state"] in ("done","watch") and decision.get("notify") and
+                              not result.get("_gap") and not row["approved"])
+            if not event and not verified_partial and decision.get("step")!="approval":
+                result.update(state="blocked",temporary=True)
         if result["state"]=="blocked" and decision.get("step") in ("wait","continue"):
             result["temporary"]=True
         # One finished report does not close the recurring request. A stop
@@ -718,7 +777,11 @@ def finish(job, result, *, proofs=()):
         evidence=clean(result["evidence"],900)
         signal=clean(result["signal"],300)
         done=state=="done"
-        if ongoing and blocked:
+        plan=result.get("plan")
+        blocker=plan.get("blocker") if isinstance(plan,dict) else None
+        needs_owner=isinstance(blocker,str) and blocker in execution.OWNER
+        if (recurring and blocked and not result.get("_prepared") and
+                (not needs_owner or (ongoing and blocker!="uncertain_write"))):
             # A failed occurrence has no authority to retire its parent.
             retry=True
             decision.update(step="wait",notify=False)
@@ -735,17 +798,25 @@ def finish(job, result, *, proofs=()):
             status="waiting"
             due=planner.wake(row,decision,now,row["failures"],bool(row["cadence"]))
         slot=row["due"]
-        if row["cadence"] and row["expires"] is None and due:
+        degraded=recurring and (blocked or coverage in ("partial","unavailable"))
+        attempts=0
+        if row["kind"]=="watch" and row["cadence"]:
+            attempts=_watch_episode(c,row,now,degraded and status=="waiting")
+        if recurring and due:
             # Recovery checks and a reply to a question may run off-schedule.
             # The original time for this revision stays the recurring anchor.
             first=c.execute("SELECT min(slot) FROM decisions WHERE task=? AND rev=?",
                             (row["id"],row["revision"])).fetchone()[0] or row["due"]
             period=row["cadence"]*60
             due=first+period*((now-first)//period+1)
-            if retry and row["failures"]<4:
-                due=min(due,now+(30,90,300,900)[row["failures"]])
         if due and authored and authored['windows']:
             due=authoring.slot(authored,now)
+        if (attempts and attempts<=len(_WATCH_RETRIES) and not needs_owner
+                and not result.get("_prepared") and not result.get("_receipt")
+                and not row["approved"] and decision.get("step")!="approval"):
+            early=now+_WATCH_RETRIES[attempts-1]
+            if not authored or authoring.allowed(authored,early):
+                due=min(due,early)
         if row["expires"] and (now>=row["expires"] or (due and due>=row["expires"])):
             if now>=row["expires"]:
                 status="blocked"
@@ -758,18 +829,24 @@ def finish(job, result, *, proofs=()):
         c.execute("""UPDATE work SET status=?,claim=NULL,lease=NULL,due=?,summary=?,evidence=?,
             prior=?,failures=?,changed=? WHERE id=?""",
             (status,due,summary,evidence,row["prior"] if retry else signal,
-             row["failures"]+1 if blocked else 0,now,row["id"]))
+             attempts or (row["failures"]+1 if blocked else 0),now,row["id"]))
         notify=(not retry and (blocked or done or row["mode"]=="each" or
                 (decision.get("notify",True) and signal!=row["prior"] and coord.normal(summary)!=coord.normal(row["summary"]))))
+        if recurring and row['mode']=='change' and notify and not blocked and not done:
+            # A quiet or failed poll in between must not re-announce the same update.
+            recent=c.execute("""SELECT body FROM deliveries WHERE task=? AND revision=? AND target=?
+                AND channel='telegram' AND slot>0 AND updated>? AND status IN ('queued','sending','accepted')
+                ORDER BY slot DESC LIMIT 1""",(row['id'],row['revision'],row['chat'],now-86400)).fetchone()
+            if recent and " ".join(recent[0].split())==" ".join(summary.split()):
+                notify=False
+        if degraded and not blocked:
+            notify=bool(notify and decision.get("notify") and signal!=row["prior"] and not result.get("_prepared"))
         if decision.get("step")=="approval":
             notify=False
         if authored:
             authoring.log_run(c,row,result,now,blocked)
-        if ongoing and blocked and row['failures']==1:
-            # One health message per failure streak, not a fake result or a flood.
-            msg="I couldn’t verify "+row['title'][:130]+". I’m still checking. Next check "+continuity.instant(due)+"."
-            c.execute("""INSERT OR IGNORE INTO deliveries(task,slot,channel,target,revision,body,updated)
-                       VALUES(?,?,'telegram',?,?,?,?)""",(row['id'],slot,row['chat'],row['revision'],msg,now))
+        if attempts>=4:
+            _health_notices(c,now)
         planner.record(c,row,decision,now,due,notify,signal!=row["prior"] and not blocked)
         coord.checkpoint(c,row,result,status,now)
         outcomes.record(c,row,result,status,now)
@@ -813,7 +890,17 @@ def due_work():
         c.execute("""UPDATE deliveries SET status='cancelled' WHERE status='queued' AND EXISTS
             (SELECT 1 FROM work WHERE work.id=deliveries.task AND
             (work.revision!=deliveries.revision OR work.status='cancelled'))""")
+        # Restore lost wakes from committed read decisions only. Coalesce missed
+        # slots into one fresh claim, never requeue a delivery or an approval.
+        c.execute("""UPDATE work SET due=(SELECT wake FROM decisions d WHERE d.task=work.id
+            AND d.rev=work.revision ORDER BY d.slot DESC LIMIT 1) WHERE id IN (
+            SELECT w.id FROM work w JOIN watch_health h ON h.task=w.id AND h.rev=w.revision
+            WHERE w.status='waiting' AND w.kind='watch' AND w.cadence>0 AND w.due IS NULL
+            AND w.origin='q' AND w.worker='q' AND w.approved=0 AND (w.expires IS NULL OR w.expires>?)
+            AND (SELECT step FROM decisions d WHERE d.task=w.id AND d.rev=w.revision
+                 ORDER BY d.slot DESC LIMIT 1)='wait' LIMIT 12)""",(now,))
         authoring.repair(c,now)
+        _health_notices(c,now)
         c.execute("DELETE FROM previews WHERE expires<?",(now,))
         c.execute("DELETE FROM artifacts WHERE created<? AND NOT EXISTS (SELECT 1 FROM plans WHERE plans.artifact=artifacts.digest AND plans.task=artifacts.task)",(now-30*86400,))
         c.execute("DELETE FROM outcome_runs WHERE stamp<?",(now-90*86400,))
@@ -823,13 +910,18 @@ def due_work():
 
 
 def delivery():
+    now=int(time.time())
     with db() as c:
+        _health_notices(c,now)
         row=c.execute("""SELECT d.*,d.rowid AS seq,w.origin,w.chat,w.approved,w.audience,w.status AS task_status
             FROM deliveries d JOIN work w ON w.id=d.task WHERE d.status='queued' AND d.revision=w.revision
             AND w.status!='cancelled' AND NOT EXISTS (
+               SELECT 1 FROM watch_health h WHERE h.task=d.task AND h.notice=d.slot
+               AND (?=0 OR w.status NOT IN ('waiting','running') OR w.expires<=?))
+            AND NOT EXISTS (
                SELECT 1 FROM deliveries pending WHERE pending.task=d.task AND pending.slot=d.slot
                AND pending.status='sending')
-            ORDER BY d.rowid LIMIT 1""").fetchone()
+            ORDER BY d.rowid LIMIT 1""",(_health_hours(now),now)).fetchone()
         if not row:
             return
         c.execute("UPDATE deliveries SET status='sending',updated=? WHERE rowid=?",(int(time.time()),row["seq"]))

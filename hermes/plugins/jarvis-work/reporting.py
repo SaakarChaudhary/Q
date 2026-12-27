@@ -1,0 +1,232 @@
+"""Private scheduled reports. Identity is bound by Hermes, never by model arguments."""
+from contextlib import closing
+from datetime import datetime
+import hashlib
+import json
+from pathlib import Path
+import re
+import sqlite3
+import time
+from zoneinfo import ZoneInfo
+
+ZONE = ZoneInfo('Asia/Kolkata')
+SILENT = '[SILENT]'
+SCHEMA = dict(name='q_notepad',description=(
+    'Private notes for this scheduled job only. Use list, get or set with a short key and a string value. '
+    'No shell. For one genuinely urgent security incident or imminent deadline, use urgent with the exact '
+    'single alert as value and key security, safety or deadline. Return that alert alone.'),
+    parameters=dict(type='object',additionalProperties=False,required=['action'],properties={
+        'action':dict(type='string',enum=['list','get','set','urgent']),
+        'key':dict(type='string',maxLength=128),'value':dict(type='string',maxLength=16000)}))
+
+
+def quiet(now):
+    return not 6 <= datetime.fromtimestamp(now,ZONE).hour < 22
+
+
+def digest(text):
+    return hashlib.sha256(' '.join(text.split()).encode()).hexdigest()
+
+
+def schema(c):
+    c.execute("""CREATE TABLE IF NOT EXISTS report_hold(
+        job TEXT, fingerprint TEXT, created INTEGER, body TEXT, delivery TEXT,
+        PRIMARY KEY(job,fingerprint))""")
+    c.execute("""CREATE TABLE IF NOT EXISTS report_seen(
+        job TEXT, fingerprint TEXT, execution TEXT, created INTEGER,
+        PRIMARY KEY(job,fingerprint,execution))""")
+    c.execute("""CREATE TABLE IF NOT EXISTS report_priority(
+        job TEXT, execution TEXT, fingerprint TEXT, created INTEGER, PRIMARY KEY(job,execution))""")
+
+
+def scope(w):
+    from cron.execution_identity import current_cron_execution
+    from hermes_constants import get_hermes_home
+    run=current_cron_execution()
+    if not run or not run.execution_id or run.job_id not in w.cron_guard.REPORTS:
+        return
+    home=w.home('q')
+    if Path(get_hermes_home()).resolve()!=home.resolve():
+        return
+    jobs=json.loads((home/'cron/jobs.json').read_text())['jobs']
+    if any(j.get('enabled') and j['id']==run.job_id and j.get('deliver')=='telegram:'+str(w.owner())
+           and j.get('schedule',{}).get('kind')=='cron' for j in jobs):
+        return run
+
+
+def tool(w,args):
+    try:
+        run=scope(w)
+        if not run or not isinstance(args,dict) or set(args)-{'action','key','value'}:
+            raise ValueError()
+        from cron import notepad
+        action=args.get('action')
+        key=args.get('key','')
+        value=args.get('value')
+        if action=='list':
+            return json.dumps({'keys':[item['key'] for item in notepad.list_notes(run.job_id)]})
+        if not isinstance(key,str) or not re.fullmatch(r'[a-zA-Z0-9_.:@/-]{1,128}',key):
+            raise ValueError()
+        if action=='get':
+            return json.dumps({'value':notepad.get_note(run.job_id,key)})
+        if not isinstance(value,str) or not value.strip() or len(value.encode())>16000 or w.SECRET.search(value):
+            raise ValueError()
+        if action=='urgent' and key in ('security','safety','deadline') and len(value)<=1500 and '\n' not in value:
+            with w.db() as c:
+                schema(c)
+                c.execute("INSERT OR REPLACE INTO report_priority VALUES(?,?,?,?)",
+                          (run.job_id,run.execution_id,digest(value),int(time.time())))
+            return json.dumps({'marked':True})
+        if action!='set':
+            raise ValueError()
+        notepad.set_note(run.job_id,key,value)
+        return json.dumps({'saved':notepad.get_note(run.job_id,key)==value})
+    except (OSError,sqlite3.Error,ValueError,KeyError,TypeError,ImportError,AttributeError):
+        return json.dumps({'error':'Note unavailable. Keep the report private and retry with a compact non-sensitive record.'})
+
+
+def delivered(folder,job):
+    path=folder/'executions.db'
+    if not path.is_file():
+        return set()
+    with closing(sqlite3.connect(path.as_uri()+'?mode=ro',uri=True,timeout=2)) as db:
+        return {str(x[0]) for x in db.execute("""SELECT id FROM executions WHERE job_id=?
+            AND status='completed' AND delivery_outcome='delivered' ORDER BY started_at DESC LIMIT 100""",(job,))}
+
+
+def filter_report(w,body,now=None):
+    """Keep individual events, suppress confirmed repeats and defer non-urgent overnight text."""
+    now=int(time.time()) if now is None else now
+    run=scope(w)
+    if not run:
+        return body
+    if not body.strip() or re.fullmatch(r'\s*\[?\s*silent\s*\]?\s*',body,re.I):
+        return SILENT
+    if re.search(r'(?i)\b(?:notepad|cron job|scratchpad)\b.{0,100}\b(?:failed|unavailable|couldn.t|unable|carry.forward)\b|(?:couldn.t|failed to|unable to).{0,85}\b(?:notepad|scratchpad)\b',body):
+        body='\n\n'.join(p for p in re.split(r'\n\s*\n',body) if not re.search(r'(?i)\b(?:notepad|cron job|scratchpad)\b',p))
+        if not body.strip():return SILENT
+    job=run.job_id
+    execution=str(run.execution_id)
+    folder=w.home('q')/'cron'
+    try:
+        accepted=delivered(folder,job)
+    except (sqlite3.Error,OSError):
+        accepted=set()
+    with w.db() as c:
+        schema(c)
+        c.execute('DELETE FROM report_priority WHERE created<?',(now-3600,))
+        c.execute('DELETE FROM report_seen WHERE created<?',(now-86400,))
+        urgent=c.execute('SELECT 1 FROM report_priority WHERE job=? AND execution=? AND fingerprint=?',
+                         (job,execution,digest(body))).fetchone()
+        keep=[]
+        for part in dict.fromkeys(re.split(r'\n\s*\n',body.strip())):
+            fp=digest(part)
+            if any(r[0] in accepted for r in c.execute(
+                    "SELECT execution FROM report_seen WHERE job=? AND fingerprint=? AND created>?",
+                    (job,fp,now-86400))):
+                continue
+            held=c.execute("""SELECT h.delivery,d.status FROM report_hold h LEFT JOIN deliveries d
+                ON h.delivery=d.task WHERE h.job=? AND h.fingerprint=? AND h.created>?""",
+                (job,fp,now-86400)).fetchone()
+            if held and (held[1] in ('accepted','queued','sending','uncertain') or not held[0] and not urgent):
+                continue
+            if quiet(now) and not urgent:
+                c.execute("INSERT OR REPLACE INTO report_hold VALUES(?,?,?,?,NULL)",(job,fp,now,part))
+                continue
+            if urgent and held and not held[0]:
+                c.execute('DELETE FROM report_hold WHERE job=? AND fingerprint=?',(job,fp))
+            keep.append(part)
+            c.execute("INSERT OR IGNORE INTO report_seen VALUES(?,?,?,?)",(job,fp,execution,now))
+        return '\n\n'.join(keep) or SILENT
+
+
+def flush(w,c,jobs,now):
+    schema(c)
+    c.execute('DELETE FROM report_hold WHERE created<?',(now-86400,))
+    if quiet(now):
+        return
+    enabled={j['id'] for j in jobs if j.get('enabled') and j.get('deliver')=='telegram:'+str(w.owner())
+             and j['id'] in w.cron_guard.REPORTS and j.get('schedule',{}).get('kind')=='cron'}
+    pending=c.execute('SELECT job,fingerprint,body FROM report_hold WHERE delivery IS NULL ORDER BY created,rowid').fetchall()
+    batches={}
+    for job,fp,part in pending:
+        if job not in enabled:
+            c.execute('DELETE FROM report_hold WHERE job=? AND fingerprint=?',(job,fp))
+            continue
+        group=batches.setdefault(job,[[]])
+        if group[-1] and sum(len(p)+2 for _,p in group[-1])+len(part)>3300:
+            group.append([])
+        group[-1].append((fp,part))
+    for job,groups in batches.items():
+        for batch in groups:
+            uid=w.operations.notice(w,c,'q','\n\n'.join(p for _,p in batch),now)
+            c.executemany("UPDATE report_hold SET delivery=?,body='' WHERE job=? AND fingerprint=?",
+                          [(uid,job,fp) for fp,_ in batch])
+
+
+def retryable(job,now):
+    """Read-only recurring scans only. Never replay a delivery or an external write."""
+    tools=set(job.get('enabled_toolsets') or [])
+    if (not job.get('enabled') or job.get('state')!='scheduled' or job.get('last_status')!='error'
+            or job.get('schedule',{}).get('kind')!='cron'
+            or not {'web','q-notes','no_mcp'}<=tools
+            or tools-{'web','q-notes','no_mcp','shared-agent-context'}
+            or job.get('script') not in (None,'','q-news-scan.py')
+            or any(job.get(k) for k in ('monitor_script','monitor_url','no_agent','last_delivery_error',
+                'last_delivery_unverified','manual_run_at','fire_claim','run_claim','quota_hold_until','hooks'))
+            or not re.search(r'(?i)timeout|timed out|temporar|connection reset|unavailable|\b50[234]\b',
+                             str(job.get('last_error') or ''))):
+        return False
+    try:
+        last=datetime.fromisoformat(job['last_run_at']).timestamp()
+        upcoming=datetime.fromisoformat(job['next_run_at']).timestamp()
+    except (ValueError,TypeError,KeyError):
+        return False
+    return 90<=now-last<=900 and upcoming>now+600
+
+
+def restore_read(job_id,stamp,fingerprint):
+    """Use the scheduler's own job lock and extra-fire restoration contract."""
+    from cron import jobs
+    def apply(records,i,job):
+        now=jobs._hermes_now()
+        if job.get('last_run_at')!=stamp or retry_key(job)!=fingerprint or not retryable(job,now.timestamp()):
+            return False
+        from hermes_constants import get_hermes_home
+        path=Path(get_hermes_home())/'cron/executions.db'
+        with closing(sqlite3.connect(path.as_uri()+'?mode=ro',uri=True,timeout=2)) as db:
+            latest=db.execute("""SELECT status,delivery_outcome FROM executions
+                WHERE job_id=? ORDER BY claimed_at DESC LIMIT 1""",(job_id,)).fetchone()
+        if latest!=('failed','suppressed'):
+            return False
+        records[i]=dict(job,**{jobs.extra_fire.RESTORE_KEY:jobs.extra_fire.restore_target(job)},
+                        manual_run_at=now.isoformat(),next_run_at=now.isoformat(),manual_run_prompt=None)
+        jobs.save_jobs(records)
+        return True
+    return jobs._with_job(job_id,apply)
+
+
+def retry_key(job):
+    return hashlib.sha256(json.dumps([job.get(k) for k in ('prompt','script','enabled_toolsets',
+        'deliver','schedule','next_run_at','last_run_at','failure_deliver')],sort_keys=True).encode()).hexdigest()
+
+
+def recover(w,job):
+    import os
+    import subprocess
+    root=Path.home()/'.hermes/hermes-agent'
+    launcher=root/'.hermes/bin/hermes'
+    if not launcher.is_file():return False
+    env=dict(os.environ,HERMES_HOME=str(w.home('q')))
+    try:
+        python=json.loads(subprocess.check_output([launcher,'--print-runtime-command'],env=env,
+                          stderr=subprocess.DEVNULL,timeout=8))[0]
+        code="""import os,sys,runpy
+sys.path.insert(0,os.getcwd())
+import hermes_bootstrap
+restore=runpy.run_path(sys.argv[1])['restore_read']
+sys.exit(0 if restore(sys.argv[2],sys.argv[3],sys.argv[4]) else 1)"""
+        return subprocess.run([python,'-IB','-c',code,__file__,job['id'],job['last_run_at'],retry_key(job)],
+                   cwd=root,env=env,capture_output=True,timeout=12).returncode==0
+    except (OSError,ValueError,IndexError,subprocess.SubprocessError):
+        return False
