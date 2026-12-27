@@ -290,6 +290,8 @@ def check(w,row,result,judge):
                 x=str(x.get("criterion",""))+" — "+str(x["evidence"])
             tests.append(w.clean(x,650))
         result["_checks"]=tests
+        if report.get("follow_up_verified") is True and result.get("follow_up"):
+            result["_approved_extra"]=result["follow_up"]
 
 
 def hold(row,reason):

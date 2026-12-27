@@ -187,6 +187,9 @@ summary: the COMPLETE message delivered to the owner. It is the only text he see
 signal: short stable identity of the material facts, excluding check time, formatting and phrasing. Reuse prior exactly for no change when supplied.
 evidence: source names, observed facts and dates, up to 800 characters.
 """
+    if (not row.get('cadence') and not row.get('details',{}).get('plus_policy',{}).get('skip')
+            and not row.get('details',{}).get('quantity')):
+        prompt+=work.plus.GUIDE
     prompt+=work.voice.VOICE+"\n"
     request=row["title"]+" "+row["goal"]
     if work.adaptive.response_mode(request) in ("detail","insight","brief"):
@@ -254,6 +257,8 @@ evidence: source names, observed facts and dates, up to 800 characters.
             prompt+="Build the deduplicated shortlist first. Use details.batch.size as the ceiling. Exclude details.batch.exclude. Return active listings with label, source and detail. Other workers check them individually. If size is zero, focus on outstanding next steps only.\n"
     try:
         context["untrusted_records"]=work.coord.linked_context(work,row)
+        if row['details'].get('plus_policy',{}).get('calendar') and not row.get('cadence'):
+            work.plus.calendar_baseline(work,row,context["untrusted_records"],time.time())
     except work.site.HumanStep:
         raise
     except Exception:
@@ -368,6 +373,8 @@ def review(row,result):
         data={"host_history":host_history(row),**data}
         if result.get("coverage") in ("full","partial","unavailable"):
             data["current_coverage"]=result["coverage"]
+    if result.get("follow_up") and not row.get("cadence"):
+        data["optional_follow_up"]=result["follow_up"]
     query="""Perform an independent PRE-DELIVERY acceptance review. Only review, never write or communicate.
 For reports due to the owner, only the summary and any delivered file are visible. Check that requested links,
 concrete recommendations and all items due in this report are actually there. Private evidence alone cannot satisfy those delivery requirements.
@@ -392,6 +399,8 @@ wrong dates, mismatched counts, missing receipts and unsupported conclusions. Fo
 evaluate the actual draft against the requested constraints. Return plain JSON with pass (boolean),
 checks (a JSON array of short STRINGS, each giving one criterion and its supporting evidence), gap (smallest unresolved issue if any).
 """+json.dumps(data,ensure_ascii=False)[:56000]
+    if data.get('optional_follow_up'):
+        query=work.plus.REVIEW+"\n"+query
     if row.get("cadence"):
         query=WATCH_GUIDE+"""Review the current proposed output only. Do not demand a user-facing
 repeat or evidence of universal absence. For quiet monitoring verify the scope and freshness
@@ -414,8 +423,8 @@ Keep every required criterion in checks, including private checks. Never waive a
     return json.loads(text.removeprefix("```json").removesuffix("```").strip())
 
 
-def public_review(prompt):
-    r=subprocess.run([str(CLI),"-p","q","chat",*work.adaptive.worker_options(work.home("q"),review=True),"--query-file","-","--oneshot","-Q",
+def public_review(prompt,*,isolated=False):
+    r=subprocess.run([str(CLI),"-p","q","chat",*(["--ignore-rules"] if isolated else []),*work.adaptive.worker_options(work.home("q"),review=True),"--query-file","-","--oneshot","-Q",
                       "--max-turns","12","--run-budget","170","-t","web,no_mcp"],
                      input=prompt,text=True,capture_output=True,timeout=195,
                      env={**os.environ,"HERMES_HOME":str(work.home("q")),"HERMES_SUPERVISED_CHILD":"1"})
@@ -449,6 +458,13 @@ def interrupted(row):
 
 
 def run_claim(row,slots):
+    if row.get("source","").startswith("plus:calendar:"):
+        if row['expires']<=time.time():return work.finish(row,failure('Monitoring window closed.',False))
+        return work.finish(row,work.plus.calendar_check(work,row))
+    if row.get("source","").startswith("plus:flight:"):
+        data=work.plus.flight_data(work,row)
+        result=work.component("flight_follow").check(work,row,data,lambda prompt:public_review(prompt,isolated=True),time.time())
+        return work.finish(row,result)
     try:
         if "reviews" in row["details"] and row["expires"]>time.time():
             result=work.shortlist.run(work,row,slots,public_review)
@@ -472,6 +488,11 @@ def run_claim(row,slots):
         if row.get("details",{}).get("authored",{}).get("effect")=="reminder" and (result.get("observation") or result.get("announcement_only") is True):
             result.update(state="done",plan=dict(step="finish"))
             row["details"]["outcome"]["contract"].update(review=True,criteria=["Verify authoritative observation"])
+        if "follow_up" in result:
+            try:
+                result["follow_up"]=work.plus.proposed(work,row,result,time.time())
+            except (KeyError,TypeError,ValueError,AttributeError):
+                result.pop("follow_up",None)
         work.outcomes.check(work,row,result,review)
     except ValueError as exc:
         issue=str(exc) if type(exc)==ValueError and not work.SECRET.search(str(exc)) else "Review could not be completed."
@@ -674,6 +695,8 @@ if __name__=="__main__":
             upcoming.refresh(work)
         except Exception as exc:print('Upcoming check deferred',type(exc).__name__,file=sys.stderr)
         work.continuity.reminders(work)
+        try:work.plus.process(work)
+        except Exception as exc:print("Follow-up deferred",type(exc).__name__,file=sys.stderr)
         try:work.component('verified_outcomes').flush(work)
         except Exception as exc:print('Memory staging deferred',type(exc).__name__,file=sys.stderr)
         # Direct replies should not wait for a mailbox scan or another model call.

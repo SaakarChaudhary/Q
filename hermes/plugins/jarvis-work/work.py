@@ -35,6 +35,7 @@ def _load_component(name):
 authoring=component("authoring")
 adaptive=component("adaptive")
 access=component("access")
+plus=component("plus_one")
 cron_guard=component("cron_guard")
 reporting=component("reporting")
 voice=component("voice")
@@ -373,6 +374,7 @@ def _init_schema(con):
       PRIMARY KEY(origin,anchor));
     CREATE INDEX IF NOT EXISTS expiry_previews ON previews(expires);
     """)
+    plus.schema(con)
     coord.schema(con)
     conversation.schema(con)
     goals.schema(con)
@@ -471,6 +473,9 @@ def create(origin, args, chat=None, anchor=None, *, selection=None):
             VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (task,origin,source,worker,kind,goal,title,due,cadence,mode,stop,expires,chat,anchor,now))
         c.execute("INSERT INTO request_policy VALUES(?,?,?,?)",(task,int(automatic),scheduled,None if selection else scope))
+        if anchor:
+            skip,trip,calendar=plus.scope(chat,anchor)
+            c.execute("INSERT OR IGNORE INTO plus_policy VALUES(?,?,?,?)",(task,int(skip),int(trip),int(calendar)))
         coord.attach(c,task,args,now,chat)
         planner.start(c,task,args,now)
         if quantity:
@@ -543,6 +548,8 @@ def manage(origin,chat,anchor,a):
             c.execute("UPDATE approvals SET state='cancelled',changed=? WHERE task=? AND state IN ('pending','ready')",(now,task))
             c.execute("UPDATE work SET status='cancelled',due=NULL,changed=? WHERE id=?",(now,task))
             return view(c.execute("SELECT * FROM work WHERE id=?",(task,)).fetchone())
+        if row["source"].startswith("plus:") and action=="edit":
+            raise ValueError("Stop this automatic watch before changing its scope.")
         if action=="edit" and c.execute("SELECT 1 FROM job_runs WHERE task=? UNION SELECT 1 FROM displayed_lists WHERE task=?",(task,task)).fetchone():
             raise ValueError("Change saved job settings through job_profile so the new scope is reviewed.")
         if action=="stop":
@@ -666,6 +673,8 @@ def claim(task):
         c.execute("UPDATE work SET status='running',claim=?,lease=? WHERE id=?",(token,now+840,task))
         details=coord.detail(c,task)
         if plan:details["authored"]=plan
+        policy=c.execute("SELECT skip,travel,calendar FROM plus_policy WHERE parent=?",(task,)).fetchone()
+        if policy:details['plus_policy']=dict(policy)
         details["goal_state"]=continuity.goal(c,row)
         details["planning"]=planner.details(c,row)
         details["outcome"]=outcomes.context(c,row)
@@ -821,6 +830,11 @@ def finish(job, result, *, proofs=()):
             early=now+_WATCH_RETRIES[attempts-1]
             if not authored or authoring.allowed(authored,early):
                 due=min(due,early)
+        if row["source"].startswith("plus:") and row["expires"] and now>=row["expires"]:
+            c.execute("UPDATE work SET status='completed',claim=NULL,lease=NULL,due=NULL,changed=?,summary=? WHERE id=?",
+                      (now,"Monitoring window closed.",row["id"]))
+            _watch_episode(c,row,now,False)
+            return
         if row["expires"] and (now>=row["expires"] or (due and due>=row["expires"])):
             if now>=row["expires"]:
                 status="blocked"
@@ -830,6 +844,8 @@ def finish(job, result, *, proofs=()):
                 retry=False
             elif due:
                 due=row["expires"]
+        if status=="completed" and done and decision.get("step")!="approval":
+            summary=plus.complete(globals_adapter(),c,row,result,summary,now)
         c.execute("""UPDATE work SET status=?,claim=NULL,lease=NULL,due=?,summary=?,evidence=?,
             prior=?,failures=?,changed=? WHERE id=?""",
             (status,due,summary,evidence,row["prior"] if retry else signal,

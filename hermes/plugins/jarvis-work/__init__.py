@@ -986,6 +986,9 @@ def incoming(event,gateway,**kwargs):
         except ValueError as exc:answer=str(exc)
         return dict(_quick='status',text=answer)
     if plain and not getattr(raw,'quote',None) and origin=='q' and 0<len(event.text or '')<=4000:
+        work.plus.remember(owner,event.message_id,event.text)
+        stopped=work.plus.stop(work,owner,event.text)
+        if stopped:return dict(_quick='status',text=stopped,route='flight_stop')
         brief=re.sub(r'https?://\S+', '[source]', event.text)
         if memory.safe(work,brief):work.authoring.remember_request(owner,event.message_id,brief)
     call_command=phone.COMMAND.fullmatch((event.text or "").strip())
@@ -1622,6 +1625,9 @@ def before_turn(**kwargs):
         "Keep exact quotes, code and approvals intact.")
     if re.search(r"(?i)https://|\b(website|portal|account|login|log in|sign in|vault|dashboard|workspace|browser|spreadsheet|calculate|compute)\b",message):
         result["context"]+=" "+work.access.GUIDE
+    if not work.plus.SKIP.search(message) and not adaptive.greeting(message):
+        if work.plus.TRIP.search(message):result["context"]+=" "+work.plus.TRAVEL
+        elif work.voice.acknowledgement(message):result["context"]+=" "+work.plus.CHAT
     pinned=_delivery_refs.get((chat,str(anchor)))
     if pinned:
         index=sent("q")
@@ -1667,11 +1673,6 @@ def before_turn(**kwargs):
     if len(message)>12 and work.voice.acknowledgement(message):
         hint=work.component("next_step").suggest(message,{'calendar':False,'web':True})
         if hint:result["context"]+=" "+hint
-    if work.voice.acknowledgement(message) and not (follow.get("purpose") or follow.get("related")):
-        result["context"]+=(" For delegated work, do the request plus one. Before replying, complete one useful, "
-            "safe and reversible follow-through within the owner's scope. Check related work, remove a duplicate, "
-            "verify the result independently or prepare the next input. If permission is missing, ask one "
-            "specific question only when it matters. No new recurring jobs, messages or private imports without consent.")
     if follow.get('purpose') or follow.get('related'):
         result['context']+=(" Do the request plus one useful step. Check existing tools, records and related Spaces first. "
             "Do the safe, authorized next step now and mention the verified result briefly. If blocked by missing data "

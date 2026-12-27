@@ -73,3 +73,14 @@ Q keeps the authenticated mail, calendar, app and public research routes. An exa
 Vault's Q access filter lists sign-in grants. New logins are private unless enabled for the displayed hostname. Rotating or revoking a Vault grant invalidates its bound browser state on the next read. Manually connected sessions are independent. Disconnect those in Connect Q or at the provider. The assistant receives permitted page results. Never put passwords, login codes or session data in a task or calculation.
 
 Only the Q worker holding an active owner task claim may call q_task_compute. It uses a fresh offline q-computer container without saved workspace files, network access or a persistent desktop. Check the exit code and truncation before relying on a result. File-producing chat work continues to use q_computer. The separate q_vm is for explicitly requested persistent desktop work. Approval and receipt requirements on actions remain unchanged.
+
+## After a task succeeds
+
+For an owner task Q considers one useful next step. First complete the original request. For new one-off delegated work the worker may propose a short prepared result or a specific question. The existing independent reviewer must accept the extra separately. An optional extra cannot authorize sending, spending, modifying a calendar or creating arbitrary tasks. An explicit “nothing else” or “no tracking” suppresses follow-through.
+
+Automatic monitoring requires a matching original request, a bounded supported case and Telegram acceptance of the parent result. Tracking uses independent tasks in the existing scheduler. Follow-ups never create more follow-ups.
+
+- A confirmed single flight within 36 hours can trigger a public status check every 30 minutes starting up to 12 hours before departure. Only the flight number, airport pair and date are used for lookups. A change needs a second matching lookup. Tracking ends on verified arrival, cancellation or eight hours after scheduled departure. Say “stop tracking” with the flight number to cancel. On the computer delivery path a pass also needs matching flight metadata and a verifiable single-page PDF. An image-only or ambiguous PDF may require clarification.
+- For one confirmed calendar event already linked to an owner task, Q can recheck the same calendar item for a changed start or cancellation. Monitoring ends on the first change or at the original start, at most a day later. The confirmation includes a stop command.
+
+Run python3 -B test/q_plus_one.py --docker to exercise the additional isolated PDF fixture. These tests never contact an airline or send a Telegram message.
