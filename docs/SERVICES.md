@@ -37,3 +37,9 @@ The maintainer release command is `bash deploy/release-q.sh --apply` on Q main w
 Use `--local` for local validation or `--snapshot` to publish without restarting a service. The default `--check` inspects the committed tree against an existing server. The runtime upgrade manages the Python modules and tool catalog. The VM image, Spaces server, Vault and bridge services have separate installation lifecycles.
 
 The server needs an existing production installation with a verified ~/.hermes/.q-production.json baseline containing a revision and a files map of repository paths to SHA-256 hashes. Create this only from a known, verified release. The upgrade checks for local drift, backs up changed modules, verifies the installed code and records the revision. Optional host overrides for origin, aliases, report_labels, inbox_job and excluded_names belong in ~/.hermes/jarvis-work/.q-host.json with mode 0600. Keep both files off GitHub. Use the portable installer for a new installation.
+
+## Q Codex routing
+
+For a Q profile already signed into openai-codex, use gpt-6-luna as the default and xhigh as agent.reasoning_effort. Create an empty codex-routing.enabled file in the private Q profile to enable the second tier. Reload the gateway after configuration changes.
+
+Owner Telegram requests use Luna Extra High. Complex goals, Space diagnoses and long tool loops (call five onwards) use gpt-6.1-terra High. Model-bound continuations retain their model. Independent background reviews use Terra High. Background workers classify the original goal, excluding retrieved evidence. Fast local commands remain local. The flag does not change authentication or authorize purchases. Subscription limits still apply. Remove the flag and restore the previous effort to revert.

@@ -293,3 +293,43 @@ def quoted_edits():
 
 quoted_edits()
 mixed_directives()
+
+
+def codex_routes():
+    from tempfile import TemporaryDirectory
+    base=dict(platform="telegram",session_id="routing",model="gpt-6-luna",
+              provider="openai-codex",api_mode="codex_responses",q_codex_routing=True)
+    tool_pair=[dict(type="function_call",call_id="test"),dict(type="function_call_output",call_id="test")]
+    request=dict(model=base["model"],reasoning=dict(effort="xhigh",summary="auto"),
+                 include=["reasoning.encrypted_content","web_search_call.action.sources"],
+                 input=[dict(type="reasoning",encrypted_content="fixture"),*tool_pair])
+    for turn,text in (("simple","Summarize this email"),("complex","Build a budget tracker Space"),
+                      ("audit","Investigate a database incident"),("reminder","Remind me to review the launch plan")):
+        adaptive.before_turn(user_message=text,turn_id=turn,**base)
+    def route(turn,payload=request,**opts):
+        result=adaptive.adapt(request=payload,turn_id=turn,**dict(base,**opts))
+        sent=(result or {}).get("request",payload)
+        return sent["model"],sent["reasoning"]["effort"]
+    assert route("complex")==route("audit")==adaptive.TERRA
+    assert route("simple")==route("reminder")==adaptive.LUNA
+    assert route("simple",api_call_count=5)==adaptive.TERRA
+    assert route("complex",session_id="other")==route("complex",q_codex_routing=False)==adaptive.LUNA
+    assert route("complex",provider="other")==route("complex",platform="other")==adaptive.LUNA
+    assert route("complex",dict(request,previous_response_id="bound"))==adaptive.LUNA
+    assert route("complex",dict(request,reasoning=dict(effort="low")))==("gpt-6-luna","low")
+    sent=adaptive.adapt(request=request,turn_id="complex",**base)["request"]
+    assert sent["input"]==tool_pair and sent["include"]==request["include"][1:]
+    assert request["model"]==base["model"] and len(request["input"])==3
+    with TemporaryDirectory() as tmp:
+        home=Path(tmp)
+        assert not adaptive.worker_options(home,"Audit")
+        (home/"codex-routing.enabled").touch()
+        for goal,review,expected in [("Check for new mail",False,adaptive.LUNA),
+                                      ("Research and compare alternatives",False,adaptive.TERRA),
+                                      ("",True,adaptive.TERRA)]:
+            assert adaptive.worker_options(home,goal,review=review)==[
+                "--provider","openai-codex","--model",expected[0],"--reasoning",expected[1]]
+    print("PASS Codex subscription routing, escalation, state isolation and background work")
+
+
+codex_routes()

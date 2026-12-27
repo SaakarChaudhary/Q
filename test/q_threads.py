@@ -205,6 +205,18 @@ with tempfile.TemporaryDirectory() as tmp,patch.object(Path,'home',return_value=
  assert not plugin.adaptive.selected_edit("session","305","shorten and send it","Draft")
  print("PASS Selected edit preserves instructions and the quoted pair, excludes the newer topic and disables tools")
 
+ # Route the same way through the actual owner plugin registration.
+ (h/'profiles/q/codex-routing.enabled').touch()
+ context(306,"Audit this implementation")
+ routed=dict(params,turn_id="306",model="gpt-6-luna")
+ incoming=dict(model="gpt-6-luna",reasoning=dict(effort="xhigh"),input=[])
+ payload=plugin.route_request(request=incoming,**routed)["request"]
+ assert payload["model"]=="gpt-6.1-terra" and payload["reasoning"]["effort"]=="high"
+ with patch.object(plugin,'identity',return_value=('jarvis','777','306')):
+  assert not plugin.route_request(request=incoming,**routed)
+ (h/'profiles/q/codex-routing.enabled').unlink()
+ print("PASS Owner Codex routing is confined to the opted-in Q profile")
+
  # A local agenda should never wait for a tool loop or mistake missing sources for a free day.
  from datetime import datetime,timedelta
  stamp=1800000000

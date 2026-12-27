@@ -1535,6 +1535,16 @@ _vm_turns={}
 _literal_turns={}
 
 
+def route_request(**kwargs):
+    enabled=False
+    if kwargs.get("provider")=="openai-codex" and str(kwargs.get("platform","")).lower()=="telegram":
+        try:
+            enabled=identity()[0]=="q" and (work.home("q")/"codex-routing.enabled").is_file()
+        except (ValueError,ImportError,OSError,sqlite3.Error):
+            pass
+    return adaptive.adapt(**dict(kwargs,q_codex_routing=enabled))
+
+
 def before_turn(**kwargs):
     message=kwargs.get("user_message")
     if (str(kwargs.get('platform','')).lower()=='telegram' and not kwargs.get('parent_session_id') and _space_reports):
@@ -1544,6 +1554,7 @@ def before_turn(**kwargs):
         except (ValueError,sqlite3.Error,OSError,ImportError):
             report=''
         if report:
+            adaptive.before_turn(**dict(kwargs,user_message="Diagnose a Space failure"))
             # Hermes can supply a list of multimodal blocks or an empty caption.
             # Keep all tools and the preceding turn available, even for "this didn't work".
             return {"context":report}
@@ -1840,7 +1851,7 @@ def register(ctx):
     ctx.register_hook("transform_llm_output",reply_voice)
     ctx.register_hook("pre_llm_call",before_turn)
     ctx.register_hook("transform_tool_result",recovery_hint)
-    ctx.register_middleware("llm_request",adaptive.adapt)
+    ctx.register_middleware("llm_request",route_request)
     ctx.register_hook("pre_gateway_dispatch",dispatch_turn)
     ctx.register_hook("pre_tool_call",guard)
 
