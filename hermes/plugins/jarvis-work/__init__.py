@@ -1039,6 +1039,18 @@ def incoming(event,gateway,**kwargs):
                                 account=getattr(event,"_q_account",None),history=activity_for(owner))
             return
         if (BASE/"jarvis-work/app_connections.py").is_file() and not work.SECRET.search(event.text or ""):
+            signin=re.fullmatch(r"(?i)(?:please )?(?:connect|log in to|login to|sign in to|sign into|let me (?:log|sign) in to) (?:https://)?([a-z0-9.-]+[.][a-z]{2,63})/?[.!]?",event.text.strip())
+            if signin:
+                host=signin[1].lower()
+                if host in ('x.com','twitter.com','www.x.com'):
+                    return {"_quick":"app","intent":("connect","twitter")}
+                if host in ('google.com','accounts.google.com','www.google.com'):
+                    return {"_quick":"app","intent":("connect","googlesuper")}
+                handoff=work.component("handoff")
+                if handoff.allowed(host):
+                    with work.db() as c:
+                        handoff.request(work,c,'https://'+host,int(time.time()))
+                    return {"_quick":"status","text":"Use the sign-in button for "+host+" on your Mac.","route":"site_login"}
             intent=app_connections().command(event.text or "")
             if intent:
                 return {"_quick":"app","intent":intent}
@@ -1340,6 +1352,9 @@ def export(origin,a):
     return dict(rows=len(rows),attachment="MEDIA:"+f.name)
 
 
+_read_goals={}
+
+
 def handle(a,**kwargs):
     try:
         origin,chat,anchor=identity()
@@ -1391,12 +1406,33 @@ def handle(a,**kwargs):
                 result=work.site.public_page(url)
             if work.SECRET.search(json.dumps(result)):
                 raise ValueError("Private page data withheld")
+            page=result.get("untrusted_page",result)
+            if (origin=="q" and ((isinstance(page,dict) and page.get("login_required") is True)
+                                 or result.get("gate") in ("login","challenge"))):
+                site=work.site.origin(url)
+                stamp,question=_read_goals.get((chat,str(anchor)),(0,""))
+                if time.monotonic()-stamp<300 and url in question:
+                    step=work.site.HumanStep(site,result.get("gate") or "login")
+                    pending=work.component("handoff").defer_read(work,chat,anchor,url,question,step)
+                    if pending:
+                        result=dict(unavailable=True,gate=step.kind,signin_requested=True,
+                                    reason="A sign-in request is pending. Do not ask for credentials.")
         elif action=="site_read":
             url=work.clean(a["url"],450)
-            if work.site.waiting_challenge(work,url):
-                result={"unavailable":True,"gate":"challenge","reason":"Waiting for verification in Connect Q."}
+            if re.fullmatch(r"https://x[.]com/[a-zA-Z0-9_]{1,15}(?:/with_replies)?",url):
+                result=work.component("x_access").read(url)
             else:
-                result=work.site.inspect(work,url,follow=a.get("follow"))
+                try:
+                    if work.site.waiting_challenge(work,url):
+                        raise work.site.HumanStep(work.site.origin(url),"challenge")
+                    result=work.site.inspect(work,url,follow=a.get("follow"))
+                except work.site.HumanStep as step:
+                    stamp,question=_read_goals.get((chat,str(anchor)),(0,""))
+                    goal=question if time.monotonic()-stamp<300 and url in question else ""
+                    pending=(origin=="q" and step.kind in ("challenge","login") and
+                             work.component("handoff").defer_read(work,chat,anchor,url,goal,step))
+                    result=dict(unavailable=True,gate=step.kind,signin_requested=bool(pending),
+                                reason="Check the private sign-in request. Never ask for credentials." if pending else str(step))
         elif action in work.outcomes.ACTIONS:
             result=work.outcomes.tools(work,a)
         elif action in work.operations.ACTIONS:
@@ -1571,6 +1607,9 @@ def before_turn(**kwargs):
     vm_request=origin=="q" and re.search(r"(?i)\b(vm|virtual machine|virtual desktop|always.on computer|xdotool)\b",message)
     if vm_request:
         _vm_turns[chat]=anchor
+    if origin=="q" and "https://" in message and len(message)<=900 and not work.SECRET.search(message):
+        _read_goals[chat,str(anchor)]=(time.monotonic(),message)
+        while len(_read_goals)>64:_read_goals.pop(next(iter(_read_goals)))
     result=adaptive.before_turn(**dict(kwargs,compact_history=origin=="q"))
     if vm_request:
         result=dict(result or {})

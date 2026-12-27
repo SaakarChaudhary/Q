@@ -84,7 +84,7 @@ class Checks(unittest.IsolatedAsyncioTestCase):
         gate=asyncio.Event()
         async def wait(seconds):
             await gate.wait()
-        with patch.object(apps,'Router',return_value=client),patch.object(apps,'directory',return_value={'linear':'linear'}),patch.object(apps,'DIRECTORY',Path(__file__)),patch.object(apps.asyncio,'sleep',wait):
+        with patch.object(apps,'Router',return_value=client),patch.object(apps,'directory',return_value={'linear':'linear'}),patch.object(apps,'DIRECTORY',Path(__file__)),patch.object(apps.time,'time',return_value=Path(__file__).stat().st_mtime),patch.object(apps.asyncio,'sleep',wait):
             intent=apps.command(event.text)
             self.assertEqual(intent,("read","linear"))
             self.assertIsNone(apps.command('find my linear issues and delete them'))

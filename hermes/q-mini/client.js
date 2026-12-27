@@ -1,7 +1,7 @@
 (() => {
   'use strict';
   const $ = selector => document.querySelector(selector);
-  const status = $('p');
+  const status = $('body > p');
   const header = $('header');
   const main = $('main');
   const list = $('ul');
@@ -314,7 +314,52 @@
     }
   };
 
+  function showConnect(view, data) {
+    // Only display a hostname. The request path comes from the validated launch ID.
+    if (data.id !== view.id || !/^[a-f0-9]{32}$/.test(view.id) ||
+        typeof data.requested !== 'boolean' || typeof data.host !== 'string' ||
+        data.host.length > 253 || !data.host.split('.').every(label =>
+          /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label))) throw Error();
+    const panel = $('#connect');
+    const button = $('#connect-confirm');
+    const message = $('#connect-status');
+    const sent = 'Request sent. Check your Mac to finish signing in.';
+    $('#title').textContent = 'Sign in';
+    $('#connect-host').textContent = data.host;
+    message.textContent = data.requested ? sent : '';
+    button.hidden = data.requested;
+    button.disabled = data.requested;
+    panel.hidden = false;
+    view.close = () => {
+      panel.hidden = true;
+      button.onclick = null;
+      $('#connect-host').textContent = '';
+      message.textContent = '';
+    };
+    button.onclick = async () => {
+      if (button.disabled || selection !== view) return;
+      button.disabled = true;
+      message.textContent = 'Sending request…';
+      try {
+        const reply = await request('connect/' + view.id);
+        if (selection !== view) return;
+        if (reply?.requested !== true) throw Error();
+        button.hidden = true;
+        message.textContent = sent;
+      } catch (error) {
+        if (selection !== view) return;
+        if (error.message === '403') message.textContent = 'Reopen this request in Telegram.';
+        else if (error.message === '404') message.textContent = 'This sign-in request is unavailable.';
+        else {
+          message.textContent = 'Couldn’t confirm the request. Try again.';
+          button.disabled = false;
+        }
+      }
+    };
+  }
+
   async function show(id) {
+    if (id !== 'spaces' && (typeof id !== 'string' || !/^[a-f0-9]{32}$/.test(id))) return;
     menu.close();
     selection?.close?.();
     const library = id === 'spaces';
@@ -339,6 +384,7 @@
         const formatter = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric', year: 'numeric' });
         list.replaceChildren(vaultCard(), ...result.map(app => card(app, formatter)));
       } else {
+        if (result.native === 'connect') return showConnect(view, result);
         $('#title').textContent = result.title;
         if (result.native==='reminders') {
           const container=document.createElement('div');

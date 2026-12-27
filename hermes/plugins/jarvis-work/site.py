@@ -828,7 +828,7 @@ if __name__=="__main__":
         with sqlite3.connect(path.as_uri()+"?mode=ro",uri=True) as c:
             names=[r[0] for r in c.execute("""SELECT DISTINCT p.site FROM site_pauses p JOIN work w
                 ON p.task=w.id AND p.revision=w.revision WHERE p.resumed IS NULL AND w.status='blocked'
-                AND w.origin='q' AND w.expires>?
+                AND w.origin='q' AND (w.expires IS NULL OR w.expires>?)
                 UNION SELECT p.site FROM goal_site_holds p JOIN work w ON w.id=p.task
                 AND w.revision=p.revision WHERE w.origin='q' AND w.expires>? AND w.status IN ('waiting','running')""",
                 (time.time(),time.time()))]

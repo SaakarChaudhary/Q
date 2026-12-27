@@ -32,13 +32,15 @@ def pause(w,c,task,revision,step,now,claim=None):
     c.execute("UPDATE plans SET decision='Waiting for site verification' WHERE task=?",(task,))
     c.execute("INSERT OR IGNORE INTO journal VALUES(?,?,?,?,?)",(task,revision,"site_pause",w.key(site,generation),now))
     if not old or old["generation"]!=generation:
-        w.operations.notice(w,c,"q",summary,now,task=task)
+        if not w.component("handoff").request(w,c,site,now,task=task):
+            w.operations.notice(w,c,"q",summary,now,task=task)
     return True
 
 
 def resume_connected(w):
     now=int(time.time())
     w.site.prune(w.ROOT)
+    w.component("handoff").sweep(w)
     with w.db() as c:
         waiting=c.execute("""SELECT DISTINCT p.site,p.generation FROM site_pauses p JOIN work w
            ON p.task=w.id AND p.revision=w.revision WHERE p.resumed IS NULL AND w.status='blocked'

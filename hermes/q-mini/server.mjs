@@ -2,7 +2,7 @@ import { gzip, gzipSync } from 'node:zlib';
 import { createServer } from 'node:http';
 import { createHash, createPublicKey, randomBytes, verify } from 'node:crypto';
 import {
-  closeSync, constants, fstatSync, mkdirSync, openSync, readFileSync, readdirSync,
+  closeSync, constants, fstatSync, linkSync, mkdirSync, openSync, readFileSync, readdirSync,
   realpathSync, renameSync, unlinkSync, writeFileSync
 } from 'node:fs';
 import { join } from 'node:path';
@@ -71,6 +71,45 @@ function readJSON(path, limit, cache, project) {
   } finally { closeSync(fd); }
 }
 
+function readConnect(dir, id) {
+  let record;
+  try { record = readJSON(join(dir, '.connect-' + id), 4096); }
+  catch (error) { return error.code === 'ENOENT' ? undefined : null; }
+  const now = seconds();
+  if (!object(record) || Object.keys(record).length !== 4 || record.id !== id ||
+      record.kind !== 'mac' || !Number.isSafeInteger(record.expires) ||
+      record.expires <= now || record.expires > now + 86400 ||
+      typeof record.host !== 'string' || record.host.length > 253 ||
+      !record.host.split('.').every(label => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label))) return null;
+  return record;
+}
+
+function connectRequested(path, id) {
+  try {
+    const record = readJSON(path, 256);
+    if (!object(record) || record.id !== id || !Number.isSafeInteger(record.requested) ||
+        record.requested <= 0) throw Error('Invalid request');
+    return true;
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+    return false;
+  }
+}
+
+// Publish a complete record without replacing a concurrent or earlier request.
+function requestConnect(path, id) {
+  const temp = path + '.' + randomBytes(16).toString('hex') + '.tmp';
+  const fd = openSync(temp, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_SYNC, 0o600);
+  try {
+    try { writeFileSync(fd, JSON.stringify({ id, requested: seconds() })); }
+    finally { closeSync(fd); }
+    try { linkSync(temp, path); }
+    catch (error) {
+      if (error.code !== 'EEXIST' || !connectRequested(path, id)) throw error;
+    }
+  } finally { unlinkSync(temp); }
+}
+
 function readApp(dir, id, cache) {
   try {
     const app = readJSON(join(dir, id + '.json'), 2 * 1024 * 1024, cache, record => {
@@ -88,9 +127,12 @@ function readApp(dir, id, cache) {
 
 function library(dir, cache) {
   const cards = [];
-  for (const name of readdirSync(dir)) {
+  const names = new Set(readdirSync(dir));
+  for (const name of names) {
     if (!/^[a-f0-9]{32}\.json$/.test(name)) continue;
-    const app = readApp(dir, name.slice(0, 32), cache);
+    const id = name.slice(0, 32);
+    if (names.has('.connect-' + id)) continue;
+    const app = readApp(dir, id, cache);
     if (app) cards.push({ id: app.id, title: app.title, updated: app.updated });
   }
   return cards.sort((a, b) => b.updated - a.updated || a.id.localeCompare(b.id));
@@ -285,9 +327,21 @@ export function miniServer({ bot, owner, appDir, stateDir, key = telegramKey }) 
         } catch { return send(503); }
       }
       if (req.url === '/q-app/library') return send(200, library(appDir, metadata));
-      const match = /^\/q-app\/(open|state)\/([a-f0-9]{32})$/.exec(req.url);
+      const match = /^\/q-app\/(open|state|connect)\/([a-f0-9]{32})$/.exec(req.url);
       if (!match) return send(404);
       const [, action, id] = match;
+      if (action === 'connect' && await body(req, 0) !== '') return send(400);
+      if (until <= seconds()) return send(403);
+      const connect = readConnect(appDir, id);
+      if (connect !== undefined || action === 'connect') {
+        if (!connect || action === 'state') return send(404);
+        const path = join(stateDir, '.connect-' + id);
+        if (action === 'connect') {
+          requestConnect(path, id);
+          return send(200, { requested: true });
+        }
+        return send(200, { native: 'connect', id, host: connect.host, requested: connectRequested(path, id) });
+      }
       interaction = { id, action };
       let input;
       if (action === 'state') {
@@ -430,6 +484,13 @@ header {padding:6px 12px}
  --line:#d9d9d9;--surface:#fff;--base:#f2f2f2;--glass:#ffffffba;--rim:#0001;--shine:white;background:var(--base)}
  li button:hover:not(:active){background:#00000006}
  iframe{background:var(--base)}}
+#connect { width:min(100%,26rem); margin:auto; padding:24px; text-align:center; overflow:auto }
+#connect h2 { font-size:1.4rem; font-weight:600 }
+#connect p { padding:12px 0 }
+#connect button { width:100%; margin-top:8px; background:var(--accent); color:var(--base); font-weight:600 }
+#connect button:focus-visible { outline-color:var(--base); outline-offset:-5px }
+#connect button:is(:disabled,:active) { opacity:.7 }
+#connect-status { color:var(--ink); font-weight:500 }
 /* BEGIN SPACE BAR */
 :root{--q-family:-apple-system,BlinkMacSystemFont,"Segoe UI",system-ui,sans-serif;font-family:var(--q-family)}
 header:not([hidden]) {

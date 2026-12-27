@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash, generateKeyPairSync, sign } from 'node:crypto';
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, statSync, readdirSync, mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { once } from 'node:events';
@@ -97,6 +97,66 @@ test('only fresh signed owner data for this bot works, once', async t => {
   assert.equal((await post('session', null, good.replace('unused', 'replay'))).status, 403);
   assert.equal((await post('open/' + a, token, '', { origin: 'null' })).status, 403);
   assert.equal((await post('state/' + a, token, '', { origin: 'null' })).status, 403);
+});
+
+test('Mac handoff stays private and publishes one complete request only after confirmation', async t => {
+  const { get, post, login, appDir, stateDir } = await fixture(t);
+  const path = join(stateDir, '.connect-' + b);
+  const host = 'accounts.example.test';
+  writeFileSync(join(appDir, '.connect-' + b), JSON.stringify({ id: b, host, kind: 'mac', expires: now + 600 }));
+  const endpoint = 'connect/' + b;
+  const token = await login();
+  assert.equal((await get(endpoint)).status, 404);
+  assert.equal((await post(endpoint)).status, 403);
+  assert.equal((await post(endpoint, token, '', { origin: 'null' })).status, 403);
+  assert.equal((await post(endpoint, token, '{"host":"other.test"}')).status, 400);
+  assert.equal((await post('connect/' + a, token)).status, 404);
+  assert.deepEqual((await (await post('library', token)).json()).map(app => app.id), [a]);
+  const open = async () => (await post('open/' + b, token)).json();
+  const expected = { native: 'connect', id: b, host, requested: false };
+  assert.deepEqual(await open(), expected);
+  assert.equal(existsSync(path), false);
+  const confirm = async session => {
+    const response = await post(endpoint, session);
+    assert.equal(response.status, 200);
+    assert.deepEqual(await response.json(), { requested: true });
+  };
+  const second = await login();
+  await Promise.all([confirm(token), confirm(second)]);
+  const record = JSON.parse(readFileSync(path, 'utf8'));
+  assert.deepEqual(record, { id: b, requested: record.requested });
+  assert.ok(Number.isInteger(record.requested) && record.requested >= now && record.requested <= Date.now()/1000);
+  const stat = statSync(path, { bigint: true });
+  assert.equal(stat.mode & 0o777n, 0o600n);
+  await confirm(token);
+  assert.equal(statSync(path, { bigint: true }).ctimeNs, stat.ctimeNs);
+  assert.deepEqual(await open(), { ...expected, requested: true });
+  assert.deepEqual(readdirSync(stateDir), ['.connect-' + b]);
+});
+
+test('Mac handoff revalidates metadata on confirmation and rejects unsafe records', async t => {
+  const { login, post, appDir, stateDir } = await fixture(t);
+  const token = await login();
+  const path = join(appDir, '.connect-' + a);
+  const publish = changes => writeFileSync(path, JSON.stringify({
+    id: a, host: 'login.example.test', expires: now + 600, kind: 'mac', ...changes
+  }));
+  publish({});
+  assert.deepEqual(await (await post('library', token)).json(), []);
+  assert.equal((await post('state/' + a, token, '{"revision":null,"value":{}}')).status, 404);
+  assert.equal((await (await post('open/' + a, token)).json()).native, 'connect');
+  for (const changes of [{ id: b }, { expires: now }, { expires: now + 90000 }, { expires: now + .5 },
+    { kind: 'other' }, { url: 'https://example.test' }, ...['', 'A.test', 'example.test/path',
+      'user@host', 'host:443', 'https://host', 'a..b', '-a.test', 'a-.test', 'a'.repeat(64),
+      'host?query', 'host#fragment', null].map(host => ({ host }))]) {
+    publish(changes);
+    assert.equal((await post('connect/' + a, token)).status, 404);
+    assert.equal((await post('open/' + a, token)).status, 404);
+  }
+  rmSync(path);
+  symlinkSync(join(appDir, a + '.json'), path);
+  assert.equal((await post('connect/' + a, token)).status, 404);
+  assert.equal(existsSync(join(stateDir, '.connect-' + a)), false);
 });
 
 test('library orders live cards, omits HTML and blocks expired, malformed and linked files', async t => {
