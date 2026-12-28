@@ -1,0 +1,8 @@
+[Unit]
+Description=Sample Q and host RAM each minute
+[Timer]
+OnActiveSec=3
+OnUnitActiveSec=60
+AccuracySec=2
+[Install]
+WantedBy=timers.target

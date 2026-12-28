@@ -1,0 +1,9 @@
+[Unit]
+Description=Q local memory sampling
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -IB %h/.local/share/q-ram/q_ram.py --sample
+UMask=0077
+NoNewPrivileges=yes
+Nice=10
+TimeoutStartSec=12

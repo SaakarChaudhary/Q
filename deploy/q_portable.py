@@ -11,7 +11,7 @@ os.umask(0o077)
 
 
 def files():
-    for n in (*RUNTIME,"__init__","sources","office_engine"):
+    for n in (*RUNTIME,"__init__","office_engine"):
         yield PLUGIN/(n+".py")
     for n in ("composio-actions.json.gz","behavior.md","plugin.yaml","Browser.Dockerfile","Computer.Dockerfile","office-requirements.txt",
               "jarvis-work.service","jarvis-work.timer","jarvis-events.service","jarvis-events.timer"):

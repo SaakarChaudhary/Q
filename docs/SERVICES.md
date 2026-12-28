@@ -130,3 +130,30 @@ the outgoing attachment gets a neutral filename. Unsupported claims stop
 the submission if the approved value cannot be restored. An exception to
 the remote preference belongs to one exact board assessment. Changes to
 the profile, document or job evidence invalidate that exception.
+
+### RAM monitoring and read worker lifetime
+
+On a Linux cgroup v2 host with a user service manager, install the monitor as the Q service user:
+
+```sh
+install -Dm600 deploy/q_ram.py "$HOME/.local/share/q-ram/q_ram.py"
+mkdir -p "$HOME/.config/systemd/user"
+install -m600 deploy/q-ram.timer deploy/q-ram.service "$HOME/.config/systemd/user/"
+systemctl --user daemon-reload
+systemctl --user enable --now q-ram.timer
+python3 -IB "$HOME/.local/share/q-ram/q_ram.py" --hours 24
+```
+
+The timer records a sample every minute and prunes samples older than 30 days.
+It stores numeric host and service measurements in ~/.local/state/q-ram/history.db.
+Working memory excludes inactive file cache. Shared containers are shown separately.
+Peaks include all charges for a cgroup's lifetime. Use --now for a fresh sample.
+Check journalctl --user -u q-ram.service for sustained pressure (three successive
+samples below 12% available or 512 MiB, whichever is higher, or at least 1%
+full memory stall time) and new host OOM kills. No messages or automated
+restarts are triggered. Stop sampling with systemctl --user disable --now q-ram.timer.
+
+Each work-source session now releases its optional Node bridge immediately after
+tool discovery, reopens it only for a remote read and closes it after 45 seconds
+of inactivity. Local reads do not launch a container. No tool results or credentials
+are shared across sessions. The first remote read after idle pays the startup cost.
