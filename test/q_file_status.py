@@ -56,6 +56,12 @@ with tempfile.TemporaryDirectory() as tmp,patch.object(Path,'home',return_value=
         post.assert_called_once()
     w.record_delivery(d,*receipt)
     assert reply()=='Telegram accepted the file.'
+    stale="The CSV has both 2- and 3-minute cases, but I can’t confirm the attachment came through."
+    assert reply(stale)=="The CSV has both 2- and 3-minute cases.",reply(stale)
+    assert reply('I cannot confirm the file was delivered.')=='Telegram accepted the file.'
+    assert reply("Queued the CSV with the 2- and 3-minute cases.")=="The CSV contains the 2- and 3-minute cases."
+    assert desk.file_reply(w,other,stale)==stale
+    assert reply("I can’t confirm the email was delivered.")=="I can’t confirm the email was delivered."
     assert reply('Both rows total 15. '+queued)=='Both rows total 15.'
     for text in ['The reminder is queued.', 'Was the file sent?', '> '+queued, 'Flight tracking is pending delivery.']:
         assert reply(text)==text

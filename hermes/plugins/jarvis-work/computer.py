@@ -407,9 +407,19 @@ _DELIVERY_WORD=re.compile(r"(?i)\b(?:queued|queueing|queuing|in (?:the )?queue|p
                           r"sent|sending|delivered|attached|uploaded|on its way)\b")
 
 
+_UNCONFIRMED=re.compile(
+    r"(?i)(?:[,;]?\s+(?:but |though |and )?|^)(?:I (?:can['’]t|cannot|couldn['’]t|haven['’]t been able to) "
+    r"(?:yet )?(?:confirm|verify)(?: (?:if|that|whether))? (?:the |its |your )?"
+    r"(?:(?:file|attachment|document|CSV|PDF|spreadsheet)(?: delivery| upload)?|delivery|upload)"
+    r"(?: (?:came through|went through|has arrived|arrived|was delivered|was sent|succeeded|has gone through))?"
+    r"(?: (?:here|yet|on Telegram))?[.!]?)$")
+_QUEUE_PREFIX=re.compile(r"(?i)^(?:I(?:['’]ve| have)? )?(?:queued|sent|attached|uploaded) (?:the |your )?"
+                         r"(CSV|PDF|spreadsheet|file|document|attachment) (?:with|containing) (.+)$")
+
+
 def file_reply(w,identity,text):
     """Refresh at final rendering, including when deliver returned minutes ago."""
-    if not isinstance(text,str) or not _DELIVERY_WORD.search(text):return text
+    if not isinstance(text,str) or not (_DELIVERY_WORD.search(text) or _UNCONFIRMED.search(text)):return text
     origin,chat,anchor=identity()
     if origin!='q' or chat!=w.owner() or not anchor:return text
     parts=re.split(r'(?<=[.!])(?=[ \t\n])|(?<=\n)',text)
@@ -424,8 +434,21 @@ def file_reply(w,identity,text):
         return bool(_DELIVERY_WORD.search(line) and (_FILE_WORD.search(line)
                     or re.fullmatch(r"(?i)(?:it['’]s |I['’]ve )?(?:queued|sent|attached|delivered)"
                                     r"(?: it)?(?: for delivery)?(?: here)?[.!]?",line)))
-    keep=[part for part in parts if not notice(part)]
-    if len(keep)==len(parts):return text
+    keep=[]
+    for part in parts:
+        line=part.strip()
+        if line and not line.startswith(('>','"','“','‘',chr(96),"'")) and not re.search(
+                r"(?i)\b(?:email|client|recipient|whatsapp|forward|another|second|other|previous|you sent)\b",line):
+            revised=_UNCONFIRMED.sub('',line).rstrip(' ,;')
+            if revised!=line:
+                if revised:keep.append(part.replace(line,revised+'.'))
+                continue
+            prefix=_QUEUE_PREFIX.fullmatch(line)
+            if prefix:
+                keep.append(part.replace(line,"The "+prefix[1]+" contains "+prefix[2]))
+                continue
+        if not notice(part):keep.append(part)
+    if keep==parts:return text
     try:
         with w.db(readonly=True) as c:
             if not c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='computer_delivery'").fetchone():
