@@ -8,7 +8,7 @@ _lock=Lock()
 _turns=OrderedDict()
 _cards=OrderedDict()
 _CHANGE=re.compile(r"(?i)\b(?:remind me|keep an eye on|set (?:up )?(?:a |the )?(?:watch|reminder)|(?:change|move|cancel|stop|reschedule|delete|shift|remove)\b.{0,65}\b(?:reminders?|watch|monitor|tracking))\b")
-_READ=re.compile(r"(?i)\b(?:tracking|monitoring|watching|reminders?|priorit\w*|first|tasks|scheduled|coming up|agenda|plate|due|waiting on me|open decisions|running)\b")
+_READ=re.compile(r"(?i)\b(?:tracking|monitoring|watching|reminded|reminders?|priorit\w*|first|tasks|scheduled|coming up|agenda|plate|due|waiting on me|open decisions|running)\b")
 _REFUSAL=re.compile(r"(?i)\s*(?:no(?:pe)?|deny|don['’]?t|do not|please don['’]?t|don['’]?t run (?:it|that))[,!.?\s]+(?:but |and )?(?:why(?: (?:though|tho|is that|do you need (?:that|it|to)|did you ask))?|what for|what(?:'s| is) (?:that|it) for|explain(?: why)?|what were you trying to do)[?!. ]*")
 _CALL_DURATION=re.compile(r"(?i)\b(\d{1,3}(?:\.\d+)?)\s*[- ]?(?:min(?:ute)?s?)\b")
 _CALL=re.compile(r"(?i)\b(?:call(?:s|ing)?|voice agent|call length|talk time)\b")
@@ -57,11 +57,15 @@ def revised(chat,mid,answer):
         if not row or time.monotonic()-row['stamp']>300:return answer
         changed=[(m,r['value']) for (c,m),r in _turns.items()
                  if c==key[0] and m>key[1] and r['topic']==row['topic'] and r['value']]
-    if not changed or not _CALL.search(answer) or not _COST.search(answer):return answer
+    if not changed or not _COST.search(answer):return answer
+    latest=max(changed)[1]
+    if row['value']==latest:return answer
+    # An aggregate often omits the original per-call duration entirely.
+    aggregate=row['value'] and re.search(r"(?i)\bminutes?\s*(?:/|per |a )\s*(?:mo(?:nth)?|day|year)\b",answer)
     values=set(_CALL_DURATION.findall(answer))
-    if not values or max(changed)[1] in values:return answer
+    if not aggregate and (not _CALL.search(answer) or not values or latest in values):return answer
     if re.search(r'(?i)\b(?:sent|submitted|approved|saved|draft|queued|scheduled|confirmed|receipt|paid|booked|preview)\b|MEDIA:|https?://|\x60',answer):return answer
-    return 'That estimate used the earlier call length. Disregard it, you’ve since changed the assumption.'
+    return 'That estimate was based on the earlier call length. I’ll use the updated duration.'
 
 def card(prompt,result,owner,description):
     mid=getattr(result,'message_id',None)

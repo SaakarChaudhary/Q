@@ -95,6 +95,19 @@ class Audience(unittest.TestCase):
         self.assertTrue(a.blocked("x", 6, dict(action="send", message="Free setup.")))
         self.assertFalse(a.begin("x", 7, "sounds a bit corporate tbh", "Hi, meet at 7:10?"))
 
+    def test_business_fallback(self):
+        a.begin("voice",100,"a garage gets 70 calls a day")
+        a.begin("voice",105,"draft a WhatsApp pitch for the owner")
+        a.begin("voice",106,"now for a hotel instead")
+        raw="Our voice agent costs us $400 per month."
+        draft=a.render("voice",105,raw)
+        self.assertIn("garage",draft)
+        self.assertIn("voice assistant",draft)
+        self.assertNotIn("400",draft)
+        self.assertNotIn("garage",a.render("voice",106,raw))
+        self.assertIn("reservations",a.render("voice",106,raw))
+        self.assertTrue(a.blocked("voice",106,dict(action="email",body=raw)))
+
     def test_preview(self):
         a.begin("x", 1, "Email the client. Quote $450.")
         self.assertFalse(a.blocked("x", 1, dict(action="email", subject="Hello", body="Price is $450.")))

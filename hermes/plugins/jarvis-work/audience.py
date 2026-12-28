@@ -78,6 +78,25 @@ _COMMERCIAL = re.compile(r"\b(?:proposal|quotation|selling price|sales (?:pitch|
 _lock = RLock()
 _turns = OrderedDict()
 _copies = OrderedDict()
+_topics = OrderedDict()
+_SECTOR = re.compile(r"\b(clinic|salon|hotel|restaurant|studio|shop|garage|practice|agency|gym|store|school|office)\b")
+_VOICE = re.compile(r"\b(voice (?:agent|assistant|bot)|calls?|phone enquiries|receptionist|switchboard)\b")
+
+
+def _fallback(key, text):
+    # Only use a fixed topic vocabulary. Never copy fragments from rejected text.
+    sector,voice = _get(_topics,key) or ("",False)
+    if not voice or not _VOICE.search(text):return FALLBACK
+    place="your "+sector if sector else "your team"
+    if sector in ("salon","clinic","practice","studio","garage","gym"):
+        use="appointment requests and rescheduling"
+    elif sector in ("hotel","restaurant"):
+        use="reservations and common questions"
+    else:
+        use="routine enquiries"
+    return (f"Hey, how does {place} handle calls when everyone’s busy? "
+            f"I’d love to show you how a voice assistant could help with {use} "
+            "and pass anything unusual to a person. Would you be up for a quick demo?")
 
 
 def _norm(text):
@@ -142,6 +161,17 @@ def begin(chat, anchor, message, quote=""):
                 price = prices[0]
             elif edit and not direct and not _SWITCH.search(text) and not re.search(r"\d", text):
                 price = prior or ""
+        sectors=set(_SECTOR.findall(text))
+        voice=bool(_VOICE.search(text))
+        # Updates are per turn so another buyer cannot change an in-flight draft.
+        if voice or sectors or active:
+            if not quote and active and anchor.isdigit():
+                prior_key=next((k for k in reversed(_topics) if k[0]==chat and k[1].isdigit()
+                                and 0<int(anchor)-int(k[1])<=16),None)
+                old_sector,old_voice=_get(_topics,prior_key) or ("",False)
+                if not sectors and old_sector and (not _SWITCH.search(text) or re.search(r"\bfor (?:the )?owner\b",text)):sectors.add(old_sector)
+                voice=voice or old_voice
+            _put(_topics,key,(next(iter(sectors)) if len(sectors)==1 else "",voice))
         _put(_turns, key, (active, price))
     return GUIDE if active else ""
 
@@ -156,6 +186,8 @@ def guide(chat, anchor):
 def _unsafe(text, price):
     if _SECRET.search(text):
         return True
+    # Routine operations are not contract cancellation or commercial terms.
+    text=re.sub(r"\b(?:cancel(?:ling)? (?:an? |their )?(?:appointments?|bookings?|reservations?)|opening hours|business hours|after hours|outside (?:office|clinic) hours)\b"," ",text)
     if price:
         if "from " + price in text:
             return True
@@ -172,7 +204,7 @@ def render(chat, anchor, text):
         active, price = _get(_turns, (chat, str(anchor))) or (False, "")
         if not active:
             return text
-        result = FALLBACK if _unsafe(_norm(text), price) else text
+        result = _fallback((chat,str(anchor)),_norm(text)) if _unsafe(_norm(text), price) else text
         _put(_copies, (chat, _digest(result)), price if result == text else "")
         return result
 

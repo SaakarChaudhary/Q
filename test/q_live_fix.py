@@ -20,6 +20,17 @@ class Followups(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("still processing",self.answers[-1][1])
         self.assertEqual(self.plugin.policy('browser_exec',{'code':'import datetime'})['action'],'block')
 
+    async def test_missing_bot_flag(self):
+        await self.ask(40,"remind me in 50 mins to find the camera charger")
+        ev=self.event(42,"found it, cancel this one",41)
+        ev.reply_to_is_own_message=False
+        self.plugin.incoming(ev,self.gateway)
+        await self.ask(43,"whats my next priority?")
+        self.assertIn("still processing",self.answers[-1][1])
+        self.plugin.turn_guard.settle("777",42)
+        await self.ask(45,"what am i still being reminded about?")
+        self.assertNotIn("still processing",self.answers[-1][1])
+
     async def test_refusal(self):
         p=self.plugin
         card=Obj(chat_id='777',choices=['once','deny'],command='<browser_exec> (plugin approval rule)',
@@ -31,7 +42,9 @@ class Followups(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(p.turn_guard.refuse('777','88','no, why?'))
             self.assertIsNone(p.turn_guard.refuse('777','90','yes, why?'))
             self.assertIsNone(p.turn_guard.refuse('888','90','no, why?'))
-            await self.ask(92,'no, what for?',90)
+            ev=self.event(92,'no, what for?',90)
+            ev.reply_to_is_own_message=False
+            await self.plugin.dispatch_turn(ev,self.gateway)
             resolve.assert_called_once_with('qsession','deny','id1',actor_id='777',admitted=True)
             self.assertIn('declined',self.answers[-1][1])
             self.assertIsNone(p.turn_guard.refuse('777','90','no, why?'))
@@ -52,6 +65,7 @@ class Followups(unittest.IsolatedAsyncioTestCase):
         t.remember('777',3,'actually average call length is 3 minutes')
         estimate='At 2 minutes per call the price would be too low.'
         self.assertNotIn('2 minutes',t.revised('777',2,estimate))
+        self.assertNotIn('4800',t.revised('777',1,'That’s 1,600 minutes/month, costing ₹4800.'))
         self.assertEqual(t.revised('777',3,estimate),estimate)
         self.assertEqual(t.revised('other',2,estimate),estimate)
         t.remember('777',4,'remind me later to collect my coat')

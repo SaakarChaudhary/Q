@@ -1011,12 +1011,14 @@ def incoming(event,gateway,**kwargs):
         except ValueError as exc:answer=str(exc)
         return dict(_quick='status',text=answer)
     if plain and not getattr(raw,'quote',None) and origin=='q' and 0<len(event.text or '')<=4000:
-        if not event.reply_to_message_id or reply:
-            denied=turn_guard.refuse(owner,reply,event.text)
-            if denied:return dict(_quick="status",text=denied,route="declined")
-        turn_guard.remember(owner,event.message_id,event.text,reply)
+        # Telegram occasionally omits its bot-author flag. The raw anchor can
+        # signal a pending change or match our exact denial card, never grant authority.
+        target=str(event.reply_to_message_id or "")
+        denied=turn_guard.refuse(owner,target,event.text)
+        if denied:return dict(_quick="status",text=denied,route="declined")
+        turn_guard.remember(owner,event.message_id,event.text,target)
         _audience_hints[owner,str(event.message_id)]=audience.begin(owner,event.message_id,event.text,
-            getattr(event,'reply_to_text','') if reply else '')
+            getattr(event,'reply_to_text','') if target else '')
         if len(_audience_hints)>256:_audience_hints.pop(next(iter(_audience_hints)))
         work.plus.remember(owner,event.message_id,event.text)
         work.component("computer").request(owner,event.message_id,event.text)
