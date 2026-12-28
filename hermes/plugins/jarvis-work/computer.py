@@ -118,7 +118,7 @@ def remember_sizes(key,version,sizes):
         if len(_sizes)>16:_sizes.popitem(last=False)
 
 
-def dispatch(w,identity,a):
+def dispatch(w,identity,a,*,expected=None):
     origin,chat,anchor=identity()
     if origin!='q' or chat!=w.owner():
         raise ValueError("Use Q in the owner DM.")
@@ -140,9 +140,11 @@ def dispatch(w,identity,a):
                     return dict(workspace=project,files=dict(hit[1]))
         row=c.execute("SELECT version,data FROM computer_workspace WHERE chat=? AND project=?",(chat,project)).fetchone()
         if a['action']=='deliver':
+            if expected is not None and (not row or expected!=row[0]):
+                raise ValueError("File changed before delivery.")
             files=json.loads(row[1]) if row else {}
             validate(files)
-            path=a.get('path','')
+            path=a.get('path','').removeprefix('/work/')
             question=w.plus.travel_question(chat,anchor)
             if question and (a.get('flight') or path.lower().endswith(('.pdf','.png','.jpg','.jpeg','.pkpass'))):
                 return dict(queued=False,clarification=question)
@@ -199,8 +201,9 @@ def dispatch(w,identity,a):
         else:
             c.execute("INSERT OR REPLACE INTO computer_workspace VALUES(?,?,?,?,?)",
                       (chat,project,new_version,int(time.time()),payload))
+    produced(chat,anchor,project,new_version,files,changed)
     remember_sizes(key,new_version,sizes)
-    return dict(answer,saved=True,files=sizes)
+    return dict(answer,saved=True,files=sizes,delivery_hint="Saved in sandbox only. For an attachment call q_computer action deliver with the same workspace and relative path. Never return a MEDIA path.")
 
 
 def handle(w,identity,a):
@@ -294,3 +297,54 @@ def vm(w,identity,a):
         return json.dumps(dict(guest=data))
     except (OSError,ValueError,subprocess.SubprocessError):
         return json.dumps(dict(error='No VM receipt. Check status and files before repeating any action.'))
+
+# A final response can refer to the guest machine. Only a newly produced
+# artifact from this explicit owner turn may cross the boundary automatically.
+_requested=OrderedDict()
+
+
+def request(chat,anchor,text):
+    if (not re.search(r'(?i)\b(?:attach|send|share|give me|export|download|deliver)\b',text)
+        or re.search(r"(?i)\b(?:never|no|not|don['’]?t|without|example|verbatim|explain|how to|instead|draft only|upload|email|forward|publish)\b",text)):
+        return
+    formats=frozenset(x.lower() for x in re.findall(r'(?i)\b[a-z0-9]{2,5}\b',text) if x.lower() in EXTENSIONS)
+    if not formats and not re.search(r'(?i)\b(?:file|document|spreadsheet|attachment)\b',text):return
+    with _size_lock:
+        _requested[str(chat),str(anchor)]=(time.monotonic(),formats,{})
+        while len(_requested)>128:_requested.popitem(last=False)
+
+
+def produced(chat,anchor,project,version,before,after):
+    with _size_lock:
+        item=_requested.get((str(chat),str(anchor)))
+        if not item or time.monotonic()-item[0]>900:return
+        for path,value in after.items():
+            if value!=before.get(path) and (not item[1] or Path(path).suffix[1:].lower() in item[1]):
+                item[2][project,path]=version
+            elif (project,path) in item[2]:
+                item[2][project,path]=version
+
+
+def recover(w,identity,text):
+    if not isinstance(text,str) or not re.search(r'(?m)^\s*MEDIA:\s*/work/',text):return
+    origin,chat,anchor=identity()
+    if origin!='q' or chat!=w.owner():return
+    failure='I couldn’t verify the attachment for this request. No new file was queued.'
+    matches=re.findall(r'(?m)^[ \t]*MEDIA:[ \t]*/work/([^\r\n]+)$',text)
+    if len(matches)!=1:return failure
+    path=matches[0].strip()
+    with _size_lock:
+        item=_requested.get((str(chat),str(anchor)))
+        if not item or time.monotonic()-item[0]>900:return failure
+        candidates=[(proj,ver) for (proj,p),ver in item[2].items() if p==path]
+    if len(candidates)!=1:return failure
+    project,version=candidates[0]
+    try:
+        result=dispatch(w,identity,dict(action='deliver',workspace=project,path=path),expected=version)
+    except (ValueError,TypeError,OSError,KeyError,sqlite3.Error):
+        return failure
+    if result.get('clarification'):return result['clarification']
+    if result.get('status')=='accepted':return 'Telegram confirmed delivery of the file.'
+    if not result.get('queued') and result.get('status') not in ('queued','sending'):
+        return 'I couldn’t confirm delivery. I haven’t sent a duplicate.'
+    return 'The file is queued for delivery here.'

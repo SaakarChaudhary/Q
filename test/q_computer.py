@@ -79,3 +79,27 @@ os.symlink('/etc/passwd','link')
 with tempfile.TemporaryDirectory() as tmp,patch.object(Path,'home',return_value=Path(tmp)):
     check(Path(tmp))
 print('computer owner, paths, saved files and delivery passed')
+
+with tempfile.TemporaryDirectory() as tmp,patch.object(Path,'home',return_value=Path(tmp)):
+    h=Path(tmp)/'.hermes'
+    (h/'profiles/q').mkdir(parents=True)
+    (h/'.env').write_text('TELEGRAM_HOME_CHANNEL=777\n')
+    shutil.copytree(PLUGIN,h/'jarvis-work')
+    w=load('handoff_fixture',h/'jarvis-work/work.py')
+    desk=w.component('computer')
+    owner=lambda:('q','777','123')
+    desk.request('777','123','Attach a CSV for me')
+    payload=dict(exit=0,files={'a.csv':'YQo=','b.txt':'Ygo='},output='done',truncated=False)
+    with patch.object(desk,'execute',return_value=payload):
+        desk.dispatch(w,owner,dict(action='run',code='pass'))
+        for mid,path in [('124','a.csv'),('123','b.txt'),('123','../a.csv')]:
+            assert 'No new file' in desk.recover(w,lambda:('q','777',mid),'MEDIA:/work/'+path)
+        assert 'queued' in desk.recover(w,owner,'MEDIA:/work/a.csv')
+        assert 'queued' in desk.recover(w,owner,'MEDIA:/work/a.csv')
+        assert desk.dispatch(w,owner,dict(action='deliver',path='/work/a.csv'))['duplicate']
+        payload['files']['a.csv']='Ywo='
+        desk.dispatch(w,lambda:('q','777','125'),dict(action='run',code='change'))
+        assert 'No new file' in desk.recover(w,owner,'MEDIA:/work/a.csv')
+        with w.db() as c:
+            assert c.execute('SELECT count(*) FROM deliveries').fetchone()[0]==1
+    print('PASS sandbox file recovery requires explicit owner request, path, format, anchor and version')

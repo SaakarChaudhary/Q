@@ -998,6 +998,7 @@ def incoming(event,gateway,**kwargs):
         return dict(_quick='status',text=answer)
     if plain and not getattr(raw,'quote',None) and origin=='q' and 0<len(event.text or '')<=4000:
         work.plus.remember(owner,event.message_id,event.text)
+        work.component("computer").request(owner,event.message_id,event.text)
         if not event.reply_to_message_id and work.initiative.ATTENTION.fullmatch(event.text):
             try:
                 return dict(_quick='status',text=work.initiative.priorities(work,owner,int(time.time())),route='priorities')
@@ -1710,7 +1711,7 @@ def before_turn(**kwargs):
             +json.dumps(follow,ensure_ascii=False))
     if re.search(r"(?i)\b(code|run|build|python|script|file|csv|pdf|chart|plot|excel|convert|compute|analy[sz]e|workspace|computer|spreadsheet|xlsx|zip|graphics?)\b",message):
         result["context"]+=(" Use q_computer for isolated computation and custom files. Fetch public data separately, "
-            "verify artifacts by reopening them, then deliver requested files once. Queued means pending delivery.")
+            "verify artifacts by reopening them. Use q_computer action deliver with a relative path for each requested file. Never output MEDIA:/work/. Queued means pending delivery.")
     if re.search(r"(?i)\b(?:spaces?|mini ?apps?|web ?apps?|interactive|dashboard|calculator|tracker|build|games?|widgets?|polls?)\b",message):
         result["context"]+=" "+work.component("space_design").BRIEF
         result["context"]+=(" Build a working Space. Use q_spaces design, then test the main workflow with synthetic inputs in flow. Verify persistence after reopen before publishing. Never claim live integrations from sample data or call layout checks functional tests. "
@@ -1856,6 +1857,11 @@ def reply_voice(*,response_text,platform="",**kwargs):
     except (ValueError,OSError,ImportError,sqlite3.Error):
         return
     if origin!="q" or (chat,anchor) in _literal_turns:return
+    if isinstance(response_text,str) and "MEDIA:" in response_text:
+        answer=work.component("computer").recover(work,identity,response_text)
+        if answer:
+            if answer=="The file is queued for delivery here.":wake_events()
+            return answer
     clean=work.voice.render(response_text)
     if clean!=response_text:return clean
 
