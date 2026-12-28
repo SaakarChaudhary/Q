@@ -25,7 +25,11 @@ def quiet(now):
 
 
 def digest(text):
-    return hashlib.sha256(' '.join(text.split()).encode()).hexdigest()
+    return _exact(' '.join(text.split()))
+
+
+def _exact(text):
+    return hashlib.sha256(text.encode()).hexdigest()
 
 
 def schema(c):
@@ -75,7 +79,7 @@ def tool(w,args):
             with w.db() as c:
                 schema(c)
                 c.execute("INSERT OR REPLACE INTO report_priority VALUES(?,?,?,?)",
-                          (run.job_id,run.execution_id,digest(value),int(time.time())))
+                          (run.job_id,run.execution_id,_exact(value),int(time.time())))
             return json.dumps({'marked':True})
         if action!='set':
             raise ValueError()
@@ -94,6 +98,72 @@ def delivered(folder,job):
             AND status='completed' AND delivery_outcome='delivered' ORDER BY started_at DESC LIMIT 100""",(job,))}
 
 
+_ADVICE = re.compile(
+    r"(?i)(?:(?:I[’']d|You should) )?(?:keep [^.!?\n]{1,120} (?:free|clear|open)|"
+    r"(?:block|reserve|hold|set aside) [^.!?\n]{1,120})"
+    r"(?: for [^.!?\n]{1,80})?[.]?\s+(?P<url>https://[a-zA-Z0-9.-]+/[a-zA-Z0-9_./~-]+)")
+
+
+def _superseded(w,c,part):
+    """Match both the cited publication and the precise old slot, never a topic or date alone."""
+    match=_ADVICE.fullmatch(part)
+    if not match or not c.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='watch_events'").fetchone():
+        return False
+    url=match['url']
+    # Never discard a second slot or a quoted instruction with the matching one.
+    if len(re.findall(r'\b\d{1,2}:\d{2}\b',part))!=1 or any(ch in part for ch in '"“”`'):
+        return False
+    # watch_events advances a revision only after a reviewed, explicit correction.
+    # A publication may appear under several monitors. Ambiguous purposes stay put.
+    rows=c.execute("""SELECT DISTINCT e.reminder_id,o.due,e.due,e.revision,o.published_ms,e.published_ms
+        FROM watch_observations o JOIN watch_events e
+          ON e.chat=o.chat AND e.event_id=o.event_id
+        WHERE o.chat=? AND o.url=?""",(w.owner(),url)).fetchall()
+    if len(rows)!=1:
+        return False
+    _,old,due,revision,posted,current=rows[0]
+    if revision<=1 or old==due or posted>=current:
+        return False
+    def matches(stamp):
+        dt=datetime.fromtimestamp(stamp,ZONE)
+        return any(re.search(r'(?<!\w)'+re.escape(dt.strftime(fmt))+r'(?!\w)',part)
+                   for fmt in ('%d %b %Y, %H:%M %Z','%Y-%m-%d %H:%M:%S %Z','%Y-%m-%d %H:%M %Z'))
+    return matches(old) and not matches(due)
+
+
+def reconcile(w,c,now):
+    """Recheck unclaimed digests in the caller's transaction, preserving unrelated paragraphs."""
+    if not c.execute("SELECT 1 FROM sqlite_master WHERE name='report_hold'").fetchone():
+        return
+    queued=c.execute("""SELECT d.rowid,d.task,d.body,h.job FROM deliveries d
+        JOIN report_hold h ON h.delivery=d.task
+        WHERE d.status='queued' AND d.channel='telegram' AND d.target=? AND d.revision=1
+        GROUP BY d.rowid HAVING count(DISTINCT h.job)=1""",(w.owner(),)).fetchall()
+    for seq,task,body,job in queued:
+        keep=[]
+        parts=list(w.voice.report_parts(body))
+        for part in parts:
+            fp=digest(part)
+            if not _superseded(w,c,part) or not c.execute(
+                    "DELETE FROM report_hold WHERE job=? AND fingerprint=? AND delivery=?",
+                    (job,fp,task)).rowcount:
+                keep.append(part)
+                continue
+            _withdrawn(w,c,job,fp,now)
+        revised='\n\n'.join(keep)
+        if len(keep)<len(parts):
+            c.execute("""UPDATE deliveries SET body=?,status=?,updated=?
+                         WHERE rowid=? AND status='queued'""",
+                      (revised,'queued' if revised else 'cancelled',now,seq))
+
+
+def _withdrawn(w,c,job,fp,now):
+    if hasattr(w,'journey'):
+        w.journey.record(c,('report',job),('held',job,fp),1,'report','suppressed',
+                         'reconcile','superseded',now=now)
+
+
 def filter_report(w,body,now=None):
     """Keep individual events, suppress confirmed repeats and defer non-urgent overnight text."""
     now=int(time.time()) if now is None else now
@@ -101,7 +171,7 @@ def filter_report(w,body,now=None):
     if not run:
         return body
     # Bind the urgent exception to the submitted text, before any cleanup.
-    submitted=digest(body)
+    submitted=_exact(body)
     body=w.voice.render(body)
     if not body:
         return SILENT
@@ -125,13 +195,19 @@ def filter_report(w,body,now=None):
                 if hasattr(w,'journey'):
                     w.journey.record(c,('report',job),('part',execution,fp),1,'report',
                         'selected' if reason in ('new','urgent') else 'suppressed','deliver',reason,now=now)
+            if _superseded(w,c,part):
+                trace("superseded")
+                continue
+            if not urgent and w.voice.routine_silence(part):
+                trace("no_change")
+                continue
             if any(r[0] in accepted for r in c.execute(
                     "SELECT execution FROM report_seen WHERE job=? AND fingerprint=? AND created>?",
                     (job,fp,now-86400))):
                 trace("duplicate")
                 continue
             held=c.execute("""SELECT h.delivery,d.status FROM report_hold h LEFT JOIN deliveries d
-                ON h.delivery=d.task WHERE h.job=? AND h.fingerprint=? AND h.created>?""",
+                ON h.delivery=d.task WHERE h.job=? AND h.fingerprint=? AND (h.created>? OR d.status='queued')""",
                 (job,fp,now-86400)).fetchone()
             if held and (held[1] in ('accepted','queued','sending','uncertain') or not held[0] and not urgent):
                 trace("duplicate")
@@ -150,7 +226,9 @@ def filter_report(w,body,now=None):
 
 def flush(w,c,jobs,now):
     schema(c)
-    c.execute('DELETE FROM report_hold WHERE created<?',(now-86400,))
+    reconcile(w,c,now)
+    c.execute("""DELETE FROM report_hold WHERE created<? AND NOT EXISTS (
+        SELECT 1 FROM deliveries WHERE task=report_hold.delivery AND status='queued')""",(now-86400,))
     if quiet(now):
         return
     enabled={j['id'] for j in jobs if j.get('enabled') and j.get('deliver')=='telegram:'+str(w.owner())
@@ -163,7 +241,10 @@ def flush(w,c,jobs,now):
             continue
         # Holds may predate this policy. Never enqueue an empty notification.
         part=w.voice.render(part)
-        if not part:
+        stale=_superseded(w,c,part)
+        if stale:
+            _withdrawn(w,c,job,fp,now)
+        if stale or not part or w.voice.routine_silence(part):
             c.execute('DELETE FROM report_hold WHERE job=? AND fingerprint=?',(job,fp))
             continue
         group=batches.setdefault(job,[[]])

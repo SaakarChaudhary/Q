@@ -312,21 +312,13 @@ def exception_applies(c,task,revision,worker,action,target,condition,*,now):
 def resume_answer(w,c,chat,reply,body):
     """Only a direct reply to this revision's delivered question can resume a paused goal."""
     body=body.strip()
-    if (not body or len(body)>500 or w.SECRET.search(body) or
-            re.search(r"(?i)\b(?:cancel|stop|pause|reject|approve|password|otp|token|passcode|pin|forget|ignore)\b|\d{6,}|https?://",body)):
+    if (not body or "?" in body or len(body)>500 or w.SECRET.search(body) or
+            re.search(r"(?i)\b(?:cancel|stop|pause|reject|approv(?:e[ds]?|al)|authori[sz]e|submit|send|proceed|go ahead|do it|password|otp|token|passcode|pin|forget|ignore)\b|\d{6,}|https?://",body)):
         return
     now=int(time.time())
-    matches=c.execute("""SELECT w.id,w.revision,w.worker,d.slot FROM deliveries d
-        JOIN work w ON w.id=d.task AND w.revision=d.revision
-        JOIN decisions a ON a.task=w.id AND a.rev=w.revision AND a.slot=d.slot
-        WHERE d.target=? AND w.chat=? AND w.origin='q' AND d.receipt=?
-        AND d.status='accepted' AND d.channel='telegram' AND w.status='blocked'
-        AND (w.expires IS NULL OR w.expires>?) AND a.review='owner_decision' AND a.step='ask'
-        AND NOT EXISTS(SELECT 1 FROM goals g WHERE g.task=w.id)
-        AND NOT EXISTS(SELECT 1 FROM approvals x WHERE x.task=w.id)
-        AND NOT EXISTS(SELECT 1 FROM site_pauses s WHERE s.task=w.id AND s.resumed IS NULL)
-        AND NOT EXISTS(SELECT 1 FROM decisions b WHERE b.task=w.id AND b.rev=w.revision AND b.slot>d.slot)
-        LIMIT 2""",(chat,chat,str(reply),now)).fetchall()
+    if not str(reply).isdigit() or w.conversation.binding(c,chat,reply) in (None,"stale","ambiguous"):
+        return
+    matches=w.conversation.owner_questions(c,chat,now,receipt=str(reply),limit=2)
     if len(matches)!=1:
         return
     row=matches[0]

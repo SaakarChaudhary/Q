@@ -85,23 +85,24 @@ Automatic monitoring requires a matching original request, a bounded supported c
 
 Run python3 -B test/q_plus_one.py --docker to exercise the additional isolated PDF fixture. These tests never contact an airline or send a Telegram message.
 
-### Follow-up observation
+### Live follow-through
 
-The work ledger records opaque, keyed relationships between requests, decisions,
-delivery receipts and optional next steps. Run `python3 -B ~/.hermes/jarvis-work/journey.py`
-on the host for aggregate counts. The seven-day sample begins at the first schema
-initialization. Candidate collection stops at the boundary. The events worker
-prunes observations older than 30 days. The comparison has no outbound transport,
-automatic promotion or authority to approve an action.
+Q considers the next useful step on owner turns and verified work. A direct request
+for a short answer or no further action takes precedence. Automatic preparation
+can calculate, check, prioritize or draft privately. A suggestion is never
+permission to send, pay, book or reuse an approval. Only a verified, scoped
+flight or calendar record can start a linked change monitor automatically.
 
-Review each family separately. Compare proposals with verified receipts and
-owner decisions. Inspect unresolved deadlines against real completion times,
-duplicate interruptions against delivery records, and clarification turns against
-the original request. An unresolved timestamp alone cannot establish a miss.
-Hold families without sufficient cases. Require explicit review before enabling
-one family, retain the previous delivery policy for the others and roll back
-if there is a new unwanted interruption, scope error or missed deadline.
+The scheduler ranks deadlines and material responses, groups still-unsent
+equivalent questions and rechecks pending decisions before delivery. Ask
+“What should I tackle first?” for the first three ranked items, or “What’s
+waiting on me?” for the open questions and previews. Time-sensitive decisions
+can resurface once in their last hour after at least one hour outstanding.
+Those alerts observe the local quiet window. Explicit reminders remain independent.
 
-The release suite uses synthetic records. For browser autofill and identity
-checks also run `python3 -B test/q_scope_guards.py --browser` with Playwright
-and Chromium available. No live submission is required.
+Run `python3 -B ~/.hermes/jarvis-work/journey.py` on the host for aggregate
+outcome codes. The seven-day comparison is parallel telemetry only. Pausing or
+ending sampling does not disable live behavior. The worker prunes observations
+and receipt-derived counts after 30 days. Check source receipts before
+interpreting unresolved counts as misses. Run `test/q_scope_guards.py --browser`
+with Playwright and Chromium for additional synthetic form checks.

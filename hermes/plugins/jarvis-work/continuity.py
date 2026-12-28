@@ -58,6 +58,7 @@ def schema(c):
         subject TEXT,stamp INTEGER,expires INTEGER,kind TEXT,confirmed TEXT)""")
     c.execute("""CREATE TABLE IF NOT EXISTS followup_events(
         ref TEXT PRIMARY KEY,approval TEXT,kind TEXT,stamp INTEGER)""")
+    c.execute("CREATE TABLE IF NOT EXISTS followup_pending_alerts(ref TEXT PRIMARY KEY)")
     c.execute("""CREATE TABLE IF NOT EXISTS continuity_version(version INTEGER PRIMARY KEY)""")
     c.execute("""CREATE TRIGGER IF NOT EXISTS reminder_delivery AFTER UPDATE OF status ON deliveries
         WHEN NEW.channel='telegram' AND NEW.status IN ('accepted','uncertain','failed','blocked')
@@ -343,25 +344,29 @@ def match_submission(rows,account,address,subject,stamp):
 def employer_response(w,message):
     """Review hints only. A receipt still needs the independent provider read."""
     kind=w.campaign.response_kind(message)
-    text=" ".join((str(message.get("subject") or ""),w.campaign.preview_text(message),str(message.get("messageText") or "")[:1400])).casefold()
-    if kind in ("acknowledgement","unclassified"):
-        if re.search(r"\b(?:application (?:was |has been )?(?:rejected|declined)|not a match)\b",text):
-            kind="rejection"
-        elif re.search(r"\b(?:screening (?:call|request|invitation)|take (?:the |our )?assessment)\b",text):
-            kind="screening"
-        elif re.search(r"\b(?:please (?:send|provide|confirm|share|reply|submit)|"
-                       r"could you (?:send|provide|confirm|share)|action required)\b",text):
-            kind="request"
-        elif re.search(r"\b(?:i(?:['’]ve| have)? (?:received|got|reviewed|forwarded)|"
-                       r"i(?:['’]ll| will) (?:review|share|forward|get back)|"
-                       r"thanks? (?:you )?for (?:sending|sharing|reaching out)|"
-                       r"thank you for (?:sending|sharing|reaching out)|noted|got it)\b",text):
-            kind="human_acknowledgement"
-        elif kind=="acknowledgement":
-            kind="receipt"
-    material=kind in ("interview","screening","rejection","bounce","request")
+    if kind=="acknowledgement":kind="receipt"
+    material=kind in w.campaign.RESPONSE_STEPS
     return dict(response_type=kind,interrupt=material,
                 reason="material_change" if material else "unclassified" if kind=="unclassified" else "routine")
+
+
+def _tracked_alert(w,title,kind,approval,application):
+    step=w.campaign.RESPONSE_STEPS.get(kind,"Check the original thread for a reply deadline.")
+    alert=dict(kind="reply",matched=True,summary=f"{_label(w,title)} · {kind}. {step}")
+    if application:
+        alert.update(response_type=kind,interrupt=True,submission_ref=digest("submission",approval))
+    return alert
+
+
+def pending_alerts(w,c,now):
+    """Replay only active, owner-bound follow-ups until the brief consumes them."""
+    return {ref:_tracked_alert(w,title,kind,approval,tracking=="application")
+            for ref,title,kind,approval,tracking in c.execute("""
+        SELECT e.ref,w.title,e.kind,f.approval,f.kind FROM followup_pending_alerts p
+        JOIN followup_events e ON e.ref=p.ref JOIN followups f ON f.approval=e.approval
+        JOIN work w ON w.id=f.task AND w.revision=f.revision
+        WHERE w.origin='q' AND w.chat=? AND w.status!='cancelled' AND f.expires>?
+        ORDER BY e.stamp DESC,e.ref""",(w.owner(),now))}
 
 
 def replies(w,*,anticipation=False,shadow=None):
@@ -369,6 +374,9 @@ def replies(w,*,anticipation=False,shadow=None):
     from email.utils import parseaddr
     now=int(time.time())
     with w.db() as c:
+        c.execute("""DELETE FROM followup_pending_alerts WHERE ref NOT IN (
+            SELECT e.ref FROM followup_events e JOIN followups f ON e.approval=f.approval
+            WHERE f.expires>?)""",(now,))
         c.execute("""UPDATE work SET status='blocked',summary='No matching receipt arrived within the follow-up window.'
             WHERE kind='action' AND status='waiting' AND expires<=? AND id IN
             (SELECT task FROM followups WHERE confirmed IS NULL AND kind='application')""",(now,))
@@ -389,42 +397,39 @@ def replies(w,*,anticipation=False,shadow=None):
                           " ".join("from:"+d for d in domains)+"}")
             for page in range(5):
                 data=mail.run(acct,"FETCH_EMAILS",**args)
+                if data.get("partial") or data.get("truncated"):coverage="partial"
                 for m in data["messages"]:
-                    if not m.get("messageId") or w.connected.sensitive_notice(m):continue
-                    if set(m.get("labelIds",[])) & {"SENT","DRAFT","SPAM","TRASH"}:continue
-                    address=parseaddr(m.get("sender",""))[1].casefold()
+                    if not isinstance(m,dict) or not m.get("messageId") or w.connected.sensitive_notice(m):continue
+                    if set(m.get("labelIds") or ()) & {"SENT","DRAFT","SPAM","TRASH"}:continue
+                    if not w.campaign.addressed_to(m,account) or not isinstance(m.get("sender"),str):continue
+                    if not isinstance(m.get("subject") or "",str):continue
+                    address=parseaddr(m["sender"])[1].casefold()
                     if "@" not in address:continue
                     try:stamp=w.timestamp(m["messageTimestamp"])
                     except (ValueError,TypeError,KeyError):continue
                     topic=subject_key(m.get("subject") or "")
-                    options=[x for x in tracked if x["stamp"]<=stamp<=now and
-                             (address==x["recipient"] or (x["kind"]=="application" and
-                              address.rsplit("@",1)[1]==x["recipient"].rsplit("@",1)[1] and
-                              address.rsplit("@",1)[1] not in {"gmail.com","outlook.com","yahoo.com","hotmail.com"}))]
+                    options=[x for x in tracked if x["stamp"]<=stamp<=now and address==x["recipient"].casefold()]
                     direct=[x for x in options if subject_key(x["subject"])==topic or
                             (len(subject_key(x["subject"]))>=10 and topic.endswith("re: "+subject_key(x["subject"])))]
-                    propose=anticipation or shadow is not None
-                    match=match_submission(options,account,address,m.get("subject") or "",stamp) if propose else None
-                    if anticipation and any(x["kind"]=="application" for x in options):
+                    match=match_submission(options,account,address,m.get("subject") or "",stamp)
+                    if any(x["kind"]=="application" for x in options):
                         if match is None and not (len(direct)==1 and direct[0]["kind"]!="application"):continue
                         if match is not None:direct=[match]
                     if len(direct)==1:options=direct
                     if len(options)!=1:continue
                     x=options[0]
-                    proposal=employer_response(w,m) if propose and x["kind"]=="application" else None
-                    kind=w.campaign.response_kind(m)
-                    if proposal and anticipation:
-                        kind=proposal["response_type"]
-                        if kind=="receipt":kind="acknowledgement"
+                    proposal=employer_response(w,m) if x["kind"]=="application" else None
+                    kind=proposal["response_type"] if proposal else w.campaign.response_kind(m)
+                    if kind=="receipt":kind="acknowledgement"
                     if kind=="unclassified":
                         if not direct:continue
                         kind="reply"
                     ref=digest(account,m["messageId"])
                     if kind=="acknowledgement":
-                        if not direct or address!=x["recipient"] or x["confirmed"]:continue
+                        if not direct or address!=x["recipient"].casefold() or x["confirmed"]:continue
                         # Require delivery to the chosen inbox; never count an unrelated acknowledgement.
                         if not re.search(r"(?i)received your application|application (?:has been |was )?received",
-                                         w.campaign.preview_text(m)+" "+topic):continue
+                                         w.campaign.preview_text(m)+" "+str(m.get("messageText") or "")[:1400]+" "+topic):continue
                         try:
                             record=w.campaign.read_receipt(w,mail,acct,account,m["messageId"])
                         except (ValueError,TypeError,IndexError,KeyError,RuntimeError,OSError):
@@ -446,17 +451,20 @@ def replies(w,*,anticipation=False,shadow=None):
                             c.execute("""UPDATE work SET status='completed',due=NULL,changed=?,summary='Employer acknowledged the application.',
                                   evidence=? WHERE id=? AND revision=? AND kind='action' AND status='waiting'""",
                                   (now,ref,x["task"],x["revision"]))
-                        quiet=proposal and anticipation and not proposal["interrupt"]
+                        quiet=proposal and not proposal["interrupt"]
                         if not quiet:
+                            c.execute("INSERT INTO followup_pending_alerts VALUES(?)",(ref,))
                             c.execute("""UPDATE work SET status='waiting',due=?,failures=0 WHERE id=? AND revision=? AND kind='watch'
                                 AND status IN ('waiting','blocked') AND (expires IS NULL OR expires>?)""",
                                 (now,x["task"],x["revision"],now))
                     if proposal and shadow is not None:
-                        shadow[ref]=dict(proposal,matched=match is x,interrupt=match is x and proposal["interrupt"],
-                                         reason=proposal["reason"] if match is x else "no_exact_match")
-                        if match is x:shadow[ref]["submission_ref"]=digest("submission",x["approval"])
-                    if quiet:continue
-                    events[ref]=dict(kind="reply",summary=f'{x["title"]} · {kind}. Verify the message and any deadline in the original inbox.')
+                        shadow[ref]=dict(proposal,matched=True,submission_ref=digest("submission",x["approval"]))
+                    if quiet:
+                        # Direct ledger readers historically received the confirmation event.
+                        if not anticipation and shadow is None and kind=="acknowledgement":
+                            events[ref]=dict(kind="reply",summary="Application received.",**proposal)
+                        continue
+                    events[ref]=_tracked_alert(w,x["title"],kind,x["approval"],bool(proposal))
                 token=data.get("nextPageToken") or data.get("next_page_token")
                 if not token:break
                 args["page_token"]=token
@@ -717,7 +725,7 @@ def agenda_tasks(w,now,items,*,timing=None):
             day=match[1]
         try:
             deadline=None
-            if timing is not None and isinstance(day,str) and "T" in day:
+            if isinstance(day,str) and "T" in day:
                 instant_due=_instant(day).astimezone(ZONE)
                 day=instant_due.date().isoformat()
                 deadline=int(instant_due.timestamp())

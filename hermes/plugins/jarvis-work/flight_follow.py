@@ -163,9 +163,16 @@ def check(w, row, data, reader, now):
         prompt = _PROMPT + json.dumps(flight)
         prior = _previous(row["prior"], flight)
         facts, host = _read(reader, prompt, flight, scheduled)
+        # A stale pre-flight page cannot undo verified takeoff or a terminal result.
+        if prior.get("status") in _FINAL or (prior.get("status") in ("departed", "diverted")
+                and facts["status"] in ("scheduled", "boarding", "delayed")):
+            return _unavailable()
         current = {**prior, **facts}
         status = current["status"]
         done = status in _FINAL
+        if status in ("departed", "diverted") and "departure" in facts:
+            if _instant(facts["departure"]).timestamp() > _epoch(now) + time.monotonic() - start:
+                return _unavailable()
         if status == "landed":
             latest = _epoch(now) + time.monotonic() - start
             if (scheduled.timestamp() > latest or
@@ -197,15 +204,26 @@ def check(w, row, data, reader, now):
             return _unavailable(False)
         signal = json.dumps(dict(flight=flight, **current), separators=(",", ":"))
         title = "{number} {origin} → {destination} ({date})".format(**flight)
-        parts = [title, status.capitalize()]
+        label = status.capitalize()
+        if status == "scheduled" and prior.get("status") == "delayed":
+            label = "Scheduled (previously delayed)"
+        parts = [title, label]
         if status != "cancelled":
             for key in _OPTIONAL:
                 if key not in facts:
                     continue
-                value=facts[key]
-                if key in ("departure","arrival"):
-                    value=_instant(value).strftime("%d %b, %H:%M local time")
-                parts.append(key.capitalize()+" "+value)
+                value = facts[key]
+                old = prior.get(key)
+                if key in ("departure", "arrival"):
+                    if old is None and key == "departure":
+                        old = scheduled.isoformat(timespec="minutes")
+                    if old and _instant(old) != _instant(value):
+                        old = _instant(old).strftime("%d %b, %H:%M %z")
+                    else:
+                        old = None
+                    value = _instant(value).strftime("%d %b, %H:%M %z")
+                change = old+" → " if old and old != value else ""
+                parts.append(key.capitalize()+" "+change+value)
         summary = " · ".join(parts)
         return dict(state="done" if done else "watch", temporary=False, signal=signal,
                     evidence=summary + " · " + ", ".join(sources), summary=summary,

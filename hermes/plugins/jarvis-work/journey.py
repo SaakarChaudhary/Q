@@ -1,4 +1,4 @@
-"""Private event lineage and a non-sending seven-day comparison of follow-up decisions."""
+"""Private outcome ledger. The parallel measurement window never gates live actions."""
 import hashlib
 import json
 import sqlite3
@@ -126,8 +126,7 @@ def sweep(w):
             owner=c.execute('SELECT chat,anchor FROM work WHERE id=?',(task,)).fetchone()
             record(c,root(*owner,task) if owner else ('task',task),('approval',ref),rev,'decision',
                    state if state in STATES else 'pending','review','approval',receipt,stamp)
-        # Cross-task grouping is advisory. Only equivalent non-sensitive
-        # questions for the same owner are considered. Never share an answer.
+        # Actual grouping and reply binding run in batches.reconcile and batches.ask.
         # A confirmed receipt for the very same vacancy ends a stale hold.
         for q in c.execute("""SELECT t.*,g.identity AS obsolete FROM goal_questions g
                 JOIN work t ON t.id=g.task AND t.revision=g.revision
@@ -159,6 +158,7 @@ def report(c,now):
     start=c.execute('SELECT started FROM q_observation WHERE id=1').fetchone()[0]
     end=start+WEEK
     return dict(started=start,ends=end,review_due=now>=end,automatic_promotion=False,
+        live_actions=[list(row) for row in c.execute("SELECT family,action,state,count(*) FROM q_journey WHERE state IN ('verified','selected','corrected') GROUP BY 1,2,3")],
         paused=[row[0] for row in c.execute('SELECT family FROM q_observation_pause') if row[0] in FAMILIES],
         distinct_proposed_parents=c.execute("SELECT count(distinct parent) FROM q_shadow WHERE created>=? AND created<?",(start,end)).fetchone()[0],
         candidate_columns=['family','action','reason','count','affected','past_due_without_timely_resolution'],

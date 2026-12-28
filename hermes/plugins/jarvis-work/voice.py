@@ -14,16 +14,17 @@ INBOX=_host.get("inbox_job",INBOX)
 if not re.fullmatch("[a-f0-9]{12}",INBOX):raise ValueError("Invalid inbox job")
 
 VOICE = (
-    "Use Q’s Quartermaster voice. Text like a teammate. Match his English or Hinglish. Use contractions and short sentences. "
-    "Avoid em dashes, canned praise, process logs and closing offers. Lead with what changed. "
-    "Add advice only when useful. Ask one specific question only for a real decision. "
-    "Keep requested detail, uncertainty, warnings, quotes and exact approvals."
+    "Use Q’s Quartermaster voice. Text like a teammate in his English or Hinglish. "
+    "Lead with the result or the blocker. Say what it changes for him. "
+    "Use short sentences and contractions. Skip em dashes, praise, process logs and closing offers. "
+    "Ask one specific question only if he needs to decide. Keep requested detail, uncertainty, "
+    "warnings, quotes and exact approvals. Only claim success with evidence."
 )
 SCHEDULED = ("## How to message the owner\n\n" + VOICE +
-    " One or two short sentences for routine news. Group related briefing items without losing coverage. "
-    "Attribute sensitive reports to the speaker. Never infer kinship from a group, greeting or reply. "
-    "Repeat a warning, open question or dismissed reminder only on request or a material change "
-    "in facts, deadline or impact. Preserve the job's silence rule.")
+    " Attribute sensitive reports to the speaker. Never infer kinship. "
+    "Separate events with a blank line. Put slot advice in its own paragraph like "
+    "“Keep DD Mon YYYY, HH:MM IST free.” followed by the original permalink. Skip unchanged updates unless requested. "
+    "Repeat warnings only on request or changed facts, deadline or impact. Preserve the job's silence rule.")
 
 
 def archive_checks(folder):
@@ -236,6 +237,7 @@ _REQUEST = re.compile(
     r"connect|set up|install|change|add|move|cancel|delete|export|upload|download)\b", re.I)
 _QUIET = re.compile(
     r"\b(?:silently|quietly|without (?:any )?(?:updates?|acknowledg\w*)|no (?:updates?|preamble|acknowledg\w*)|"
+    r"no (?:progress|status) updates?|(?:skip|without) (?:the )?(?:intro|preamble)|"
     r"(?:just|only) (?:the )?(?:answer|result|output|code|final|text)|(?:json|answer|code|output) only|"
     r"don['’]?t (?:reply|respond|message|acknowledge|send updates?)|do not (?:reply|respond|message|acknowledge))\b", re.I)
 
@@ -291,6 +293,26 @@ def _replace(text, visible, pattern, replacement):
     return ''.join(out) + text[start:]
 
 
+# Remove only stock framing around an independently stated outcome.
+# In particular, never change the subject, tense or certainty of the result.
+_LEAD = re.compile(
+    r"^(?:(?:Absolutely|Certainly|Of course|Sure|Great question|Happy to help)[.!] +|"
+    r"(?:Quick update|Status update|Here(?:’|')s a quick update): +)+"
+    r"(?=(?:I(?:['’]ve|['’]m|['’]ll)?|You(?:r)?|The|It|We|There|No|Checked|Found|Saved|Sent|"
+    r"Updated|Moved|Scheduled|Cancelled|Canceled|Still)\b)")
+_CLOSING = re.compile(
+    r"(?<=[.!?])\s+(?:Let me know if you (?:need anything else|have any (?:other )?questions)|"
+    r"Hope (?:this|that) helps)[.!]\s*\Z")
+_NO_CHANGE = re.compile(
+    r"(?i)(?:no (?:new (?:updates?|alerts?|items?)|(?:material )?(?:changes?|updates?)(?: to report)?)|"
+    r"nothing new(?: to report)?|all quiet)[.!]?")
+
+
+def routine_silence(part):
+    """Only scheduled, standalone no-op messages. A direct answer can be 'No changes'."""
+    return bool(_NO_CHANGE.fullmatch(part.strip()))
+
+
 def render(text, *, verbatim=False):
     """Render owner-facing prose. Only the caller can designate exact approved text."""
     if not isinstance(text, str):
@@ -299,15 +321,19 @@ def render(text, *, verbatim=False):
         return text
     if not text.strip() or re.fullmatch(r'\s*\[?\s*silent\s*\]?\s*', text, re.I):
         return ''
-    if text.lstrip().startswith('{'):
+    if text.lstrip().startswith(('{', '[')):
         try:
             data = json.loads(text)
         except (ValueError, RecursionError):
             pass
         else:
-            return _FAILURE if data.get('error') else text
+            return _FAILURE if isinstance(data, dict) and data.get('error') else text
 
     visible = _visible(text)
+    if not _LITERAL.search(visible):
+        text = _replace(text, visible, _LEAD, lambda _: '')
+        text = _replace(text, _visible(text), _CLOSING, lambda _: '')
+        visible = _visible(text)
     if _MARKER.search(visible):
         text = _replace(text, visible, _MARKER, lambda _: '').strip()
         visible = _visible(text)

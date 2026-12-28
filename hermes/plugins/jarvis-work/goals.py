@@ -387,10 +387,14 @@ def progress(c,w,row,result,proofs,now,decision=None):
     c.execute("INSERT OR IGNORE INTO journal VALUES(?,?,?,?,?)",(task,row["revision"],status,str(slot),now))
     notify=not due or row["mode"]=="each" or (row["prior"]!=signal and decision.get("notify",True))
     if not due:
+        # Rebuild unsent shared prompts for surviving tasks. Accepted prompts
+        # stay bound to their original receipt and numbered lines.
         c.execute("""DELETE FROM deliveries WHERE task=? AND revision=? AND status='queued'
             AND channel='telegram' AND slot IN (SELECT slot FROM goal_questions WHERE task=? AND revision=?)""",
             (task,row["revision"],task,row["revision"]))
         c.execute("DELETE FROM goal_questions WHERE task=?",(task,))
+        c.execute("DELETE FROM question_recompute WHERE task=?",(task,))
+        w.batches.reconcile(c,now)
         c.execute("DELETE FROM goal_site_holds WHERE task=?",(task,))
         c.execute("DELETE FROM goal_login_wait WHERE task=?",(task,))
     if due and queue:

@@ -998,6 +998,11 @@ def incoming(event,gateway,**kwargs):
         return dict(_quick='status',text=answer)
     if plain and not getattr(raw,'quote',None) and origin=='q' and 0<len(event.text or '')<=4000:
         work.plus.remember(owner,event.message_id,event.text)
+        if not event.reply_to_message_id and work.initiative.ATTENTION.fullmatch(event.text):
+            try:
+                return dict(_quick='status',text=work.initiative.priorities(work,owner,int(time.time())),route='priorities')
+            except (sqlite3.Error,ValueError,OSError):
+                return
         stopped=work.plus.stop(work,owner,event.text)
         if stopped:return dict(_quick='status',text=stopped,route='flight_stop')
         brief=re.sub(r'https?://\S+', '[source]', event.text)
@@ -1226,10 +1231,7 @@ def incoming(event,gateway,**kwargs):
                 return {"_quick":"status","text":"That version is closed or unclear. Which task do you mean?"}
             # Admit numbered clarifications only for an authenticated batch receipt.
             if getattr(raw,"quote",None):return
-            batch=work.batches._MARKER.match(body) and c.execute("""SELECT 1 FROM deliveries d
-                JOIN goal_questions q USING(task,revision,slot)
-                WHERE d.target=? AND d.channel='telegram' AND d.receipt=? AND d.status='accepted'
-                AND d.slot<0 AND q.answer IS NULL""",(owner,reply)).fetchone()
+            batch=work.batches._MARKER.match(body) and work.batches.open_receipt(c,owner,reply,int(time.time()))
             if not batch and ("?" in body or work.conversation.QUESTION.search(body)
                     or re.match(r"(?i)^(?:please )?(?:rewrite|shorten|explain|summarize|show me|tell me|remind me)\b",body)):
                 return
@@ -1652,7 +1654,11 @@ def before_turn(**kwargs):
         result["context"]+=" "+work.access.GUIDE
     if not work.plus.SKIP.search(message) and not adaptive.greeting(message):
         if work.plus.TRIP.search(message):result["context"]+=" "+work.plus.TRAVEL
-        elif work.voice.acknowledgement(message):result["context"]+=" "+work.plus.CHAT
+        if not work.initiative.RESTRAIN.search(message) and (chat,anchor) not in _literal_turns:
+            result["context"]+=" "+work.initiative.guidance(work,message)
+        else:result["context"]+=" Give only the requested answer. No extra suggestions or follow-up actions."
+    else:
+        result["context"]+=" Respect limits on this request. Do not infer or start additional tasks."
     pinned=_delivery_refs.get((chat,str(anchor)))
     if pinned:
         index=sent("q")
@@ -1690,14 +1696,11 @@ def before_turn(**kwargs):
             pass
         return result
     try:
-        follow=work.space_links.suggest(work,message,chat)
+        follow={} if (work.plus.SKIP.search(message) or work.initiative.RESTRAIN.search(message)) else work.space_links.suggest(work,message,chat)
     except (OSError,ValueError,sqlite3.Error,AttributeError):
         follow={}
     if re.search(r"(?i)\b(monitor|watch|track|every|recurring|regularly|repeat|periodically|whenever|keep checking)\b",message):
         result["context"]+=" "+work.authoring.GUIDE
-    if len(message)>12 and work.voice.acknowledgement(message):
-        hint=work.component("next_step").suggest(message,{'calendar':False,'web':True})
-        if hint:result["context"]+=" "+hint
     if follow.get('purpose') or follow.get('related'):
         result['context']+=(" Do the request plus one useful step. Check existing tools, records and related Spaces first. "
             "Do the safe, authorized next step now and mention the verified result briefly. If blocked by missing data "
@@ -1743,6 +1746,7 @@ def before_turn(**kwargs):
                         "using the absolute target time, even if processing took a while. No terminal clock check needed.")
             receipts=work.campaign.external_receipts(c)
             view=work.conversation.snapshot(c,chat,anchor,message)
+            result["context"]+=work.initiative.context(c,chat,view,int(time.time()))
             if view["reply"] and not view["reply_state"] and not view["focus"]:
                 # The platform already supplies native quotes. Recover a missing
                 # ordinary response without copying the transcript into SQLite.

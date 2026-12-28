@@ -488,7 +488,7 @@ def run_claim(row,slots):
         if row.get("details",{}).get("authored",{}).get("effect")=="reminder" and (result.get("observation") or result.get("announcement_only") is True):
             result.update(state="done",plan=dict(step="finish"))
             row["details"]["outcome"]["contract"].update(review=True,criteria=["Verify authoritative observation"])
-        if "follow_up" in result:
+        if "follow_up" in result or (result.get("state")=="done" and not row.get("cadence")):
             try:
                 result["follow_up"]=work.plus.proposed(work,row,result,time.time())
             except (KeyError,TypeError,ValueError,AttributeError):
@@ -697,6 +697,9 @@ if __name__=="__main__":
             upcoming.refresh(work)
         except Exception as exc:print('Upcoming check deferred',type(exc).__name__,file=sys.stderr)
         work.continuity.reminders(work)
+        try:
+            with work.db() as c:work.initiative.due(work,c,int(time.time()))
+        except Exception as exc:print("Decision review deferred",type(exc).__name__,file=sys.stderr)
         try:work.journey.sweep(work)
         except Exception as exc:print("Observation deferred",type(exc).__name__,file=sys.stderr)
         try:work.plus.process(work)

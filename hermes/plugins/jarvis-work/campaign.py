@@ -1390,9 +1390,19 @@ def acknowledgement(text):
                for line in re.split(r"[\n.!]+",text))
 
 
+def addressed_to(message,account):
+    """Some list responses omit To. Reject a conflicting envelope when present."""
+    from email.utils import getaddresses
+    recipients=message.get("to")
+    if not recipients:return True
+    recipients=recipients if isinstance(recipients,list) else [recipients]
+    if not all(isinstance(x,str) for x in recipients):return False
+    return account.casefold() in {email.casefold() for _,email in getaddresses(recipients)}
+
+
 def read_receipt(w,mail,acct,account,mid):
     """Retrieve an inbound message from the selected mailbox. Keep the body out of the ledger."""
-    from email.utils import getaddresses,parseaddr
+    from email.utils import parseaddr
     messages=w.connected.read(mail,acct,mid,False)
     if len(messages)!=1:return
     message=messages[0]
@@ -1400,10 +1410,7 @@ def read_receipt(w,mail,acct,account,mid):
             or set(message["labelIds"]) & {"SENT","DRAFT","SPAM","TRASH"}):return
     address=parseaddr(message["sender"])[1].casefold()
     if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+",address):return
-    recipients=message.get("to")
-    if recipients:
-        recipients=recipients if isinstance(recipients,list) else [recipients]
-        if account.casefold() not in {email.casefold() for _,email in getaddresses(recipients)}:return
+    if not addressed_to(message,account):return
     stamp=datetime.fromisoformat(message["messageTimestamp"].replace("Z","+00:00"))
     if not stamp.tzinfo or stamp.timestamp()>time.time():return
     text=message.get("messageText") or ""
@@ -1427,14 +1434,21 @@ def response_kind(message):
     """Classify an inbound lead for review. Never use these hints as application proof."""
     text="\n".join((str(message.get("subject") or ""),preview_text(message),
                     str(message.get("messageText") or "")[:1400])).casefold()
-    if _REJECTED.search(text):
+    if _REJECTED.search(text) or re.search(r"\b(?:application (?:was |has been )?(?:rejected|declined)|not a match)\b",text):
         return "rejection"
     if re.search(r"undeliverable|delivery status notification|delivery failed",text):
         return "bounce"
     if re.search(r"invitation to interview|schedule (?:a|an|your) (?:call|interview)|interview invitation|interview availability",text):
         return "interview"
-    if re.search(r"complete (?:the |your |this )?(?:screening|assessment|questionnaire)|video screen|assessment invitation|screening invite",text):
+    if re.search(r"complete (?:the |your |this )?(?:screening|assessment|questionnaire)|video screen|assessment invitation|screening (?:invite|invitation|call|request)|take (?:the |our )?assessment",text):
         return "screening"
+    text=re.sub(r"\bno (?:further )?action (?:is )?required\b","",text)
+    if re.search(r"\b(?:(?:please|could you|can you) (?:send|provide|confirm|share|reply|submit)|action required)\b",text):
+        return "request"
+    if re.search(r"\b(?:i(?:['’]ve| have)? (?:received|got|reviewed|forwarded)|"
+                 r"i(?:['’]ll| will) (?:review|share|forward|get back)|"
+                 r"thank(?:s| you) for (?:sending|sharing|reaching out)|noted|got it)\b",text):
+        return "human_acknowledgement"
     if acknowledgement(text):
         return "acknowledgement"
     return "unclassified"
@@ -1446,17 +1460,28 @@ def _scan_state(c,key):
     return cursor[0] if cursor else 0,tuple(page) if page else None
 
 
+RESPONSE_STEPS={
+    "interview":"Check the invitation and choose a slot after verifying the time zone.",
+    "screening":"Check the assessment deadline and set aside time to complete it.",
+    "request":"Review what the employer needs and the reply deadline before sharing anything.",
+    "bounce":"Verify the address and delivery status before considering a resend.",
+    "rejection":"Check the role in the original thread before closing the application.",
+}
+
+
 def _reply_alert(label,kind):
-    return dict(kind="job_reply",summary=f"{label} · possible {kind}. Check the original thread and verify any next step and deadline.")
+    return dict(kind="job_reply",response_type=kind,interrupt=True,
+                summary=f"{label} · possible {kind}. {RESPONSE_STEPS[kind]}")
 
 
 def pending_alerts(c):
     # Rebuild only unconsumed notices, never replay legacy response history.
-    return {ref:_reply_alert(label,kind) for ref,label,kind in c.execute("""
-        SELECT a.ref,i.label,s.kind FROM job_pending_alerts a
+    return {ref:dict(_reply_alert(label,kind),case_id=case) for ref,label,kind,case in c.execute("""
+        SELECT a.ref,i.label,s.kind,s.case_id FROM job_pending_alerts a
         JOIN job_profiles p ON p.id=a.profile AND p.active=1
         JOIN job_responses s ON s.ref=a.ref JOIN job_cases j ON j.id=s.case_id
-        JOIN goal_items i ON i.task=j.task AND i.identity=j.employer""")}
+        JOIN goal_items i ON i.task=j.task AND i.identity=j.employer
+        ORDER BY s.stamp DESC,a.ref""") if kind in RESPONSE_STEPS}
 
 
 def responses(w):
@@ -1511,9 +1536,10 @@ def responses(w):
                         c.execute("UPDATE job_scan_pages SET token=NULL WHERE account=?",(key,))
             raise
         for m in data["messages"]:
-            if w.connected.sensitive_notice(m) or not m.get("messageId"):continue
+            if not isinstance(m,dict) or w.connected.sensitive_notice(m) or not m.get("messageId"):continue
             if set(m.get("labelIds") or ()) & {"SENT","DRAFT","SPAM","TRASH"}:continue
-            sender=parseaddr(m.get("sender",""))[1].lower().rpartition("@")[2]
+            if not addressed_to(m,account) or not isinstance(m.get("sender"),str):continue
+            sender=parseaddr(m["sender"])[1].lower().rpartition("@")[2]
             try:
                 stamp=w.timestamp(m["messageTimestamp"])
             except (ValueError,KeyError,TypeError):
@@ -1542,7 +1568,7 @@ def responses(w):
         if _scan_state(c,key)!=(cursor,page):return {}, "partial"
         for r,kind,stamp,ref in matches:
             if c.execute("INSERT OR IGNORE INTO job_responses VALUES(?,?,?,?)",(ref,r["id"],kind,stamp)).rowcount:
-                if kind in ("interview","screening","bounce","rejection"):
+                if kind in RESPONSE_STEPS:
                     c.execute("INSERT INTO job_pending_alerts VALUES(?,?)",(ref,p["id"]))
                     events[ref]=_reply_alert(r["label"],kind)
         if coverage=="ok":

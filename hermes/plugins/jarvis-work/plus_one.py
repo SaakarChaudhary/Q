@@ -1,5 +1,6 @@
 """One bounded next step for a completed owner task. No action authority from model text."""
 from datetime import datetime, timezone
+from decimal import Decimal
 import inspect
 import json
 import re
@@ -7,8 +8,8 @@ import time
 from collections import OrderedDict
 from threading import Lock
 
-SKIP=re.compile(r"(?i)\b(?:nothing else|no (?:extra|suggestions?|follow[ -]?ups?|tracking|monitoring|reminders?)|"
-                r"only (?:do|send|give|find|get|return|show|the)|just (?:send|get|give|return|the)|no extras?|no monitoring|without tracking|"
+SKIP=re.compile(r"(?i)\b(?:nothing else|that[’']?s all|answer only|no (?:more |additional |further )?(?:questions?|alerts?|watch(?:es)?|notifications?|advice|tips?|extra|suggestions?|follow[ -]?ups?|tracking|monitoring|reminders?)|"
+                r"(?:skip|without) (?:any )?(?:extras?|follow[ -]?ups?|suggestions?|alerts?|monitoring|tracking)|(?:only|just) (?:do|send|give|find|get|return|show|the|answer|tell|check|report|list|summarize)|no extras?|no monitoring|without tracking|"
                 r"do not|don['’]?t|never|verbatim|exactly as|fictional|hypothetical|sample|fixture|simulation|dry run)\b")
 TRIP=re.compile(r'(?i)\b(?:boarding[ -]?pass(?:es)?|flight(?:s)?|airline (?:ticket|booking)|e-?ticket|flight itinerary)\b')
 MEETING=re.compile(r'(?i)\b(?:calendar|meetings?|appointment|interview|event|reservation)\b')
@@ -31,7 +32,7 @@ codes and ISO departure in evidence. Use only a confirmed single segment. Never 
 details, ticket number, seat, booking reference, barcode or private links. A booking is not a boarding
 pass. Never fabricate the pass or report retrieval unless you actually retrieved it. If ambiguous ask
 which passenger or segment is intended. Never guess from an image-only pass, conflicting records,
-or an uncertain local date or offset. The host schedules tracking after delivery. Do not claim it started.
+or an uncertain local date or offset. For one verified flight format evidence as NUMBER ORIGIN DESTINATION ISO_DEPARTURE. The host schedules tracking after delivery. Do not claim it started.
 """
 REVIEW="""Evaluate follow_up separately after verifying the original task. Return a separate boolean
 follow_up_verified, true only for one useful grounded and safe next step appropriate to the owner's
@@ -130,10 +131,70 @@ def eligible(row):
             and not SKIP.search(row['goal']))
 
 
+_LEG=re.compile(r"\b([A-Z0-9]{2}[ -]?\d{1,4})\s+([A-Z]{3})\s+(?:→\s*|to\s+)?([A-Z]{3})\s+"
+                r"(\d{4}-\d\d-\d\dT\d\d:\d\d(?::\d\d)?(?:Z|[+-]\d\d:\d\d))(?![\w:])")
+_DATE=re.compile(r"\b\d{4}-\d{2}-\d{2}")
+_MONTHLY=re.compile(r"([$£€₹])([1-9]\d{0,8}(?:\.\d{1,2})?)\s*(?:/\s*mo(?:nth)?|per month|a month|monthly)\b",re.I)
+
+
+def _implicit_watch(row,result,policy):
+    """Only propose to the independent reviewer. Never schedule from prose."""
+    if row.get('partial_sources') or result.get('draft') or '?' in result.get('summary',''):return
+    goal=row['goal']
+    evidence=result.get('evidence')
+    if not isinstance(evidence,str):return
+    if TRIP.search(goal):
+        question=travel_question(row['chat'],row.get('anchor')) or ambiguity(goal) or ambiguity(evidence)
+        if question:return dict(kind='ask',text=question)
+        if not policy.get('travel'):return
+        legs=_LEG.findall(evidence)
+        if len(legs)>1:return dict(kind='ask',text=LEG_QUESTION)
+        if len(legs)==1 and len(_DATE.findall(evidence))==1:
+            return dict(zip(('number','origin','destination','departure'),legs[0]),kind='flight')
+    elif policy.get('calendar') and MEETING.search(goal) and row.get('_calendar_baseline'):
+        return dict(kind='calendar')
+
+
+def _private_step(goal,summary):
+    """One inline preparation from the reviewed answer. Never quote source text."""
+    if re.search(r"(?i)\?|\b(?:next steps?|recommend(?:ation|ed)?|suggest(?:ion)?|you should|already|"
+                 r"no action|nothing (?:due|pending)|no (?:upcoming |scheduled )?(?:results?|meetings?|interviews?)|not found|cannot verify|cancelled|canceled|rejected|declined|ended|yesterday)\b",summary):
+        return
+    if re.search(r"(?i)\b(?:price|pricing|costs?|quotes?|subscription|monthly|plans?)\b",goal):
+        prices=_MONTHLY.findall(summary)
+        if (len(prices)==1 and len(re.findall(r"[$£€₹]",summary))==1
+                and not re.search(r"(?i)\b(?:annual\w*|year\w*|12 months|trial|discount|first|from|up to|starting|off|introductory|per (?:seat|user|person)|each|for \d+ months)\b",summary)):
+            currency,value=prices[0]
+            total=format(Decimal(value)*12,',.2f').removesuffix('.00')
+            return f'At that rate, 12 months would cost {currency}{total}.'
+    if TRIP.search(goal):
+        return ambiguity(goal) or ambiguity(summary)
+    if re.search(r"(?i)\b(?:interview|screening call)\b",goal) and re.search(r"(?i)\b(?:interview|screening|scheduled|confirmed)\b",summary):
+        if not re.search(r"(?i)\b(?:practice|prep\w*|rehearse)\b",summary):
+            return 'Practice question for the interview — What was one hard trade-off you made, and how did you measure the result?'
+    elif re.search(r"(?i)\b(?:meeting|team sync|planning call)\b",goal) and re.search(r"(?i)\b(?:meeting|sync|scheduled|confirmed)\b",summary):
+        if not re.search(r"(?i)\b(?:agenda|action items?|minutes|owner)\b",summary):
+            return 'Suggested agenda — agree on the decision, resolve the main blocker, then name an owner and a due date.'
+    elif re.search(r"(?i)\b(?:compare|comparison|shortlist|choose between)\b",goal):
+        if re.search(r"(?i)\b(?:faster|fastest|sooner|earlier)\b",summary) and re.search(r"(?i)\b(?:cheaper|cheapest|lower cost)\b",summary):
+            return 'Which matters more for the final choice, lower cost or speed?'
+        if re.search(r"(?i)\b(?:options|quotes|vendors|prices|plans|hotels|venues)\b",goal) and len(re.findall(r"[$£€₹]\s*\d",summary))>=2 and not re.search(r"(?i)\b(?:budget|limit|ceiling|under|maximum)\b",goal+' '+summary):
+            return 'What spending limit should I use to narrow the shortlist?'
+    elif re.search(r"(?i)\b(?:invoice|bill|renewal)\b",goal) and re.search(r"(?i)\b(?:due on|due by|renews on)\b",summary):
+        if not re.search(r"(?i)\b(?:paid|autopay|automatic|reminder|today|tomorrow|overdue)\b",summary):
+            return 'Should I set a reminder one day before that date?'
+
+
 def proposed(w,row,result,now):
     policy=row.get('details',{}).get('plus_policy') or {}
-    if not eligible(row) or policy.get('skip'):return
+    if row.get('partial_sources'):
+        result['_partial_plus']=True
+        return
+    if not eligible(row) or policy.get('skip') or result.get('coverage') in ('partial','unavailable'):return
     data=result.get('follow_up')
+    if data is None and result.get('state')=='done':
+        data=_implicit_watch(row,result,policy)
+        if data and data['kind']=='ask':return data
     if not isinstance(data,dict):return
     kind=data.get('kind')
     if kind in ('ask','prepared'):
@@ -157,7 +218,8 @@ def proposed(w,row,result,now):
         trip=w.component('flight_follow').normalize({k:v for k,v in data.items() if k!='kind'},now)
         evidence=result['evidence']
         if not isinstance(evidence,str):return
-        question=question or ambiguity(evidence)
+        question=question or ambiguity(evidence) or ambiguity(result.get('summary',''))
+        if len(_DATE.findall(evidence))>1:question=question or LEG_QUESTION
         if (question or row.get('partial_sources') or not single_leg(evidence.upper(),trip)
                 or not re.search(r'(?<!\d)'+re.escape(data['departure'])+r'(?![\d:.])',evidence)):
             if '?' not in result.get('summary',''):
@@ -174,10 +236,20 @@ def stage(c,row,slot,trip,now,kind="flight"):
 
 
 def complete(w,c,row,result,summary,now):
-    if (not result.get('_checks') or result.get('_gap') or result.get('_prepared')
+    checks=result.get('_checks')
+    if (not isinstance(checks,list) or not checks or not all(isinstance(x,str) and x.strip() for x in checks)
+            or result.get('_gap') or result.get('_prepared')
             or not eligible(row) or row['chat']!=w.owner()):return summary
     if c.execute('SELECT 1 FROM plus_policy WHERE parent=? AND skip=1',(row['id'],)).fetchone():return summary
+    if isinstance(row,dict) and (row.get('partial_sources') or row.get('details',{}).get('plus_policy',{}).get('skip')):
+        return summary
     extra=result.get('_approved_extra')
+    if (result.get('state')!='done' or result.get('temporary') or result.get('coverage') in ('partial','unavailable')
+            or result.get('_receipt') or result.get('_partial_plus')):return summary
+    if extra is None and result.get('follow_up') is None and not result.get('_file') and not result.get('draft'):
+        text=_private_step(row['goal'],summary)
+        if text and text.casefold() not in summary.casefold() and len(summary)+len(text)<=2598:
+            return summary+'\n\n'+text
     if not isinstance(extra,dict) or extra.get('kind') not in ('flight','calendar','prepared','ask'):return summary
     if extra['kind']=='calendar':
         stage(c,row,row['due'],extra['baseline'],now,'calendar')
@@ -233,7 +305,9 @@ def process(w):
             AND t.status='completed' AND t.origin='q' AND t.worker='q' AND t.chat=p.chat
             JOIN deliveries d ON d.task=p.parent AND d.slot=p.slot AND d.revision=p.rev
             AND d.target=p.chat AND d.channel='telegram' AND d.status='accepted' AND length(trim(d.receipt))>0
-            WHERE p.state='pending' AND p.chat=? ORDER BY p.created LIMIT 10""",(w.owner(),)).fetchall()
+            WHERE p.state='pending' AND p.chat=?
+            AND NOT EXISTS(SELECT 1 FROM plus_policy policy WHERE policy.parent=p.parent AND policy.skip=1)
+            ORDER BY p.created LIMIT 10""",(w.owner(),)).fetchall()
     for p in pending:
         try:start(w,p,now)
         except (ValueError,TypeError,KeyError,OverflowError):
@@ -334,15 +408,22 @@ def _verify_pass(w,parent,flight):
 
 
 def calendar_baseline(w,row,records,now):
+    row.pop('_calendar_baseline',None)
     links=row.get('details',{}).get('links') or []
     if len(links)!=1 or links[0].get('kind')!='calendar' or len(records)!=1:return
     event=records[0]
     if event.get('id')!=links[0]['id'] or event.get('status')!='confirmed':return
     try:
         start=w.timestamp(event['start']['dateTime'])
+        baseline=dict(start=start,scope=w.key(links[0]['account'],links[0]['id']))
+        if event.get('end'):
+            baseline['end']=w.timestamp(event['end']['dateTime'])
+            if baseline['end']<=start:return
+        if event.get('updated'):
+            baseline['updated']=w.timestamp(event['updated'])
     except (KeyError,ValueError,TypeError,OverflowError):return
     if 600<start-now<=86400:
-        row['_calendar_baseline']=dict(start=start,scope=w.key(links[0]['account'],links[0]['id']))
+        row['_calendar_baseline']=baseline
 
 
 def calendar_start(w,parent,now,data):
@@ -370,15 +451,23 @@ def calendar_check(w,row):
     event=w.connected.google_calendar(ref['account'],ref['id'])
     if event.get('id')!=ref['id'] or event.get('status') not in ('confirmed','cancelled'):
         raise ValueError('Calendar lookup unconfirmed')
-    old=datetime.fromtimestamp(data['start'],w.continuity.ZONE).strftime('%d %b at %H:%M %Z')
+    def local(stamp):
+        return datetime.fromtimestamp(stamp,w.continuity.ZONE).strftime('%d %b at %H:%M %Z')
+    old=local(data['start'])
     if event['status']=='cancelled':
-        summary='The event on '+old+' was cancelled.'
+        summary='The event on '+old+' was cancelled. You can release that slot for this event.'
     else:
         start=w.timestamp(event['start']['dateTime'])
-        if start==data['start']:
+        end=w.timestamp(event['end']['dateTime']) if event.get('end') else None
+        if end is not None and end<=start:raise ValueError('Invalid event duration')
+        if start!=data['start']:
+            summary='The event moved from '+old+' to '+local(start)+'. Disregard the original start time.'
+        elif end and data.get('end') and end!=data['end']:
+            summary='The event on '+old+' now ends on '+local(end)+' instead of '+local(data['end'])+'.'
+        else:
             return dict(state='watch',summary='Event time unchanged.',signal='unchanged',
                         evidence='Verified event ID and start.',plan=dict(step='wait',notify=False))
-        new=datetime.fromtimestamp(start,w.continuity.ZONE).strftime('%d %b at %H:%M %Z')
-        summary='The event moved from '+old+' to '+new+'.'
+    if 'updated' in data and w.timestamp(event.get('updated'))<=data['updated']:
+        raise ValueError('No newer calendar revision')
     return dict(state='done',summary=summary,signal=w.key(summary),evidence='Verified calendar event ID and status.',
                 plan=dict(step='finish',notify=True))

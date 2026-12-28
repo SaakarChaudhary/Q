@@ -37,6 +37,7 @@ adaptive=component("adaptive")
 access=component("access")
 plus=component("plus_one")
 journey=component("journey")
+initiative=component("initiative")
 cron_guard=component("cron_guard")
 reporting=component("reporting")
 voice=component("voice")
@@ -376,6 +377,7 @@ def _init_schema(con):
     CREATE INDEX IF NOT EXISTS expiry_previews ON previews(expires);
     """)
     journey.schema(con)
+    initiative.schema(con)
     plus.schema(con)
     coord.schema(con)
     conversation.schema(con)
@@ -706,7 +708,7 @@ def claim(task):
 
 def globals_adapter():
     from types import SimpleNamespace
-    return SimpleNamespace(journey=journey,plus=plus,home=home,owner=owner,component=component,db=db,site=site,view=view,continuity=continuity,execution=execution,shortlist=shortlist,goals=goals,batches=batches,SECRET=SECRET,key=key,planner=planner,timestamp=timestamp,clean=clean)
+    return SimpleNamespace(voice=voice,initiative=initiative,reporting=reporting,journey=journey,plus=plus,home=home,owner=owner,component=component,db=db,site=site,view=view,continuity=continuity,execution=execution,shortlist=shortlist,goals=goals,batches=batches,SECRET=SECRET,key=key,planner=planner,timestamp=timestamp,clean=clean)
 
 
 # Extra reads are bounded per episode. A normal scheduled check always wins.
@@ -855,7 +857,11 @@ def finish(job, result, *, proofs=()):
             elif due:
                 due=row["expires"]
         if status=="completed" and done and decision.get("step")!="approval":
+            base_summary=summary
             summary=plus.complete(globals_adapter(),c,row,result,summary,now)
+            if base_summary!=summary:
+                journey.record(c,journey.root(row['chat'],row['anchor'],row['id']),('inline',row['id'],slot),
+                               row['revision'],'task','selected','ask' if summary.endswith('?') else 'prepare','confirmed',now=now)
         c.execute("""UPDATE work SET status=?,claim=NULL,lease=NULL,due=?,summary=?,evidence=?,
             prior=?,failures=?,changed=? WHERE id=?""",
             (status,due,summary,evidence,row["prior"] if retry else signal,
@@ -879,7 +885,9 @@ def finish(job, result, *, proofs=()):
         if authored:
             authoring.log_run(c,row,result,now,blocked)
         if attempts>=4:
-            _health_notices(c,now)
+            batches.reconcile(c,now)
+        reporting.reconcile(globals_adapter(),c,now)
+        _health_notices(c,now)
         planner.record(c,row,decision,now,due,notify,signal!=row["prior"] and not blocked)
         coord.checkpoint(c,row,result,status,now)
         outcomes.record(c,row,result,status,now)
@@ -971,6 +979,7 @@ def current(d):
                       (d["task"],)).fetchone()
         if not row or row["revision"]!=d["revision"] or row["status"]=="cancelled":
             return False
+        if not initiative.valid(globals_adapter(),c,d,int(time.time())):return False
         coach=c.execute("SELECT expires FROM coach_events WHERE task=?",(d['task'],)).fetchone()
         if coach:
             now=int(time.time())
@@ -986,6 +995,8 @@ def record_delivery(d,status,receipt=None):
                   (status,receipt,int(time.time()),d["seq"]))
         try:
             journey.delivered(c,d,status,receipt,int(time.time()))
+            if status=="accepted" and receipt:
+                initiative.prepare(globals_adapter(),c,d,int(time.time()))
         except (sqlite3.Error,TypeError,KeyError,ValueError):
             pass  # A receipt must survive telemetry failure.
         if d["channel"]=="whatsapp" and status!="accepted":
