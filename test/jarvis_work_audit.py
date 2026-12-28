@@ -207,10 +207,12 @@ def exercise(tmp):
     file=Path(doc2["attachment"][6:])
     answer={"ok":True,"result":{"chat":{"id":777},"message_id":8,
                                  "document":{"file_name":file.name,"file_size":file.stat().st_size}}}
-    with patch("urllib.request.urlopen",return_value=io.BytesIO(json.dumps(answer).encode())):
+    with patch.object(runner.work,"component") as get_component:
+        get_component.return_value._post.return_value=answer
         check("Document matched recipient and attachment",runner.send_document(dict(delivery,body="Review"),doc2)==("accepted","8"))
     answer["result"]["chat"]["id"]=999
-    with patch("urllib.request.urlopen",return_value=io.BytesIO(json.dumps(answer).encode())):
+    with patch.object(runner.work,"component") as get_component:
+        get_component.return_value._post.return_value=answer
         check("Wrong chat receipt rejected",runner.send_document(dict(delivery,body="Review"),doc2)[0]=="uncertain")
 
     call(action="revoke",chat_id="11111@lid")

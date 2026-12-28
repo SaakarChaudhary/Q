@@ -176,6 +176,7 @@ def stage(c,row,slot,trip,now,kind="flight"):
 def complete(w,c,row,result,summary,now):
     if (not result.get('_checks') or result.get('_gap') or result.get('_prepared')
             or not eligible(row) or row['chat']!=w.owner()):return summary
+    if c.execute('SELECT 1 FROM plus_policy WHERE parent=? AND skip=1',(row['id'],)).fetchone():return summary
     extra=result.get('_approved_extra')
     if not isinstance(extra,dict) or extra.get('kind') not in ('flight','calendar','prepared','ask'):return summary
     if extra['kind']=='calendar':

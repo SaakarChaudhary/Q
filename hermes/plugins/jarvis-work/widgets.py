@@ -1,6 +1,7 @@
 """Native Telegram widgets for Q's owner DM. One attempt per anchored request."""
 import hashlib
 import http.client
+import socket
 import json
 import re
 from urllib.parse import urlsplit
@@ -90,12 +91,30 @@ def _payload(w, a):
                  reply_markup=dict(inline_keyboard=rows)))
 
 
-def _post(token, method, data):
+def _connect(address, timeout, source_address=None):
+    # Some hosts advertise IPv6 without a working route. Bound connection
+    # attempts before TLS. Never retry a request once any data may have left.
+    host,port=address
+    addresses=socket.getaddrinfo(host,port,type=socket.SOCK_STREAM)
+    last=OSError("Telegram address unavailable")
+    for family,_,_,_,addr in sorted(addresses,key=lambda a:a[0]!=socket.AF_INET):
+        try:
+            sock=socket.create_connection((addr[0],port),min(timeout,4),source_address)
+        except OSError as exc:
+            last=exc
+            continue
+        sock.settimeout(timeout)
+        return sock
+    raise last
+
+
+def _post(token, method, data, content_type="application/json", timeout=20):
     # Direct HTTPS avoids redirects and transport retries on the token-bearing path.
-    conn = http.client.HTTPSConnection("api.telegram.org", timeout=20)
+    conn = http.client.HTTPSConnection("api.telegram.org", timeout=timeout)
+    conn._create_connection = _connect
     try:
         conn.set_debuglevel(0)
-        conn.request("POST", "/bot" + token + "/" + method, data, {"Content-Type": "application/json"})
+        conn.request("POST", "/bot" + token + "/" + method, data, {"Content-Type": content_type})
         response = conn.getresponse()
         if response.status == 200:
             return json.load(response)

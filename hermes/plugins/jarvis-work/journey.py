@@ -21,6 +21,8 @@ def schema(c):
         family TEXT, state TEXT, action TEXT, reason TEXT, receipt TEXT, stamp INTEGER)""")
     c.execute("CREATE INDEX IF NOT EXISTS q_journey_parent ON q_journey(parent,stamp)")
     c.execute("CREATE INDEX IF NOT EXISTS q_journey_time ON q_journey(stamp)")
+    c.execute("""CREATE TABLE IF NOT EXISTS q_observation_pause(
+        family TEXT PRIMARY KEY)""")
     c.execute("""CREATE TABLE IF NOT EXISTS q_shadow(
         subject TEXT PRIMARY KEY, parent TEXT, family TEXT, action TEXT, reason TEXT,
         impact INTEGER, created INTEGER, deadline INTEGER, resolved INTEGER)""")
@@ -55,6 +57,9 @@ def candidate(c,parent,subject,rev,family,action,reason,now,impact=1,deadline=No
     # explicitly scoped flight and calendar watches still run independently.
     observation=c.execute("SELECT started FROM q_observation WHERE id=1").fetchone()
     if not observation or now>=observation[0]+WEEK:return
+    if c.execute("SELECT 1 FROM q_observation_pause WHERE family=?",(family,)).fetchone():
+        record(c,parent,subject,rev,family,'suppressed',reason='scope',now=now)
+        return
     if not record(c,parent,subject,rev,family,'shadow',action,reason,now=now):return
     salt=c.execute("SELECT salt FROM q_observation WHERE id=1").fetchone()[0]
     c.execute("INSERT OR IGNORE INTO q_shadow VALUES(?,?,?,?,?,?,?,?,NULL)",
@@ -147,13 +152,16 @@ def sweep(w):
             candidate(c,('merged',field),subject,1,'decision','ask','shared',now,count,deadline)
         for (ref,) in c.execute("SELECT subject FROM q_shadow WHERE family='decision' AND resolved IS NULL").fetchall():
             if ref not in current:c.execute('UPDATE q_shadow SET resolved=? WHERE subject=?',(now,ref))
-        c.execute("UPDATE q_shadow SET resolved=? WHERE deadline<=? AND resolved IS NULL",(now,now))
+        # Expiry is not evidence of resolution. Leave overdue observations open.
 
 
 def report(c,now):
     start=c.execute('SELECT started FROM q_observation WHERE id=1').fetchone()[0]
     end=start+WEEK
     return dict(started=start,ends=end,review_due=now>=end,automatic_promotion=False,
+        paused=[row[0] for row in c.execute('SELECT family FROM q_observation_pause') if row[0] in FAMILIES],
+        distinct_proposed_parents=c.execute("SELECT count(distinct parent) FROM q_shadow WHERE created>=? AND created<?",(start,end)).fetchone()[0],
+        candidate_columns=['family','action','reason','count','affected','past_due_without_timely_resolution'],
         owner_turns=c.execute("SELECT count(*) FROM q_journey WHERE family='chat' AND state='opened' AND stamp>=? AND stamp<?",(start,end)).fetchone()[0],
         repeated_alerts_held=c.execute("SELECT count(*) FROM q_journey WHERE family='report' AND reason='duplicate' AND stamp>=? AND stamp<?",(start,end)).fetchone()[0],
         events=c.execute('SELECT count(*) FROM q_journey WHERE stamp>=? AND stamp<?',(start,end)).fetchone()[0],

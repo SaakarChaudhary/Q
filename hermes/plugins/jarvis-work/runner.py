@@ -550,15 +550,12 @@ def run_claim(row,slots):
 
 
 def show_preview(preview):
-    import urllib.request
     token=next(x.split("=",1)[1].strip().strip(chr(34)+chr(39)) for x in
                (work.home("q")/".env").read_text().splitlines() if x.startswith("TELEGRAM_BOT_TOKEN="))
     owner=work.owner()
-    req=urllib.request.Request("https://api.telegram.org/bot"+token+"/sendMessage",
-        data=json.dumps({"chat_id":owner,"text":preview,"link_preview_options":{"is_disabled":True}}).encode(),
-        headers={"Content-Type":"application/json"})
-    with urllib.request.urlopen(req,timeout=20) as res:
-        payload=json.load(res)
+    payload=work.component("widgets")._post(token,"sendMessage",json.dumps(
+        {"chat_id":owner,"text":preview,"link_preview_options":{"is_disabled":True}}).encode())
+    if not payload:return None
     post=payload["result"]
     if payload["ok"] and str(post["chat"]["id"])==owner and post.get("text")==preview:
         return str(post["message_id"])
@@ -566,7 +563,6 @@ def show_preview(preview):
 
 
 def send_document(d,doc):
-    import urllib.request
     import hashlib
     import uuid
     token=re.search(r"""(?m)^TELEGRAM_BOT_TOKEN=["']?([\w:-]+)""",
@@ -583,11 +579,10 @@ def send_document(d,doc):
     head="".join(f'--{boundary}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'
                  for k,v in [("chat_id",d["target"]),("caption",caption)])
     head+=f'--{boundary}\r\nContent-Disposition: form-data; name="document"; filename="{name}"\r\nContent-Type: {mime}\r\n\r\n'
-    req=urllib.request.Request("https://api.telegram.org/bot"+token[1]+"/sendDocument",
-        data=head.encode()+content+f"\r\n--{boundary}--\r\n".encode(),
-        headers={"Content-Type":"multipart/form-data; boundary="+boundary})
-    with urllib.request.urlopen(req,timeout=35) as res:
-        payload=json.load(res)
+    payload=work.component("widgets")._post(token[1],"sendDocument",
+        head.encode()+content+f"\r\n--{boundary}--\r\n".encode(),
+        "multipart/form-data; boundary="+boundary,timeout=35)
+    if not payload:return "uncertain",None
     message=payload["result"]
     if (payload.get("ok") and str(message["chat"]["id"])==d["target"] and message["message_id"]
          and message["document"]["file_name"]==name and message["document"]["file_size"]==len(content)):

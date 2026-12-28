@@ -50,3 +50,7 @@ assert c.execute('SELECT count(*) FROM q_shadow').fetchone()[0]==5
 assert not j.report(c,now)['review_due'] and j.report(c,now+j.WEEK)['review_due']
 assert not j.report(c,now+j.WEEK)['automatic_promotion']
 print("PASS 30 advisory cases including 10 no-ops, concurrent scopes, opaque receipts and passive observation")
+c.execute("INSERT INTO q_observation_pause VALUES('space')")
+j.candidate(c,'private','paused',1,'space','review','confirmed',now)
+assert j.report(c,now)['paused']==['space']
+assert c.execute('SELECT count(*) FROM q_shadow').fetchone()[0]==5

@@ -140,3 +140,25 @@ with tempfile.TemporaryDirectory() as tmp, patch.object(Path, "home", return_val
         patch("http.client.HTTPSConnection") as mock_https:
     check(Path(tmp), mock_https)
 print("Q widget owner, validation, native payloads, references, receipts and deduplication passed")
+
+# Simulate a broken family without touching a socket. Only a pre-send
+# connection failure may select another address.
+import socket
+from runpy import run_path
+from unittest.mock import Mock
+network=run_path(str(PLUGIN/'widgets.py'))
+v4=(socket.AF_INET,1,6,'',('192.0.2.1',443))
+v6=(socket.AF_INET6,1,6,'',('2001:db8::1',443,0,0))
+with patch('socket.getaddrinfo',return_value=[v6,v4]),patch('socket.create_connection') as dial:
+    sock=Mock()
+    dial.side_effect=[TimeoutError(),sock]
+    assert network['_connect'](('api.telegram.org',443),35) is sock
+    assert [x.args[0][0] for x in dial.call_args_list]==['192.0.2.1','2001:db8::1']
+    sock.settimeout.assert_called_once_with(35)
+with patch('http.client.HTTPSConnection') as connection:
+    connection.return_value.getresponse.side_effect=TimeoutError()
+    try:network['_post']('fixture','sendDocument',b'fixture')
+    except TimeoutError:pass
+    else:raise AssertionError('Missing failure')
+    assert connection.return_value.request.call_count==1
+print('PASS Telegram uses bounded connection fallback and no ambiguous write retries')
