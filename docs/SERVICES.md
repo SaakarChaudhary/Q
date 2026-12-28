@@ -106,3 +106,27 @@ ending sampling does not disable live behavior. The worker prunes observations
 and receipt-derived counts after 30 days. Check source receipts before
 interpreting unresolved counts as misses. Run `test/q_scope_guards.py --browser`
 with Playwright and Chromium for additional synthetic form checks.
+
+### Personal judgment and one-time exceptions
+
+The owner DM recognizes direct preferences for communication, business,
+travel, scheduling, meals and employment. Ask “show my preferences” to
+inspect them or “forget my travel preferences” to clear a domain.
+A preference is evidence for a decision and never grants account access
+or approval to send, apply, purchase, publish or register.
+
+Q uses relevant priorities and live work when assessing shared material.
+The private q_judgment tool can inspect relevant profile fields, compare
+alternatives with supporting evidence, assess a board against a readable CV
+and suggest a repeatable method. Unknowns stay unconfirmed. An accepted
+method is scoped to its domain. An offer expires, is rate limited and must
+have an actual Telegram receipt before a response can save it.
+
+A request targeting a specific employer can create a separate application
+review for each selected vacancy. Each review remains subject to independent
+listing checks, duplicate detection, approval scope and delivery verification.
+CV matching is heuristic. The original document stays unchanged, and only
+the outgoing attachment gets a neutral filename. Unsupported claims stop
+the submission if the approved value cannot be restored. An exception to
+the remote preference belongs to one exact board assessment. Changes to
+the profile, document or job evidence invalidate that exception.

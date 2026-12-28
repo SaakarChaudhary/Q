@@ -247,6 +247,11 @@ def thread(account,ident):
              for m in rows]
 
 
+@cache
+def attachment_name():
+    return runpy.run_path(str(Path(__file__).with_name("cv_facts.py")))["email_name"]
+
+
 def upload_pdf(mail,filename,content):
     """Use Composio's signed upload, with no public link or credentials in the message."""
     import hashlib
@@ -300,7 +305,7 @@ def send(a,*,pdf=None):
     try:
         mail,acct=_write_mailbox(a["account"])
         if pdf is not None:
-            args["attachment"]=upload_pdf(mail,a["cv_pdf"]["name"],pdf)
+            args["attachment"]=upload_pdf(mail,attachment_name()(a["cv_pdf"]),pdf)
     except OSError as exc:
         if transient(exc):
             raise MailRetry() from exc
@@ -323,7 +328,7 @@ def verify_sent(a,ref,*,pdf=None,connection=None):
         m=read(mail,acct,ref,False)[0]
     except (OSError,ValueError,KeyError,IndexError) as exc:
         raise MailRetry(ref) from exc
-    if pdf is not None and [a["cv_pdf"]["name"],"application/pdf",len(pdf)] not in m.get("attachments",[]):
+    if pdf is not None and [attachment_name()(a["cv_pdf"]),"application/pdf",len(pdf)] not in m.get("attachments",[]):
         raise ValueError("Sent attachment unconfirmed")
     to=m["to"] if isinstance(m["to"],list) else [m["to"]]
     if (ref and m["messageId"]==ref and "SENT" in m["labelIds"] and

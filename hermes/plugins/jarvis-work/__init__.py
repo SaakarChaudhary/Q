@@ -389,6 +389,7 @@ def observe_delivery(adapter,chat,reply_to,receipt,content):
             round((time.monotonic()-start)*1000),round((time.time()-stamp)*1000) if stamp else -1)
     with work.db() as c:
         work.conversation.link_output(c,chat,receipt,reply_to)
+        work.judgment.receipt(c,chat,reply_to,receipt,content)
         work.journey.record(c,('turn',str(chat),str(reply_to)),('chat',str(chat),str(reply_to)),1,
                             'chat','accepted','deliver','receipt',receipt)
     memory.associate(work,chat,reply_to,"past answer",content)
@@ -1017,10 +1018,20 @@ def incoming(event,gateway,**kwargs):
         denied=turn_guard.refuse(owner,target,event.text)
         if denied:return dict(_quick="status",text=denied,route="declined")
         turn_guard.remember(owner,event.message_id,event.text,target)
+        if not work.SECRET.search(event.text):
+            with work.db() as c:
+                work.judgment.remember_request(c,owner,event.message_id,event.text)
+                decision=work.judgment.direct(work,c,owner,event.message_id,event.text,target)
+            if isinstance(decision,str):return dict(_quick="status",text=decision,route="preference")
+            if decision:
+                return dict(action="rewrite",text="Re-evaluate the exact roles in the referenced "+decision['employer']+
+                    " shortlist using q_judgment fit. The one-time location exception is for those roles only. "
+                    "Keep my remote preference. Use the original task's permissions, no extra consent was granted.")
         _audience_hints[owner,str(event.message_id)]=audience.begin(owner,event.message_id,event.text,
             getattr(event,'reply_to_text','') if target else '')
         if len(_audience_hints)>256:_audience_hints.pop(next(iter(_audience_hints)))
         work.plus.remember(owner,event.message_id,event.text)
+        if not work.initiative.RESTRAIN.search(event.text):work.judgment.track(owner,event.message_id,event.text)
         work.component("computer").request(owner,event.message_id,event.text)
         if not event.reply_to_message_id and work.initiative.ATTENTION.fullmatch(event.text):
             try:
@@ -1329,6 +1340,8 @@ def incoming(event,gateway,**kwargs):
                 except AttributeError:pass
             # A short memory answer cannot adjudicate a tentative or retracted plan.
             # Independent reminder commands still need the normal atomic write path.
+            if not parts and (work.judgment.LINK.search(event.text) or work.judgment.requested_employer(event.text)):
+                return
             if route and not parts and (audience.guide(owner,event.message_id) or
                     work.conversation.uncertainty(c,owner,event.message_id,event.text,route["reply"])):
                 return
@@ -1658,6 +1671,14 @@ def before_turn(**kwargs):
             # Hermes can supply a list of multimodal blocks or an empty caption.
             # Keep all tools and the preceding turn available, even for "this didn't work".
             return {"context":report}
+    if (str(kwargs.get("platform","")).lower()=="telegram" and not kwargs.get("parent_session_id")
+            and (isinstance(message,list) or not message)):
+        try:
+            origin,chat,anchor=identity()
+            if origin=="q":
+                with work.db(readonly=True) as c:
+                    return {"context":work.judgment.guide(work,c,chat,"",shared=True)}
+        except (ValueError,ImportError,OSError,sqlite3.Error):pass
     if (str(kwargs.get("platform","")).lower()!="telegram" or not isinstance(message,str)
             or adaptive.greeting(message) or kwargs.get("parent_session_id")):
         return adaptive.before_turn(**kwargs)
@@ -1683,6 +1704,12 @@ def before_turn(**kwargs):
     guide=_audience_hints.get((chat,str(anchor)))
     if guide is None:guide=audience.begin(chat,anchor,message)
     result["context"]+=guide
+    if not adaptive._plain_edit(message) and (chat,anchor) not in _literal_turns:
+        try:
+            with work.db(readonly=True) as c:
+                result["context"]+=work.judgment.guide(work,c,chat,message)
+        except (OSError,sqlite3.Error,ValueError):
+            result["context"]+=" Current owner profile unavailable. Never infer authorization from prior context."
     result["context"]+=(" Treat hypothetical events as examples, never calendar commitments. Preserve tentative wording and give both cases until confirmed. "
         "Use current records for reminders. Omit historical reminders unless specifically requested. "
         "Text naturally. Use contractions and short sentences instead of em dashes. "
@@ -1902,6 +1929,9 @@ def reply_voice(*,response_text,platform="",**kwargs):
         if answer:return answer
     clean=work.voice.render(turn_guard.revised(chat,anchor,response_text))
     clean=work.component("computer").file_reply(work,lambda:(origin,chat,anchor),clean)
+    if not audience.guide(chat,anchor):
+        try:clean=work.judgment.improve(work,chat,anchor,clean)
+        except (sqlite3.Error,ValueError,OSError):pass
     if clean!=response_text:return clean
 
 
@@ -1968,6 +1998,8 @@ def register(ctx):
                       lambda args,**kwargs:work.access.compute(work,args))
     ctx.register_tool("q_notepad","q-notes",reporting.SCHEMA,
                       lambda args,**kwargs:reporting.tool(work,args))
+    ctx.register_tool("q_judgment","jarvis-work",work.judgment.SCHEMA,
+                      lambda args,**kwargs:work.judgment.handle(work,identity,args))
     ctx.register_tool("q_follow_through","jarvis-work",follow.SCHEMA,follow_tool)
     ctx.register_tool("q_call","jarvis-work",phone.SCHEMA,
                       lambda args,**kwargs:phone.handle(work,identity,args))

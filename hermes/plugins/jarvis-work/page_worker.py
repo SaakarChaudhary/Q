@@ -10,6 +10,7 @@ import json
 import re
 import sys
 import time
+import unicodedata
 from playwright.sync_api import Error as PlaywrightError, TimeoutError as PlaywrightTimeout, sync_playwright
 
 
@@ -265,6 +266,100 @@ SENSITIVE=re.compile(r"\b(?:i agree|terms|consent|certify|attest|payment|subscri
 FIELD=re.compile(r"[A-Za-z][A-Za-z0-9_.\[\]-]{0,79}")
 
 
+# Keep the source path and any local version labels out of portal uploads.
+# The host independently pins this name and the approved PDF digest in matches_pdf.
+CV_FILENAME="Resume.pdf"
+
+# Local to the worker. Never add autofilled answers to discovery or read results.
+FORM_ANSWERS=r"""f=>{
+    const rows=[];
+    const add=row=>{
+        if(rows.length>=160 || row.label.length>4096 || row.value.length>4096)
+            throw Error('unbounded answer');
+        rows.push(row);
+    };
+    for(const x of f.elements){
+        if(!x.matches('input,textarea,select') || ['file','submit','reset','button','password'].includes(x.type))continue;
+        if(['radio','checkbox'].includes(x.type) && !x.checked)continue;
+        const refs=(x.getAttribute('aria-labelledby')||'').split(/\s+/)
+            .map(id=>id && x.getRootNode().getElementById(id)?.textContent);
+        const label=[x.id,x.placeholder,x.title,x.getAttribute('aria-label'),...refs,
+            x.closest('fieldset')?.querySelector('legend')?.textContent,
+            ...Array.from(x.labels||[],l=>{
+                const copy=l.cloneNode(true);
+                copy.querySelectorAll('input,textarea,select').forEach(n=>n.remove());
+                return copy.textContent;
+            })].join(' ');
+        const editable=['text','textarea'].includes(x.type) && !x.readOnly && !x.matches(':disabled') &&
+            !x.closest('[hidden],[inert],[aria-disabled=true],[aria-readonly=true],[aria-hidden=true]') &&
+            !x.hasAttribute('role') && !x.hasAttribute('list') && f.contains(x) &&
+            x.getClientRects().length>0 && getComputedStyle(x).visibility==='visible';
+        add({name:x.name,label,value:x.value,editable,required:x.required||x.getAttribute('aria-required')==='true',
+            selected:Array.from(x.selectedOptions||[],o=>o.label).join(', ')});
+    }
+    for(const x of f.querySelectorAll('[contenteditable=true],[aria-selected=true],[aria-checked=true],'+
+        '[aria-label^="remove " i],[data-automation-id*="selectedItem" i]')){
+        add({name:'',label:'',value:[x.getAttribute('aria-label'),x.textContent].join(' '),editable:false});
+    }
+    return rows;
+}"""
+
+CLAIM=re.compile(r"skill|experience|hands[ -]?on|proficien|expertise|technolog|competenc|years?\b|worked with|used\b")
+NEGATIVE=re.compile(r"no|none|false|never|no experience|0(?:\.0+)?(?: years?)?")
+
+
+def normalized(text):
+    return " ".join(unicodedata.normalize("NFKC",text).casefold().split())
+
+
+def unsupported_skills(spec):
+    profile=spec.get("profile") or {}
+    raw=spec.get("unsupported_skills",profile.get("unsupported_skills",[]))
+    if not isinstance(raw,list) or any(not isinstance(x,str) or not normalized(x) for x in raw):
+        raise Pause("manual")
+    return {normalized(x) for x in raw}
+
+
+def check_answers(form,spec,values,*,before_fill=False):
+    """Only permit deletion of exact list entries yielding the already authorized value."""
+    blocked=unsupported_skills(spec)
+    if not (spec.get("application") or spec.get("pdf_field") or blocked):return
+    def mentions(text):
+        return any(re.search(r"(?<!\w)"+re.escape(skill)+r"(?!\w)",text) for skill in blocked)
+    try:
+        rows=form.evaluate(FORM_ANSWERS)
+    except PlaywrightError:
+        raise Pause("manual") from None
+    for row in rows:
+        name=row["name"]
+        label=re.sub(r"([A-Z])([A-Z][a-z])",r"\1 \2",name+" "+row["label"])
+        prompt=normalized(re.sub(r"([a-z])([A-Z])",r"\1 \2",label).replace("_"," "))
+        current=normalized(row["value"])
+        selected=normalized(row.get("selected",""))
+        target=values.get(name)
+        answer=normalized(target or "")
+        question=mentions(prompt) or mentions(normalized(name+" "+row["label"]))
+        claim=CLAIM.search(prompt)
+        if question and any(v and not NEGATIVE.fullmatch(v) for v in (current,selected,answer)):
+            raise Pause("manual")
+        if mentions(answer) or mentions(selected):raise Pause("manual")
+        if not current:continue
+        if mentions(current):
+            # fill_one will make the authorized replacement. No guessing at prose,
+            # chips, locked controls, or unapproved changes to the POST body.
+            items=[normalized(item) for item in re.split(r"[,;\n]",row["value"])]
+            kept=[item for item in items if item not in blocked]
+            expected=[normalized(x) for x in re.split(r"[,;\n]",target)] if answer else []
+            key=re.sub(r"[_ -]","",name.lower())
+            if (not before_fill or not re.fullmatch(r"(?:technical|key|my)?skills(?:list)?",key)
+                    or not row["editable"] or target is None or (not answer and row["required"]) or
+                    sum(r["name"]==name for r in rows)!=1 or len(kept)==len(items) or
+                    not all(items) or kept!=expected):
+                raise Pause("manual")
+        elif claim and current!=answer:
+            raise Pause("manual")
+
+
 def fill_one(frame,field,value):
     kind=field.first.evaluate("e=>e.type")
     if kind=="radio":
@@ -311,7 +406,8 @@ def check_identity(page,spec,summary,values):
 def recheck(page,form,spec,site,values,uploaded):
     """Read the actual controls, including prior wizard steps and external form members."""
     check_identity(page,spec,check_page(page,site),values)
-    if not form.evaluate("""(f,{post,values,file})=>{
+    check_answers(form,spec,values)
+    if not form.evaluate("""(f,{post,values,file,filename})=>{
         if(f.action!==post || f.method!=='post')return false;
         const controls=Array.from(f.elements);
         for(const [name,value] of Object.entries(values)){
@@ -325,8 +421,8 @@ def recheck(page,form,spec,site,values,uploaded):
         const uploads=controls.filter(x=>x.type==='file');
         return !file || (uploads.length===1 && uploads[0].name===file &&
             !uploads[0].matches(':disabled') && uploads[0].files.length===1 &&
-            uploads[0].files[0].name==='Resume.pdf');
-    }""",dict(post=spec["post"],values=values,file=spec.get("pdf_field") if uploaded else None)):
+            uploads[0].files[0].name===filename);
+    }""",dict(post=spec["post"],values=values,filename=CV_FILENAME,file=spec.get("pdf_field") if uploaded else None)):
         raise Pause("manual")
 
 
@@ -374,6 +470,7 @@ def prepare(page,spec,site,receipt,private_fields):
                 spec.update(pdf_field=update["pdf_field"],pdf_bytes=update["pdf_bytes"])
         known.update(meta["fields"])
         if spec.get("application") and not known.issubset(values):raise Pause("manual")
+        check_answers(form,spec,values,before_fill=True)
         progress=False
         if files:
             key=spec.get("pdf_field")
@@ -382,9 +479,12 @@ def prepare(page,spec,site,receipt,private_fields):
                 raise Pause("manual")
             upload=form.locator("input[type=file]")
             if not uploaded and upload.is_enabled():
-                upload.set_input_files({"name":"Resume.pdf","mimeType":"application/pdf",
+                upload.set_input_files({"name":CV_FILENAME,"mimeType":"application/pdf",
                                         "buffer":base64.b64decode(spec["pdf_bytes"],validate=True)})
-                uploaded=progress=True
+                uploaded=True
+                # A CV parser can populate fields immediately after the upload.
+                page.wait_for_timeout(110)
+                continue
         for name,value in values.items():
             if name not in meta["fields"]:continue
             if not FIELD.fullmatch(name):raise Pause("manual")
@@ -394,6 +494,8 @@ def prepare(page,spec,site,receipt,private_fields):
                 fill_one(frame,field,value)
                 done.add(name)
                 progress=True
+                if spec.get("application") or spec.get("pdf_field") or spec.get("unsupported_skills"):
+                    break  # Reinspect dependent defaults before touching the next answer.
         if progress:
             last=None
             page.wait_for_timeout(110)

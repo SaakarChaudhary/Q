@@ -279,7 +279,7 @@ def stage(w,origin,a,*,job=None):
         ref=uuid.uuid4().hex
         values="\n".join(k.replace("_"," ").title()+" · "+str(v) for k,v in payload.items() if k not in ("action","cv_pdf"))
         if "cv_pdf" in payload:
-            attachment=("Q Vault · " if payload["cv_pdf"].get("source")=="vault" else "")+payload["cv_pdf"]["name"]
+            attachment=("Q Vault · " if payload["cv_pdf"].get("source")=="vault" else "")+w.cv_facts.email_name(payload["cv_pdf"])
             values+="\nAttached CV · "+attachment
         label={"web_form":"Submit the exact fields below to this site and check the receipt page?","create_event":"Add this event to your primary calendar without inviting anyone?","peer":"Allow scheduling proposals only. No automatic replies.",
                "move_event":"Move this calendar event and notify attendees."}.get(kind,"Send this "+kind+"?")
@@ -348,6 +348,8 @@ def execute(w,row,*,verify_ref=None):
             raise ValueError("Session binding unavailable")
         spec=dict(w.site.validate(fields),generation=session["generation"])
         if a.get("cv_pdf"):
+            with w.db(readonly=True) as c:
+                spec["unsupported_skills"]=w.owner_profile.profile(c,w.owner(),{}).get("unsupported_skills",[])
             def authorized():
                 if not w.campaign.cv_still_enabled(w,a["cv_pdf"]):return False
                 with w.db(readonly=True) as c:

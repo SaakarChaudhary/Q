@@ -222,7 +222,13 @@ def excluded(terms,company,title,full):
 def setup(w,a):
     selected=""
     with w.db() as c:
-        a={**defaults(c),**a}
+        prior=w.owner_profile.profile(c,w.owner(),defaults(c))
+        a={**prior,**a}
+        if prior.get("unsupported_skills"):
+            # Never infer permission to reintroduce a corrected claim.
+            explicit={x.strip().casefold() for x in re.split("[,;]",str(a.get("skills","")))}
+            if explicit.intersection(x.casefold() for x in prior["unsupported_skills"]):
+                raise ValueError("A listed skill conflicts with your correction. Check the source before including it.")
         if a.get("task"):
             batch=c.execute("""SELECT l.items FROM displayed_lists l JOIN work w ON w.id=l.task WHERE w.id=?
                 AND w.status IN ('waiting','running') AND w.expires>? AND NOT EXISTS
@@ -230,6 +236,13 @@ def setup(w,a):
             if not batch or a.get("daily") or a.get("start_now"):
                 raise ValueError("Use one open shortlist without a new schedule.")
             selected=", ".join(x["label"] for x in json.loads(batch[0]))
+    source=a.get("resume") or "uploaded"
+    facts_from_cv={}
+    if source in ("uploaded","vault") and any(not a.get(k) for k in ("account","name")):
+        facts_from_cv=w.cv_facts.extract(w,source)
+        for field in ("account","name","phone","linkedin"):
+            if field not in a and facts_from_cv.get(field):a[field]=facts_from_cv[field]
+    if not a.get("locations") and a.get("work_mode")=="remote":a["locations"]=["Remote"]
     missing=[key for key in ("account","name","roles","locations","target") if not a.get(key)]
     if missing:raise ValueError("Missing profile fields: "+", ".join(missing)+". Use job_status and the current CV.")
     account=w.clean(a["account"],160).casefold()
@@ -241,7 +254,11 @@ def setup(w,a):
     profile={"account":account,"name":w.clean(a["name"],120),"resume":resume,"message":w.clean(note,640)}
     if resume in ("uploaded","vault"):
         profile["cv_pdf"]=approved_cv(w,resume)
+        if facts_from_cv and facts_from_cv.get('sha256')!=profile['cv_pdf']['sha256']:
+            raise ValueError("CV changed while preparing profile.")
         resume=("Q Vault · " if resume=="vault" else "")+profile["cv_pdf"]["name"]
+        if a.get('published') and w.cv_facts.email_name(profile['cv_pdf'])!=profile['cv_pdf']['name']:
+            resume+=" (email copy: Resume.pdf)"
     else:
         u=urlsplit(resume)
         if u.scheme!="https" or not u.hostname or u.username or u.password or any(x.isspace() for x in resume):
@@ -479,6 +496,8 @@ def handle(w,a,anchor):
             if settings.get("selection"):raise ValueError("Check the original shortlist before preparing a new preview.")
         return setup(w,settings)
     if action=="job_status":
+        source=a.get("resume","uploaded")
+        cv=w.cv_facts.extract(w,source) if source in ("vault","uploaded") and (w.ROOT/"venvs/q-office-v1/bin/python").is_file() else {}
         vault={k:v for k,v in vault_cv_status(w).items() if k in ("status","name","expires")}
     with w.db() as c:
         if action=="job_pause":
@@ -502,7 +521,8 @@ def handle(w,a,anchor):
                 ORDER BY f.stamp DESC LIMIT 100""")]
             return dict(last_setup=dict(preview) if preview else None,tracked=tracked,
                         external_confirmations=external_receipts(c),
-                        vault_cv=vault,uploaded_cv=current_cv(w),profile=json.loads(p["settings"]) if p else None,saved=defaults(c),cases=[dict(x) for x in cases],
+                        vault_cv=vault,uploaded_cv=current_cv(w),profile=json.loads(p["settings"]) if p else None,saved=w.owner_profile.profile(c,w.owner(),defaults(c)),available_cv_fields=[k for k in ("name","account","phone","linkedin") if cv.get(k)],
+                        matching_evidence=cv.get("matching_evidence",""),cases=[dict(x) for x in cases],
                         registrations=[dict(x) for x in registrations],reply_signals=[dict(s) for s in signals])
         if not p:
             raise ValueError("Ask once for a mailbox, job criteria and approved application details, then use job_profile.")
@@ -804,6 +824,8 @@ def prepare(w,candidate):
         run=live(c,task,time.time())
         if not run:return
         settings=json.loads(run["settings"])
+        corrected=w.owner_profile.profile(c,w.owner(),settings)
+        if corrected.get('unsupported_skills'):settings['skills']=corrected.get('skills','')
     kind="review"
     question="Review the employer portal before applying."
     post=None
@@ -1328,6 +1350,8 @@ def submit(w,row,payload):
                 (row["id"],row["task"],now,row["revision"],row["payload"],w.goals.identity(payload["employer"]))).fetchone())
     if not authorized():raise ValueError("Inactive request")
     spec=w.site.validate(payload["spec"])
+    with w.db(readonly=True) as cc:
+        spec["unsupported_skills"]=w.owner_profile.profile(cc,w.owner(),{}).get("unsupported_skills",[])
     spec.update(generation=payload["generation"],application=payload["title"],application_account=payload["account"],
                 public=payload.get("public",False),inline=payload.get("inline",False))
     document=payload.get("document")
@@ -1341,6 +1365,8 @@ def submit(w,row,payload):
     if payload.get("dynamic"):
         with w.db() as c:
             profile=json.loads(live(c,row["task"],time.time())["settings"])
+            corrected=w.owner_profile.profile(c,w.owner(),profile)
+            if corrected.get("unsupported_skills"):profile["skills"]=corrected.get("skills","")
         def resolver(active,meta):
             if meta is None:
                 return bool(active.get("pdf_field") and application_values(active["values"],profile)==active["values"])

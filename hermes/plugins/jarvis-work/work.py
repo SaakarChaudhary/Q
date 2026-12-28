@@ -38,6 +38,10 @@ access=component("access")
 plus=component("plus_one")
 journey=component("journey")
 initiative=component("initiative")
+owner_profile=component("owner_profile")
+judgment=component("judgment")
+role_fit=component("role_fit")
+cv_facts=component("cv_facts")
 cron_guard=component("cron_guard")
 reporting=component("reporting")
 voice=component("voice")
@@ -378,6 +382,8 @@ def _init_schema(con):
     """)
     journey.schema(con)
     initiative.schema(con)
+    owner_profile.schema(con)
+    judgment.schema(con)
     plus.schema(con)
     coord.schema(con)
     conversation.schema(con)
@@ -708,7 +714,7 @@ def claim(task):
 
 def globals_adapter():
     from types import SimpleNamespace
-    return SimpleNamespace(voice=voice,initiative=initiative,reporting=reporting,journey=journey,plus=plus,home=home,owner=owner,component=component,db=db,site=site,view=view,continuity=continuity,execution=execution,shortlist=shortlist,goals=goals,batches=batches,SECRET=SECRET,key=key,planner=planner,timestamp=timestamp,clean=clean)
+    return SimpleNamespace(owner_profile=owner_profile,judgment=judgment,role_fit=role_fit,cv_facts=cv_facts,voice=voice,initiative=initiative,reporting=reporting,journey=journey,plus=plus,home=home,owner=owner,component=component,db=db,site=site,view=view,continuity=continuity,execution=execution,shortlist=shortlist,goals=goals,batches=batches,SECRET=SECRET,key=key,planner=planner,timestamp=timestamp,clean=clean)
 
 
 # Extra reads are bounded per episode. A normal scheduled check always wins.
