@@ -32,7 +32,9 @@ with tempfile.TemporaryDirectory() as tmp,patch.object(Path,'home',return_value=
     def send():return json.loads(desk.handle(w,owner,args,wake=wake))
     queued='The CSV is queued for delivery here.'
     def reply(text=queued):return desk.file_reply(w,owner,text)
-    assert send()['queued'] and send()['duplicate']
+    with patch.object(desk.time,'sleep') as sleep:
+        assert send()['queued'] and send()['duplicate']
+        assert sleep.call_count==7
     wake.assert_called_once_with()
     assert reply()=='The file is ready.'
     assert desk.file_reply(w,other,queued)==queued
@@ -62,6 +64,9 @@ with tempfile.TemporaryDirectory() as tmp,patch.object(Path,'home',return_value=
     assert reply("Queued the CSV with the 2- and 3-minute cases.")=="The CSV contains the 2- and 3-minute cases."
     assert desk.file_reply(w,other,stale)==stale
     assert reply("I can’t confirm the email was delivered.")=="I can’t confirm the email was delivered."
+    assert reply("The totals are ready. I created the CSV, but can’t yet confirm the attachment arrived.")=="The totals are ready. I created the CSV."
+    assert reply("I am unsure if the spreadsheet reached you.")=="Telegram accepted the file."
+    assert reply("Please confirm the invoice amount.")=="Please confirm the invoice amount."
     assert reply('Both rows total 15. '+queued)=='Both rows total 15.'
     for text in ['The reminder is queued.', 'Was the file sent?', '> '+queued, 'Flight tracking is pending delivery.']:
         assert reply(text)==text
@@ -90,7 +95,10 @@ with tempfile.TemporaryDirectory() as tmp,patch.object(Path,'home',return_value=
         item=w.delivery()
         w.record_delivery(item,'accepted','56')
     pdf=dict(action='deliver',path='pass.pdf',flight=trip)
-    result=json.loads(desk.handle(w,other,pdf,wake=accept))
+    with patch.object(desk.time,'sleep',side_effect=lambda _:accept()) as sleeper:
+        result=json.loads(desk.handle(w,other,pdf,wake=lambda:None))
+        assert sleeper.call_count==1
+        assert "Telegram confirmed" in result['reply_hint']
     assert result['status']=='accepted' and not result.get('queued') and 'tracking' in result,result
     assert desk.dispatch(w,other,pdf)['duplicate']
     with w.db() as c:

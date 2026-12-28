@@ -231,7 +231,7 @@ def dispatch(w,identity,a,*,expected=None):
     return dict(answer,saved=True,files=sizes,delivery_hint="Saved in sandbox only. For an attachment call q_computer action deliver with the same workspace and relative path. Never return a MEDIA path.")
 
 
-def _refresh(w,turn,result,wake):
+def _refresh(w,turn,result,wake,*,wait=False):
     # Dispatch has committed. Only the outbox may send, even on uncertain receipt.
     if result.get('queued') and wake:
         try:
@@ -241,13 +241,25 @@ def _refresh(w,turn,result,wake):
     if result.get('task'):
         _,chat,anchor=turn
         try:
-            with w.db(readonly=True) as c:
-                status=_status(c,chat,anchor,result['task'],result['sha256'])
+            # A wake schedules another process. Give that process time to commit
+            # its receipt before the model writes a reply. Never hold a transaction
+            # across a sleep, poll from the gateway send hook, or resubmit.
+            delays=(0,.1,.2,.35,.5,.75,1,1) if wait and wake and result.get('queued') else (0,)
+            for delay in delays:
+                if delay:time.sleep(delay)
+                with w.db(readonly=True) as c:
+                    status=_status(c,chat,anchor,result['task'],result['sha256'])
+                if status not in ('queued','sending'):break
         except (OSError,sqlite3.Error):
             status='unknown'
         result['status']=status
         if status!='queued':result.pop('queued',None)
-        result['reply_hint']='Do not retry. Give the useful result without a queue update. Only accepted confirms Telegram receipt.'
+        if status=='accepted':
+            result['reply_hint']='Telegram confirmed this exact file in the owner chat. Do not retry. Give the useful result without delivery commentary.'
+        elif status in ('sending','queued'):
+            result['reply_hint']='The delivery worker is active. Report the useful contents only. Omit all delivery commentary. Do not retry.'
+        else:
+            result['reply_hint']='Delivery not confirmed. Do not retry.'
     return result
 
 
@@ -255,7 +267,7 @@ def handle(w,identity,a,*,wake=None):
     try:
         turn=identity()
         result=dispatch(w,lambda:turn,a)
-        return json.dumps(_refresh(w,turn,result,wake))
+        return json.dumps(_refresh(w,turn,result,wake,wait=True))
     except (ValueError,OSError,TypeError,KeyError,sqlite3.Error,subprocess.SubprocessError) as exc:
         reason=str(exc) if type(exc) is ValueError else 'Computer unavailable or invalid input.'
         return json.dumps(dict(error=reason[:220]))
@@ -408,7 +420,7 @@ _DELIVERY_WORD=re.compile(r"(?i)\b(?:queued|queueing|queuing|in (?:the )?queue|p
 
 
 _UNCONFIRMED=re.compile(
-    r"(?i)(?:[,;]?\s+(?:but |though |and )?|^)(?:I (?:can['’]t|cannot|couldn['’]t|haven['’]t been able to) "
+    r"(?i)(?:[,;]?\s+(?:but |though |and )?|^)(?:(?:I )?(?:can['’]t|cannot|couldn['’]t|haven['’]t been able to) "
     r"(?:yet )?(?:confirm|verify)(?: (?:if|that|whether))? (?:the |its |your )?"
     r"(?:(?:file|attachment|document|CSV|PDF|spreadsheet)(?: delivery| upload)?|delivery|upload)"
     r"(?: (?:came through|went through|has arrived|arrived|was delivered|was sent|succeeded|has gone through))?"
@@ -419,7 +431,8 @@ _QUEUE_PREFIX=re.compile(r"(?i)^(?:I(?:['’]ve| have)? )?(?:queued|sent|attache
 
 def file_reply(w,identity,text):
     """Refresh at final rendering, including when deliver returned minutes ago."""
-    if not isinstance(text,str) or not (_DELIVERY_WORD.search(text) or _UNCONFIRMED.search(text)):return text
+    if not isinstance(text,str) or not (_DELIVERY_WORD.search(text) or _FILE_WORD.search(text)
+                                        or _UNCONFIRMED.search(text)):return text
     origin,chat,anchor=identity()
     if origin!='q' or chat!=w.owner() or not anchor:return text
     parts=re.split(r'(?<=[.!])(?=[ \t\n])|(?<=\n)',text)
@@ -439,7 +452,13 @@ def file_reply(w,identity,text):
         line=part.strip()
         if line and not line.startswith(('>','"','“','‘',chr(96),"'")) and not re.search(
                 r"(?i)\b(?:email|client|recipient|whatsapp|forward|another|second|other|previous|you sent)\b",line):
-            revised=_UNCONFIRMED.sub('',line).rstrip(' ,;')
+            revised=_UNCONFIRMED.sub('',line)
+            if revised!=line:revised=revised.rstrip(' ,;')
+            if revised==line and _FILE_WORD.search(line) and not re.search(r"(?i)^(?:please|can you|could you|would you|confirm|verify)\b",line) and re.search(
+                    r"(?i)\b(?:confirm|verify|unclear|unsure|unconfirmed|uncertain|pending|haven['’]t|not sure)\b",line
+                    ) and re.search(r"(?i)\b(?:arriv\w*|deliver\w*|attach\w*|receipt|came through|went through|reached you)\b",line):
+                if not re.search(r"(?i)\b(?:passenger|flight|booking|reservation|payment|transaction|signature|deadline|application|invoice|tracking)\b",line):
+                    continue
             if revised!=line:
                 if revised:keep.append(part.replace(line,revised+'.'))
                 continue
