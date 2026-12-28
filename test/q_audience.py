@@ -108,6 +108,18 @@ class Audience(unittest.TestCase):
         self.assertIn("reservations",a.render("voice",106,raw))
         self.assertTrue(a.blocked("voice",106,dict(action="email",body=raw)))
 
+    def test_objection(self):
+        for request in ("What if a prospect asks why we don't offer unlimited calls?",
+                        "How do I explain the usage limit to the client?",
+                        "Buyer pushback on the quota"):
+            self.assertIn("concern",a.begin("buyer",11,request))
+            result=a.render("buyer",11,"A cap protects our 40% margin on every minute.")
+            self.assertNotIn("margin",result)
+            self.assertNotIn("40",result)
+            self.assertRegex(result,"cap|limit")
+            self.assertTrue(a.blocked("buyer",11,dict(action="send",message="Unlimited calls are included.")))
+        self.assertFalse(a.begin("ordinary",1,"Why is my card limit lower?"))
+
     def test_preview(self):
         a.begin("x", 1, "Email the client. Quote $450.")
         self.assertFalse(a.blocked("x", 1, dict(action="email", subject="Hello", body="Price is $450.")))

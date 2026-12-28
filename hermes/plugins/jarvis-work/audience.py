@@ -79,6 +79,13 @@ _lock = RLock()
 _turns = OrderedDict()
 _copies = OrderedDict()
 _topics = OrderedDict()
+_objections = OrderedDict()
+_LIMIT = re.compile(r"\b(?:caps?|limits?|limited|unlimited|allowance|quota|fair use)\b")
+_WHY = re.compile(r"\b(?:why|explain|justify|objection|pushback|what (?:if|should)|how (?:do|would|can))\b")
+_LIMIT_GUIDE = (" Answer the buyer’s concern about usage limits directly. Explain how usage affects the "
+                "choice of plan without inventing prices, a service cutoff, contract obligations, or overage rules. "
+                "Do not substitute a general introduction or sales pitch.")
+
 _SECTOR = re.compile(r"\b(clinic|salon|hotel|restaurant|studio|shop|garage|practice|agency|gym|store|school|office)\b")
 _VOICE = re.compile(r"\b(voice (?:agent|assistant|bot)|calls?|phone enquiries|receptionist|switchboard)\b")
 
@@ -86,6 +93,13 @@ _VOICE = re.compile(r"\b(voice (?:agent|assistant|bot)|calls?|phone enquiries|re
 def _fallback(key, text):
     # Only use a fixed topic vocabulary. Never copy fragments from rejected text.
     sector,voice = _get(_topics,key) or ("",False)
+    if _get(_objections,key):
+        if voice:
+            return ("A few long calls can take as much time as lots of short ones. "
+                    "A cap helps us size the plan around your actual call volume and keep spending predictable. "
+                    "What does a busy day look like for your team?")
+        return ("A usage limit helps match the plan to what you actually need and makes the budget easier to predict. "
+                "How much do you typically use when things get busy?")
     if not voice or not _VOICE.search(text):return FALLBACK
     place="your "+sector if sector else "your team"
     if sector in ("salon","clinic","practice","studio","garage","gym"):
@@ -146,6 +160,9 @@ def begin(chat, anchor, message, quote=""):
         direct = bool(_PITCH.search(text) or (_PRICE.search(text) and _COPY.search(text)) or
                       re.search(r"\b(?:draft|write|send|make|turn)\b.*\b(?:for|to) (?:the |a |an )?\w+ owner\b", text) or (_COPY.search(text) and
                       (_BUYER.search(text) or _COMMERCIAL.search(text) or _DISCLOSURE.search(text))))
+        limit=bool(_LIMIT.search(text) and _WHY.search(text) and
+                   (related or _BUYER.search(text) or _COPY.search(text)))
+        direct=direct or limit
         logistics = bool(_LOGISTICS.search(text) and not (
             _COMMERCIAL.search(text) or _DISCLOSURE.search(text) or _PRICE.search(text)
             or re.search(r"\bpitch (?:this|it|to|for)\b", text)))
@@ -172,15 +189,16 @@ def begin(chat, anchor, message, quote=""):
                 if not sectors and old_sector and (not _SWITCH.search(text) or re.search(r"\bfor (?:the )?owner\b",text)):sectors.add(old_sector)
                 voice=voice or old_voice
             _put(_topics,key,(next(iter(sectors)) if len(sectors)==1 else "",voice))
+        if active and limit:_put(_objections,key,True)
         _put(_turns, key, (active, price))
-    return GUIDE if active else ""
+    return guide(chat,anchor)
 
 
 def guide(chat, anchor):
     """Look up the instruction suffix without changing follow-up selection."""
     with _lock:
         turn = _get(_turns, (str(chat), str(anchor)))
-    return GUIDE if turn and turn[0] else ""
+        return GUIDE+(_LIMIT_GUIDE if _get(_objections,(str(chat),str(anchor))) else "") if turn and turn[0] else ""
 
 
 def _unsafe(text, price):
