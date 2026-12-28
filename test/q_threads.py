@@ -461,3 +461,21 @@ with tempfile.TemporaryDirectory() as tmp,patch.object(Path,'home',return_value=
  assert delay(busy("How many active routines do I have?"))==.18
  print("PASS Owner lookups shorten Telegram batching without changing fragments, media, other chats or legacy routing")
  print("PASS Busy owner questions and replies reach separate admissions, while fragments and other chats retain native behavior")
+
+ with w.db() as c:
+  c.execute("""INSERT INTO work(id,origin,source,worker,kind,goal,title,chat,expires,due)
+       VALUES('multi','q','multi','q','watch','review','review','777',?,?)""",(now+3600,now+120))
+  c.execute("INSERT INTO goals(task,target,metric,unit,automatic) VALUES('multi',3,'applications','roles',1)")
+  row=c.execute("SELECT * FROM work WHERE id='multi'").fetchone()
+  for n,field in enumerate(('experience','location','contract_duration')):
+   w.batches.hold(c,w,row,dict(label=f'Firm {n}',source=f'https://firm{n}.example/role',needs=field,detail='role'),now)
+  assert w.batches.ask(c,row,now)
+  c.execute("UPDATE deliveries SET status='accepted',receipt='99001' WHERE task='multi'")
+  quote=c.execute("SELECT body FROM deliveries WHERE task='multi'").fetchone()[0]
+ answer=receive(99002,99001,'1. 2.5 2. Mumbai 3. What does that mean?',quote)
+ assert answer and 'still open' in answer['text'],answer
+ with w.db() as c:
+  assert [x[0] for x in c.execute("SELECT answer FROM goal_questions WHERE task='multi' ORDER BY id")]==['2.5','Mumbai',None]
+  assert not c.execute("SELECT 1 FROM approvals WHERE task='multi'").fetchone()
+ w.journey.sweep(w)
+ print('PASS Mixed numbered Telegram question reaches the authenticated parser with no approval')

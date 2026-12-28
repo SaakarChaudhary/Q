@@ -377,6 +377,8 @@ def observe_delivery(adapter,chat,reply_to,receipt,content):
             round((time.monotonic()-start)*1000),round((time.time()-stamp)*1000) if stamp else -1)
     with work.db() as c:
         work.conversation.link_output(c,chat,receipt,reply_to)
+        work.journey.record(c,('turn',str(chat),str(reply_to)),('chat',str(chat),str(reply_to)),1,
+                            'chat','accepted','deliver','receipt',receipt)
     memory.associate(work,chat,reply_to,"past answer",content)
 
 
@@ -720,7 +722,9 @@ async def _dispatch_turn(event,gateway,**kwargs):
         mid=str(event.message_id)
         if kind=="status":
             if not callable(getattr(adapter,"send",None)):return failed_delivery()
-            result=await asyncio.wait_for(adapter.send(chat,decision["text"],reply_to=mid),timeout=8)
+            visible=work.voice.render(decision["text"],verbatim=bool(decision.get("plans") or decision.get("verbatim")))
+            if not visible:return {"action":"skip","reason":"Silent update"}
+            result=await asyncio.wait_for(adapter.send(chat,visible,reply_to=mid),timeout=8)
             if getattr(result,"success",None) is False:
                 return failed_delivery()
         else:
@@ -738,6 +742,13 @@ async def _dispatch_turn(event,gateway,**kwargs):
         if evidence and getattr(result,"message_id",None):
             try:
                 with work.db() as c:
+                    subject=('lookup',chat,str(mid))
+                    parent=('turn',chat,str(mid))
+                    work.journey.record(c,parent,subject,1,'lookup','accepted','deliver','receipt',result.message_id)
+                    if work.plus.SKIP.search(event.text or ''):
+                        work.journey.record(c,parent,subject,1,'lookup','suppressed',reason='optout')
+                    else:
+                        work.journey.candidate(c,parent,subject,1,'lookup','verify','confirmed',int(time.time()))
                     work.conversation.remember_read(c,chat,result.message_id,mid,evidence,
                                                     reply=event.reply_to_message_id)
             except (sqlite3.Error,OSError,ValueError):
@@ -1157,6 +1168,8 @@ def incoming(event,gateway,**kwargs):
         c.execute("DELETE FROM anchors WHERE stamp<?",(time.time()-86400,))
         c.execute("INSERT OR IGNORE INTO anchors VALUES (?,?,?,?)",(origin,str(event.message_id),reply,int(time.time())))
         if origin=="q":
+            work.journey.record(c,('turn',owner,str(event.message_id)),('chat',owner,str(event.message_id)),1,
+                                'chat','opened','review','explicit')
             if plain and not event.reply_to_message_id and memory._OWNERSHIP.fullmatch(event.text or ""):
                 work.conversation.pointer(c,owner,event.message_id,None)
                 return
@@ -1211,10 +1224,16 @@ def incoming(event,gateway,**kwargs):
                 return
             if work.conversation.binding(c,str(src.chat_id),reply) in ("stale","ambiguous"):
                 return {"_quick":"status","text":"That version is closed or unclear. Which task do you mean?"}
-            if (getattr(raw,"quote",None) or "?" in body or work.conversation.QUESTION.search(body)
+            # Admit numbered clarifications only for an authenticated batch receipt.
+            if getattr(raw,"quote",None):return
+            batch=work.batches._MARKER.match(body) and c.execute("""SELECT 1 FROM deliveries d
+                JOIN goal_questions q USING(task,revision,slot)
+                WHERE d.target=? AND d.channel='telegram' AND d.receipt=? AND d.status='accepted'
+                AND d.slot<0 AND q.answer IS NULL""",(owner,reply)).fetchone()
+            if not batch and ("?" in body or work.conversation.QUESTION.search(body)
                     or re.match(r"(?i)^(?:please )?(?:rewrite|shorten|explain|summarize|show me|tell me|remind me)\b",body)):
                 return
-            numbered=all(re.fullmatch(r"\s*\d+[.):]\s*.+",line) for line in body.splitlines())
+            numbered=batch or all(re.fullmatch(r"\s*\d+[.):]\s*.+",line) for line in body.splitlines())
             if adaptive.is_mixed_directive(body) and not numbered:
                 # A short answer plus a timed reminder can be committed together.
                 # Leave all other mixed turns intact for the full agent.
@@ -1231,6 +1250,12 @@ def incoming(event,gateway,**kwargs):
                 return {"_quick":"status","plans":[plan],"resume_worker":True,
                         "text":f"I’ve resumed that task. I’ll remind you on {when} to {plan[1].rstrip('.')}."}
             message=work.batches.reply(c,work,str(src.chat_id),reply,event.text or "",int(time.time()))
+            if message:
+                work.journey.record(c,('turn',owner,str(event.message_id)),('answer',owner,str(reply),str(event.message_id)),1,
+                    'decision','answered' if message==work.batches.RECORDED else 'pending','ask',
+                    'confirmed' if message==work.batches.RECORDED else 'ambiguous')
+                if message.startswith(("I recorded your answer", "No answer was recorded.")):
+                    return {"_quick":"status","text":message,"resume_worker":message.startswith("I recorded")}
             if not message:
                 message=work.execution.resume_answer(work,c,str(src.chat_id),reply,event.text or "")
             if message:
@@ -1827,7 +1852,7 @@ def reply_voice(*,response_text,platform="",**kwargs):
     except (ValueError,OSError,ImportError,sqlite3.Error):
         return
     if origin!="q" or (chat,anchor) in _literal_turns:return
-    clean=work.voice.natural_reply(response_text)
+    clean=work.voice.render(response_text)
     if clean!=response_text:return clean
 
 

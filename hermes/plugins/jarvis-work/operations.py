@@ -54,6 +54,12 @@ def bind(c,task,origin,mid,body):
          AND state='share' AND mid IS NULL AND expires>?""",(mid,task,origin,body,time.time())).rowcount==1
 
 
+def _scope(row,worker):
+    # Include the preview, complete payload and single-use approval identity.
+    return (row["task"],row["revision"],worker,json.loads(row["payload"])["action"],
+            row["id"],json.dumps([row["preview"],row["payload"]]))
+
+
 def confirm(w,c,origin,body,mid,text):
     now=int(time.time())
     matches=c.execute("""SELECT a.* FROM approvals a
@@ -77,6 +83,12 @@ def confirm(w,c,origin,body,mid,text):
     reject=bool(re.search("cancel|reject",text,re.I))
     if row["state"]=="share" and not reject:
         return
+    if not reject and origin=="q" and row["task"]:
+        worker=c.execute("SELECT worker FROM work WHERE id=?",(row["task"],)).fetchone()[0]
+        if not w.execution.bind_exception(c,*_scope(row,worker),expires=row["expires"],now=now):
+            return "That proposal changed. Nothing was approved."
+        c.execute("CREATE TABLE IF NOT EXISTS scoped_actions(id TEXT PRIMARY KEY)")
+        c.execute("INSERT OR IGNORE INTO scoped_actions VALUES(?)",(row["id"],))
     state="cancelled" if reject else "ready"
     c.execute("UPDATE approvals SET state=?,mid=?,changed=? WHERE id=?",(state,mid,now,row["id"]))
     return "This exact proposal was cancelled." if reject else "This exact action was approved. Acknowledge briefly as pending. Do not repeat the action. Wait for the verified receipt."
@@ -469,6 +481,15 @@ def dispatch(w,row):
         if row["task"] and not c.execute("SELECT 1 FROM work WHERE id=? AND revision=? AND status!='cancelled'",(row["task"],row["revision"])).fetchone():
             c.execute("UPDATE approvals SET state='cancelled' WHERE id=?",(row["id"],))
             return
+        if (row["state"]=="ready" and row["task"] and
+                c.execute("SELECT 1 FROM sqlite_master WHERE name='scoped_actions'").fetchone() and
+                c.execute("SELECT 1 FROM scoped_actions WHERE id=?",(row["id"],)).fetchone()):
+            current=c.execute("SELECT * FROM approvals WHERE id=?",(row["id"],)).fetchone()
+            worker=c.execute("SELECT worker FROM work WHERE id=?",(row["task"],)).fetchone()[0]
+            if (not current or _scope(current,worker)!=_scope(row,worker) or
+                    not w.execution.exception_applies(c,*_scope(row,worker),now=now)):
+                c.execute("UPDATE approvals SET state='cancelled',changed=? WHERE id=? AND state='ready'",(now,row["id"]))
+                return
         retry=c.execute("SELECT * FROM mail_retries WHERE approval=?",(row["id"],)).fetchone()
         if retry:
             if retry["due"]>now or row["state"]!="ready":

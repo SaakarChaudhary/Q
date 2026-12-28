@@ -277,5 +277,6 @@ def _store(w,c,row,chat,source,post,url,ms,prior,purpose,due,qualifier,title,dis
             status != "unchanged" and saved["title"] != body):
         raise ValueError("readback")
     return dict(status=status, reminder_id=task, due=due, revision=revision,
+                previous_due=old["due"] if status=="updated" else None,
                 published_ms=ms, url=url, qualifier=qualifier,
                 summary=f"Private reminder {status} for the announced {qualifier} of {display}.")

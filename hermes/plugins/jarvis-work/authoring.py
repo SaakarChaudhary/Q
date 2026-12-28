@@ -333,6 +333,19 @@ def observed(w,c,row,result,p,now):
     when=datetime.fromtimestamp(receipt['due'],tz).strftime('%d %b %Y, %H:%M %Z')
     posted=datetime.fromtimestamp(receipt['published_ms']/1000,tz).strftime('%d %b %Y, %H:%M %Z')
     text=f"{p['title']} · Posted {posted}. Announced time {when}. {receipt['summary']}\n{receipt['url']}"
+    if status=='updated' and receipt.get('previous_due'):
+        old=datetime.fromtimestamp(receipt['previous_due'],tz).strftime('%d %b %Y, %H:%M %Z')
+        text=f"Correction for {p['title']}. Disregard {old}. The source changed the time to {when}. I updated your reminder.\n{receipt['url']}"
+        # Cancel only queued notices about the exact superseded event.
+        c.execute("""UPDATE deliveries SET status='cancelled' WHERE task=? AND revision=? AND status='queued'
+             AND channel='telegram' AND slot IN (SELECT slot FROM outcome_runs WHERE task=? AND rev=?
+             AND json_valid(receipt) AND json_extract(receipt,'$.reminder_id')=?
+             AND json_extract(receipt,'$.due')=?)""",
+             (row['id'],row['revision'],row['id'],row['revision'],receipt['reminder_id'],receipt['previous_due']))
+        if c.execute("SELECT 1 FROM sqlite_master WHERE name='q_observation'").fetchone():
+            audit=w.component("journey")
+            audit.record(c,('task',row['id']),('correction',receipt['reminder_id']),receipt['revision'],
+                         'correction','corrected','reconcile','superseded',now=now)
     if result.get('coverage')=='partial':text+='\nSome sources were unavailable.'
     result.update(state='watch',summary=text,signal=w.key(receipt['reminder_id'],receipt['revision']),
                   evidence='Reviewed source '+receipt['url'],plan=dict(step='wait',notify=status!='unchanged'))

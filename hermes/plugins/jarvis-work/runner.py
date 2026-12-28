@@ -628,6 +628,13 @@ def deliver(d):
         if doc["digest"]!=draft[0] or not work.current(d):
             return "blocked",None
         return send_document(d,doc)
+    # Keep exact drafts, documents, approved transport payloads and reminders untouched.
+    with work.db(readonly=True) as c:
+        item=c.execute("SELECT kind FROM work WHERE id=?",(d["task"],)).fetchone()
+    if item and item[0] in ("watch","receipt","review"):
+        text=work.voice.render(d["body"])
+        if not text:return "suppressed",None
+        d=dict(d,body=text)
     env={**os.environ,"HERMES_HOME":str(work.home(d["origin"]))}
     profile_args=["-p","q"]
     r=subprocess.run([str(CLI),*profile_args,"send","--to","telegram:"+target,"--json","--file","-"],
@@ -695,6 +702,8 @@ if __name__=="__main__":
             upcoming.refresh(work)
         except Exception as exc:print('Upcoming check deferred',type(exc).__name__,file=sys.stderr)
         work.continuity.reminders(work)
+        try:work.journey.sweep(work)
+        except Exception as exc:print("Observation deferred",type(exc).__name__,file=sys.stderr)
         try:work.plus.process(work)
         except Exception as exc:print("Follow-up deferred",type(exc).__name__,file=sys.stderr)
         try:work.component('verified_outcomes').flush(work)

@@ -84,3 +84,24 @@ Automatic monitoring requires a matching original request, a bounded supported c
 - For one confirmed calendar event already linked to an owner task, Q can recheck the same calendar item for a changed start or cancellation. Monitoring ends on the first change or at the original start, at most a day later. The confirmation includes a stop command.
 
 Run python3 -B test/q_plus_one.py --docker to exercise the additional isolated PDF fixture. These tests never contact an airline or send a Telegram message.
+
+### Follow-up observation
+
+The work ledger records opaque, keyed relationships between requests, decisions,
+delivery receipts and optional next steps. Run `python3 -B ~/.hermes/jarvis-work/journey.py`
+on the host for aggregate counts. The seven-day sample begins at the first schema
+initialization. Candidate collection stops at the boundary. The events worker
+prunes observations older than 30 days. The comparison has no outbound transport,
+automatic promotion or authority to approve an action.
+
+Review each family separately. Compare proposals with verified receipts and
+owner decisions. Inspect unresolved deadlines against real completion times,
+duplicate interruptions against delivery records, and clarification turns against
+the original request. An unresolved timestamp alone cannot establish a miss.
+Hold families without sufficient cases. Require explicit review before enabling
+one family, retain the previous delivery policy for the others and roll back
+if there is a new unwanted interruption, scope error or missed deadline.
+
+The release suite uses synthetic records. For browser autofill and identity
+checks also run `python3 -B test/q_scope_guards.py --browser` with Playwright
+and Chromium available. No live submission is required.

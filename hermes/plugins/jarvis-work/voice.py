@@ -93,16 +93,16 @@ def filter_alerts(folder, run, body):
     """Each paragraph corresponds to one private event key from this same run."""
     if not run.started_at or not body.strip() or body.strip()=='[SILENT]':
         return body
-    parts = re.split(r'\n\s*\n',body.strip())
+    parts = list(report_parts(body.strip()))
     with closing(sqlite3.connect((folder/'notepad.db').as_uri()+'?mode=rw',uri=True,timeout=2)) as db, db:
         entry = db.execute("""SELECT value FROM cron_notepad WHERE job_id=? AND key='q_alerts'
             AND julianday(updated_at)>=julianday(?)""",(INBOX,run.started_at)).fetchone()
         if not entry:
             # Without event IDs suppress only exact, substantial repeats in confirmed
             # replies. A changed number, deadline or link must survive.
-            delivered={t.strip() for r in recent(folder) for t in re.split(r'\n\s*\n',r['text'])
+            delivered={render(t).strip() for r in recent(folder) for t in report_parts(r['text'])
                        if len(t.strip())>=40}
-            keep=[item for item in parts if item.strip() not in delivered]
+            keep=[item for item in parts if render(cautious_attribution(item)).strip() not in delivered]
             return '\n\n'.join(keep) or '[SILENT]'
         keys = entry[0].split()
         if (len(keys)!=len(parts) or len(set(keys))!=len(keys)
@@ -139,8 +139,21 @@ _HEALTH = re.compile(
     r"cancer|critical condition|funeral|death|fell ill|is sick|was admitted|tabiyat|bimaar|beemar)\b")
 # Leave source language intact, including inner apostrophes and quoted punctuation.
 _VERBATIM = re.compile(
-    r"""(?m)^[ \t]*>.*$|https?://\S+|`[^`]*`|"[^"]*"|“[^”]*”|"""
+    r"""(?m)^[ \t]*>.*$|```[\s\S]*?(?:```|\Z)|\[[^\]\n]*\]\([^)]*\)|https?://\S+|`[^`]*`|"[^"]*"|“[^”]*”|"""
     r"""(?<!\w)'(?:[^']|(?<=\w)'(?=\w))*'(?!\w)|‘[\s\S]*?’(?!\w)""")
+
+
+def _visible(text):
+    return _VERBATIM.sub(lambda m: "_" * len(m[0]), text)
+
+
+def report_parts(text):
+    """Split independent alerts without splitting a quotation or code block."""
+    start = 0
+    for gap in re.finditer(r'\n\s*\n', _visible(text)):
+        yield text[start:gap.start()]
+        start = gap.end()
+    yield text[start:]
 
 
 def cautious_attribution(body):
@@ -150,7 +163,7 @@ def cautious_attribution(body):
     # Match only the narrator's words. Equal-length masks keep the original
     # offsets even when a quotation spans paragraphs. A blank line resets
     # the follow-up check before the next independent alert.
-    visible = _VERBATIM.sub(lambda m: "_" * len(m[0]), body)
+    visible = _visible(body)
     out = []
     start = last = 0
     previous_guarded = False
@@ -254,15 +267,87 @@ def acknowledgement(text):
     return "Okay, I’m on it."
 
 
+_MARKER = re.compile(r'(?i)\[[ \t]*(?:silent|no_reply)[ \t]*\]|\bNO_REPLY\b')
+_DIAGNOSTIC = re.compile(
+    r'(?i)\[CRON_FAILURE\]|^\s*(?:traceback \(most recent call last\):|'
+    r'(?:[\w.]+(?:error|exception)|error|exception|(?:api|tool|http|provider|internal server) error)\s*:|'
+    r'HTTP(?:/\d[.\d]*)?\s+[45]\d\d\b|tool execution failed:|error code:|\[error\])')
+_NOTE_FAILURE = re.compile(
+    r"(?i)\b(?:notepad|cron job|scratchpad)\b.{0,100}\b(?:failed|unavailable|couldn.t|unable|carry.forward)\b|"
+    r"(?:couldn.t|failed to|unable to).{0,85}\b(?:notepad|scratchpad)\b")
+_LITERAL = re.compile(
+    r'(?im)^[ \t]*[\[{]|\b(?:approve[d]?|approval|preview|verbatim|exact text)\b|\b(?:subject|MEDIA):')
+_DASH = re.compile(r'(?<=[^\s\d])(?:[ \t]*—[ \t]*|[ \t]+–[ \t]+)(?=[^\s\d])')
+_FAILURE = "I hit an error and couldn’t verify the result."
+
+
+def _replace(text, visible, pattern, replacement):
+    """Use offsets in masked prose to edit only the original narrator's words."""
+    out = []
+    start = 0
+    for match in pattern.finditer(visible):
+        out.extend((text[start:match.start()], replacement(match)))
+        start = match.end()
+    return ''.join(out) + text[start:]
+
+
+def render(text, *, verbatim=False):
+    """Render owner-facing prose. Only the caller can designate exact approved text."""
+    if not isinstance(text, str):
+        return ''
+    if verbatim:
+        return text
+    if not text.strip() or re.fullmatch(r'\s*\[?\s*silent\s*\]?\s*', text, re.I):
+        return ''
+    if text.lstrip().startswith('{'):
+        try:
+            data = json.loads(text)
+        except (ValueError, RecursionError):
+            pass
+        else:
+            return _FAILURE if data.get('error') else text
+
+    visible = _visible(text)
+    if _MARKER.search(visible):
+        text = _replace(text, visible, _MARKER, lambda _: '').strip()
+        visible = _visible(text)
+    literal = _LITERAL.search(visible)
+    lines = []
+    failed = False
+    trace = False
+    offset = 0
+    for line in text.splitlines(keepends=True):
+        prose = visible[offset:offset+len(line)]
+        offset += len(line)
+        diagnostic = _DIAGNOSTIC.search(prose)
+        if diagnostic:
+            if diagnostic.start():
+                lines.append(line[:diagnostic.start()].rstrip() + '\n')
+            trace = bool(re.search(r'(?i)traceback \(|\[CRON_FAILURE\]', prose))
+            if not failed:
+                lines.append(_FAILURE + line[len(line.rstrip('\r\n')):])
+                failed = True
+            continue
+        if trace and prose.strip():
+            continue
+        trace = False
+        if _NOTE_FAILURE.search(prose):
+            # A bookkeeping failure can share a line with a real warning.
+            line = ''.join(line[m.start():m.end()] for m in
+                           re.finditer(r'.+?(?:[.!?]\s+|\Z)', prose, re.S)
+                           if not _NOTE_FAILURE.search(m[0]))
+            if not line.strip():
+                continue
+            prose = _visible(line)
+        if not literal:
+            line = _replace(line, prose, _DASH, lambda m:
+                ' ' if prose[m.start()-1] in '.!?,:' else
+                ('. ' if prose[m.end()].isupper() else ', '))
+        lines.append(line)
+    result = ''.join(lines)
+    return result.strip('\r\n') if result.strip() else ''
+
+
 def natural_reply(text):
-    """Clean conversational separators only. Preserve literal data and verbatim previews."""
-    if not isinstance(text,str) or not re.search(r'—|\s–\s',text):
-        return text
-    if re.search(r'(?im)^(?:\s*[{\[>]|.*\b(?:approve|approval|preview|verbatim|exact text|subject:|MEDIA:))',text):
-        return text
-    parts=re.split(r'(```[\s\S]*?(?:```|\Z)|`[^`\n]*`|“[^”]*”|"[^"\n]*"|https?://\S+|\[[^\]]*\]\([^)]*\))',text)
-    for i in range(0,len(parts),2):
-        parts[i]=re.sub(r'(?<=[^\s\d])(?:[ \t]*—[ \t]*|[ \t]+–[ \t]+)(?=[^\s\d])',
-            lambda m: ' ' if m.string[m.start()-1] in '.!?,:' else
-                ('. ' if m.string[m.end()].isupper() else ', '),parts[i])
-    return ''.join(parts)
+    """Compatibility for callers that still use the original style helper."""
+    return render(text) if isinstance(text, str) else text

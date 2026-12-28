@@ -211,6 +211,16 @@ def dispatch(w,identity,a):
                     backup.unlink(missing_ok=True)
                     os.link(file,backup)
                 os.replace(draft,file)
+    try:
+        with w.db() as c:
+            parent=('turn',str(chat),str(anchor))
+            subject=('space',chat,key,version)
+            if w.journey.record(c,parent,subject,1,'space','completed','verify','confirmed',version):
+                if w.plus.scope(chat,anchor)[0]:
+                    w.journey.record(c,parent,subject,1,'space','suppressed',reason='optout')
+                else:w.journey.candidate(c,parent,subject,1,'space','prepare','confirmed',int(time.time()))
+    except (sqlite3.Error,OSError,AttributeError):
+        pass  # Publishing is already committed.
     return dict(id=key,version=version,published=True,style=style,verification=report['functional'],next_step=follow.get('next_step') if not app else None,
                 delivery=launcher(w,identity,item,follow.get('next_step') if not app else None))
 

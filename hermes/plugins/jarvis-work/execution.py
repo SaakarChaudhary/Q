@@ -1,4 +1,5 @@
 """Q's goal policy. The model suggests a path. Local state governs the next transition."""
+import hashlib
 import json
 import re
 import time
@@ -278,6 +279,36 @@ def recovery_context(history):
 RESUMED="I saved the answer for that question and resumed the existing task. Acknowledge briefly. No action approved."
 
 
+def _exception_scope(c,task,revision,worker,action,target,condition,now):
+    """Only an exact, live work assignment can use its own policy exception."""
+    fields=(task,worker,action,target,condition)
+    if type(revision)!=int or not all(isinstance(x,str) and x.strip() and x!="*" for x in fields):
+        return
+    if not c.execute("""SELECT 1 FROM work WHERE id=? AND revision=? AND worker=? AND origin='q'
+        AND status IN ('waiting','running','blocked') AND (expires IS NULL OR expires>?)""",
+        (task,revision,worker,now)).fetchone():return
+    return hashlib.sha256(json.dumps([revision,*fields]).encode()).hexdigest()
+
+
+def bind_exception(c,task,revision,worker,action,target,condition,*,expires,now):
+    """Trusted owner-decision handler only. Never infer a grant from a worker or reply text."""
+    marker=_exception_scope(c,task,revision,worker,action,target,condition,now)
+    if not marker or type(expires)!=int or expires<=now:return False
+    c.execute("""CREATE TABLE IF NOT EXISTS execution_exceptions(
+        scope TEXT PRIMARY KEY, expires INTEGER NOT NULL)""")
+    c.execute("DELETE FROM execution_exceptions WHERE expires<=?",(now,))
+    c.execute("INSERT OR REPLACE INTO execution_exceptions VALUES(?,?)",(marker,expires))
+    return True
+
+
+def exception_applies(c,task,revision,worker,action,target,condition,*,now):
+    """A match waives only this condition. It never authorizes dispatch."""
+    marker=_exception_scope(c,task,revision,worker,action,target,condition,now)
+    if not marker or not c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='execution_exceptions'").fetchone():
+        return False
+    return c.execute("SELECT 1 FROM execution_exceptions WHERE scope=? AND expires>?",(marker,now)).fetchone() is not None
+
+
 def resume_answer(w,c,chat,reply,body):
     """Only a direct reply to this revision's delivered question can resume a paused goal."""
     body=body.strip()
@@ -285,7 +316,7 @@ def resume_answer(w,c,chat,reply,body):
             re.search(r"(?i)\b(?:cancel|stop|pause|reject|approve|password|otp|token|passcode|pin|forget|ignore)\b|\d{6,}|https?://",body)):
         return
     now=int(time.time())
-    matches=c.execute("""SELECT w.id,w.revision,d.slot FROM deliveries d
+    matches=c.execute("""SELECT w.id,w.revision,w.worker,d.slot FROM deliveries d
         JOIN work w ON w.id=d.task AND w.revision=d.revision
         JOIN decisions a ON a.task=w.id AND a.rev=w.revision AND a.slot=d.slot
         WHERE d.target=? AND w.chat=? AND w.origin='q' AND d.receipt=?
@@ -302,8 +333,14 @@ def resume_answer(w,c,chat,reply,body):
     if not c.execute("INSERT OR IGNORE INTO journal VALUES(?,?,?,?,?)",
                      (row["id"],row["revision"],"owner_answer",str(reply),now)).rowcount:
         return
-    c.execute("UPDATE plans SET context=?,decision='Owner answered' WHERE task=?",
-              (json.dumps({"answer":body,"scope":"Data for this question only. No permission to act."}),row["id"]))
+    # plans is keyed only by task. Do not carry the answer over an edit or reassignment.
+    c.execute("""CREATE TRIGGER IF NOT EXISTS expire_question_answer AFTER UPDATE OF revision,worker ON work
+        WHEN NEW.revision IS NOT OLD.revision OR NEW.worker IS NOT OLD.worker
+        BEGIN UPDATE plans SET context=NULL WHERE task=OLD.id AND json_valid(context)
+            AND json_extract(context,'$.scope')='Data for this question only. No permission to act.'; END""")
+    answer=dict(answer=body,revision=row["revision"],worker=row["worker"],slot=row["slot"],
+                scope="Data for this question only. No permission to act.")
+    c.execute("UPDATE plans SET context=?,decision='Owner answered' WHERE task=?",(json.dumps(answer),row["id"]))
     c.execute("UPDATE work SET status='waiting',due=?,changed=?,failures=0 WHERE id=?",
               (max(now,row["slot"]+1),now,row["id"]))
     return RESUMED

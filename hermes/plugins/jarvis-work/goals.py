@@ -30,6 +30,10 @@ def schema(c):
     CREATE TABLE IF NOT EXISTS goal_attempts(
       task TEXT, identity TEXT, approval TEXT UNIQUE, state TEXT, stamp INTEGER,
       PRIMARY KEY(task,identity));
+    CREATE TABLE IF NOT EXISTS vacancy_claims(
+      approval TEXT PRIMARY KEY, role TEXT NOT NULL, requisition TEXT);
+    CREATE INDEX IF NOT EXISTS vacancy_role ON vacancy_claims(role);
+    CREATE UNIQUE INDEX IF NOT EXISTS vacancy_ref ON vacancy_claims(requisition);
     CREATE TABLE IF NOT EXISTS mobile_goals(session TEXT PRIMARY KEY,task TEXT UNIQUE);
     """)
 
@@ -383,6 +387,9 @@ def progress(c,w,row,result,proofs,now,decision=None):
     c.execute("INSERT OR IGNORE INTO journal VALUES(?,?,?,?,?)",(task,row["revision"],status,str(slot),now))
     notify=not due or row["mode"]=="each" or (row["prior"]!=signal and decision.get("notify",True))
     if not due:
+        c.execute("""DELETE FROM deliveries WHERE task=? AND revision=? AND status='queued'
+            AND channel='telegram' AND slot IN (SELECT slot FROM goal_questions WHERE task=? AND revision=?)""",
+            (task,row["revision"],task,row["revision"]))
         c.execute("DELETE FROM goal_questions WHERE task=?",(task,))
         c.execute("DELETE FROM goal_site_holds WHERE task=?",(task,))
         c.execute("DELETE FROM goal_login_wait WHERE task=?",(task,))
@@ -482,6 +489,22 @@ def committed(c,task):
                         AND stage IN ('sending','submitted','uncertain','confirmed')""",(task,)).fetchone()[0]
 
 
+def vacancy_keys(employer,title,reference=None):
+    """Board URLs and tracking parameters are not employer requisition IDs."""
+    def key(kind,value):
+        normalized=" ".join(unicodedata.normalize("NFKC",value).casefold().split())
+        return hashlib.sha256(json.dumps([kind,employer,normalized]).encode()).hexdigest()
+    return key("role",title),key("ref",reference) if reference else None
+
+
+def vacancy_taken(c,role,reference):
+    # Two distinct employer requisitions may share a title. Without both
+    # identifiers the title collision needs review, even on a different board.
+    return c.execute("""SELECT 1 FROM vacancy_claims WHERE requisition=?
+        OR (role=? AND (requisition IS NULL OR ? IS NULL)) LIMIT 1""",
+        (reference,role,reference)).fetchone() is not None
+
+
 def reserve(c,row,now):
     """Claim one remaining slot in the same transaction as the approved send."""
     g=get(c,row["task"])
@@ -499,6 +522,15 @@ def reserve(c,row,now):
     used=committed(c,task)
     if not active or used>=g["target"] or not item or item["stage"]!="candidate":
         return False
+    vacancy=None
+    if g["metric"]=="applications":
+        title=payload.get("title")
+        if not title and payload["action"]=="email":
+            match=re.fullmatch(r"Application [—–-] (.+)",payload.get("subject",""),re.I)
+            if match:title=match[1]
+        if title:
+            vacancy=vacancy_keys(employer,title,payload.get("requisition") if payload.get("campaign") else None)
+            if vacancy_taken(c,*vacancy):return False
     if upload and (payload.get("source")!=item["source"] or not row["mid"] or not c.execute(
             "INSERT OR IGNORE INTO job_writes VALUES(?,?,?,?,?,?)",
             (row["id"],task,employer,item["source"],now,"web_form")).rowcount):
@@ -506,6 +538,8 @@ def reserve(c,row,now):
     if not c.execute("INSERT OR IGNORE INTO goal_attempts VALUES(?,?,?,'sending',?)",
                      (task,employer,row["id"],now)).rowcount:
         return False
+    if vacancy:
+        c.execute("INSERT INTO vacancy_claims VALUES(?,?,?)",(row["id"],*vacancy))
     c.execute("UPDATE goal_items SET stage='sending',updated=? WHERE task=? AND identity=?",(now,task,employer))
     return True
 
@@ -524,13 +558,15 @@ def settle(c,w,row,state,ref,now):
     if state=="verified" and ref:
         step="submitted" if g["metric"]=="applications" and not portal else "confirmed"
     receipt=("site:" if portal else "sent:")+ref if step=="confirmed" else None
-    if receipt and c.execute("SELECT 1 FROM goal_items WHERE task=? AND receipt=?",(task,receipt)).fetchone():
-        step,receipt="uncertain",None
+    if receipt and c.execute("""SELECT 1 FROM goal_items WHERE receipt=? AND (task=? OR ?)""",
+                             (receipt,task,g["metric"]=="applications")).fetchone():
+        step,receipt,ref="uncertain",None,None
     c.execute("UPDATE goal_attempts SET state=? WHERE approval=?",(step,row["id"]))
     c.execute("UPDATE job_cases SET stage=?,receipt=? WHERE id=? AND stage IN ('sending','uncertain')",(step,ref,row["id"]))
     if step=="review":
         question="Review the employer portal." if portal else "Email not sent. Review before sending."
         c.execute("UPDATE job_cases SET question=? WHERE id=?",(question,row["id"]))
+        c.execute("DELETE FROM vacancy_claims WHERE approval=?",(row["id"],))
         c.execute("DELETE FROM job_writes WHERE id=?",(row["id"],))
     c.execute("UPDATE goal_items SET stage=?,receipt=?,updated=? WHERE task=? AND identity=? AND stage IN ('sending','uncertain')",
               (step,receipt,now,task,attempt["identity"]))

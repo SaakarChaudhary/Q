@@ -330,7 +330,41 @@ def subject_key(subject):
     return " ".join(re.sub(r"^(?:(?:re|fw|fwd):\s*)+","",subject.casefold()).split())
 
 
-def replies(w):
+def match_submission(rows,account,address,subject,stamp):
+    """Match one sent application by mailbox, recipient, exact normalized subject and time."""
+    topic=subject_key(subject)
+    if not topic or not address or not account:return None
+    hits=[row for row in rows if row["account"]==account and row["kind"]=="application"
+          and row["recipient"].casefold()==address.casefold() and row["stamp"]<=stamp<row["expires"]
+          and subject_key(row["subject"])==topic]
+    return hits[0] if len(hits)==1 else None
+
+
+def employer_response(w,message):
+    """Review hints only. A receipt still needs the independent provider read."""
+    kind=w.campaign.response_kind(message)
+    text=" ".join((str(message.get("subject") or ""),w.campaign.preview_text(message),str(message.get("messageText") or "")[:1400])).casefold()
+    if kind in ("acknowledgement","unclassified"):
+        if re.search(r"\b(?:application (?:was |has been )?(?:rejected|declined)|not a match)\b",text):
+            kind="rejection"
+        elif re.search(r"\b(?:screening (?:call|request|invitation)|take (?:the |our )?assessment)\b",text):
+            kind="screening"
+        elif re.search(r"\b(?:please (?:send|provide|confirm|share|reply|submit)|"
+                       r"could you (?:send|provide|confirm|share)|action required)\b",text):
+            kind="request"
+        elif re.search(r"\b(?:i(?:['’]ve| have)? (?:received|got|reviewed|forwarded)|"
+                       r"i(?:['’]ll| will) (?:review|share|forward|get back)|"
+                       r"thanks? (?:you )?for (?:sending|sharing|reaching out)|"
+                       r"thank you for (?:sending|sharing|reaching out)|noted|got it)\b",text):
+            kind="human_acknowledgement"
+        elif kind=="acknowledgement":
+            kind="receipt"
+    material=kind in ("interview","screening","rejection","bounce","request")
+    return dict(response_type=kind,interrupt=material,
+                reason="material_change" if material else "unclassified" if kind=="unclassified" else "routine")
+
+
+def replies(w,*,anticipation=False,shadow=None):
     """Read explicit follow-ups even without a campaign. No mail body is saved."""
     from email.utils import parseaddr
     now=int(time.time())
@@ -369,10 +403,19 @@ def replies(w):
                               address.rsplit("@",1)[1] not in {"gmail.com","outlook.com","yahoo.com","hotmail.com"}))]
                     direct=[x for x in options if subject_key(x["subject"])==topic or
                             (len(subject_key(x["subject"]))>=10 and topic.endswith("re: "+subject_key(x["subject"])))]
+                    propose=anticipation or shadow is not None
+                    match=match_submission(options,account,address,m.get("subject") or "",stamp) if propose else None
+                    if anticipation and any(x["kind"]=="application" for x in options):
+                        if match is None and not (len(direct)==1 and direct[0]["kind"]!="application"):continue
+                        if match is not None:direct=[match]
                     if len(direct)==1:options=direct
                     if len(options)!=1:continue
                     x=options[0]
+                    proposal=employer_response(w,m) if propose and x["kind"]=="application" else None
                     kind=w.campaign.response_kind(m)
+                    if proposal and anticipation:
+                        kind=proposal["response_type"]
+                        if kind=="receipt":kind="acknowledgement"
                     if kind=="unclassified":
                         if not direct:continue
                         kind="reply"
@@ -403,9 +446,16 @@ def replies(w):
                             c.execute("""UPDATE work SET status='completed',due=NULL,changed=?,summary='Employer acknowledged the application.',
                                   evidence=? WHERE id=? AND revision=? AND kind='action' AND status='waiting'""",
                                   (now,ref,x["task"],x["revision"]))
-                        c.execute("""UPDATE work SET status='waiting',due=?,failures=0 WHERE id=? AND revision=? AND kind='watch'
-                            AND status IN ('waiting','blocked') AND (expires IS NULL OR expires>?)""",
-                            (now,x["task"],x["revision"],now))
+                        quiet=proposal and anticipation and not proposal["interrupt"]
+                        if not quiet:
+                            c.execute("""UPDATE work SET status='waiting',due=?,failures=0 WHERE id=? AND revision=? AND kind='watch'
+                                AND status IN ('waiting','blocked') AND (expires IS NULL OR expires>?)""",
+                                (now,x["task"],x["revision"],now))
+                    if proposal and shadow is not None:
+                        shadow[ref]=dict(proposal,matched=match is x,interrupt=match is x and proposal["interrupt"],
+                                         reason=proposal["reason"] if match is x else "no_exact_match")
+                        if match is x:shadow[ref]["submission_ref"]=digest("submission",x["approval"])
+                    if quiet:continue
                     events[ref]=dict(kind="reply",summary=f'{x["title"]} · {kind}. Verify the message and any deadline in the original inbox.')
                 token=data.get("nextPageToken") or data.get("next_page_token")
                 if not token:break
@@ -601,7 +651,17 @@ def _calendar_versions(calendar):
     for _,event in latest.values():yield event
 
 
-def agenda_events(w,now,calendars,until=None):
+def latest_safe_start(deadline,duration_minutes,travel_minutes=0,*,duration_label="duration"):
+    """Epoch seconds or None. Missing estimates never imply zero minutes."""
+    unknown=[]
+    if type(deadline) is not int or not 0<deadline<253402214400:unknown.append("deadline_time")
+    for name,value in ((duration_label,duration_minutes),("travel",travel_minutes)):
+        if type(value) is not int or not 0<=value<=525600:unknown.append(name)
+    start=None if unknown else deadline-60*(duration_minutes+travel_minutes)
+    return dict(latest_safe_start=start,unknown=unknown)
+
+
+def agenda_events(w,now,calendars,until=None,*,timing=None):
     """Normalize copies across primary calendars before matching or finding overlaps."""
     events={}
     malformed=False
@@ -612,22 +672,32 @@ def agenda_events(w,now,calendars,until=None):
                 if any(a.get("self") and a.get("responseStatus")=="declined" for a in event.get("attendees") or []):
                     continue
                 day="date" in event["start"]
-                start,end=(_event_time(event[k],day) for k in ("start","end"))
-                if end<=start:raise ValueError
-                if end<=now or (until and start>=until):continue
+                start=_event_time(event["start"],day)
+                if timing is not None and not day and (not event.get("end") or event.get("endTimeUnspecified")):
+                    malformed=True
+                    if start<=now or (until and start>=until):continue
+                    end=None
+                else:end=_event_time(event["end"],day)
+                if end is not None and end<=start:raise ValueError
+                if (end is not None and end<=now) or (until and start>=until):continue
                 title=_label(w,event.get("summary"))
                 busy=not day and event.get("transparency")!="transparent" and event.get("eventType")!="workingLocation"
-                a,b=int(start.timestamp()),int(end.timestamp())
+                a,b=int(start.timestamp()),int(end.timestamp()) if end else None
                 key=(a,b,day,title.casefold())
                 entry=(a,b,day,title,busy)
+                if timing is not None and busy:
+                    estimate=latest_safe_start(a,event.get("prep_minutes"),event.get("travel_minutes"),
+                                               duration_label="preparation")
+                    if b is None:estimate["unknown"].append("meeting_duration")
+                    timing[entry]=estimate
                 if key not in events or busy>events[key][-1]:
                     events[key]=entry
             except (KeyError,ValueError,TypeError,AttributeError,OverflowError):
                 malformed=True
-    return sorted(events.values(),key=lambda e:(e[0],e[1],e[3].casefold())),malformed
+    return sorted(events.values(),key=lambda e:(e[0],e[1] or 0,e[3].casefold())),malformed
 
 
-def agenda_tasks(w,now,items):
+def agenda_tasks(w,now,items,*,timing=None):
     due={}
     closed=set()
     malformed=False
@@ -646,11 +716,19 @@ def agenda_tasks(w,now,items):
             if not match:continue
             day=match[1]
         try:
+            deadline=None
+            if timing is not None and isinstance(day,str) and "T" in day:
+                instant_due=_instant(day).astimezone(ZONE)
+                day=instant_due.date().isoformat()
+                deadline=int(instant_due.timestamp())
             if date.fromisoformat(day).isoformat()!=day:raise ValueError
-        except (TypeError,ValueError):
+        except (TypeError,ValueError,OverflowError):
             malformed=True
             continue
         due[day,identity]=(day,title,identity)
+        if timing is not None:
+            timing[day,identity]=dict(latest_safe_start(deadline,item.get("duration_minutes"),
+                                      item.get("travel_minutes",0)),deadline=deadline)
     # Keep near deadlines ahead of remote dates and old backlog when the cache fills.
     today=now.astimezone(ZONE).date().toordinal()
     def order(entry):
@@ -942,6 +1020,8 @@ def insert_reminders(w,c,chat,mid,plans,*,focus=True):
         c.execute("""INSERT INTO work(id,origin,source,worker,kind,goal,title,due,status,chat,anchor,changed)
             VALUES(?,'q',?,'q','reminder',?,?,?,'waiting',?,?,?)""",
             (task,source,body,body,due,chat,mid,now))
+        if hasattr(w,"journey"):
+            w.journey.record(c,('turn',str(chat),str(mid)),('work',task,due),1,'reminder','opened','deliver','explicit',now=now)
         created.append(task)
     if focus:
         w.conversation.pointer(c,chat,mid,created[0] if len(created)==1 else None)

@@ -100,11 +100,11 @@ def filter_report(w,body,now=None):
     run=scope(w)
     if not run:
         return body
-    if not body.strip() or re.fullmatch(r'\s*\[?\s*silent\s*\]?\s*',body,re.I):
+    # Bind the urgent exception to the submitted text, before any cleanup.
+    submitted=digest(body)
+    body=w.voice.render(body)
+    if not body:
         return SILENT
-    if re.search(r'(?i)\b(?:notepad|cron job|scratchpad)\b.{0,100}\b(?:failed|unavailable|couldn.t|unable|carry.forward)\b|(?:couldn.t|failed to|unable to).{0,85}\b(?:notepad|scratchpad)\b',body):
-        body='\n\n'.join(p for p in re.split(r'\n\s*\n',body) if not re.search(r'(?i)\b(?:notepad|cron job|scratchpad)\b',p))
-        if not body.strip():return SILENT
     job=run.job_id
     execution=str(run.execution_id)
     folder=w.home('q')/'cron'
@@ -117,24 +117,32 @@ def filter_report(w,body,now=None):
         c.execute('DELETE FROM report_priority WHERE created<?',(now-3600,))
         c.execute('DELETE FROM report_seen WHERE created<?',(now-86400,))
         urgent=c.execute('SELECT 1 FROM report_priority WHERE job=? AND execution=? AND fingerprint=?',
-                         (job,execution,digest(body))).fetchone()
+                         (job,execution,submitted)).fetchone()
         keep=[]
-        for part in dict.fromkeys(re.split(r'\n\s*\n',body.strip())):
+        for part in dict.fromkeys(w.voice.report_parts(body.strip())):
             fp=digest(part)
+            def trace(reason):
+                if hasattr(w,'journey'):
+                    w.journey.record(c,('report',job),('part',execution,fp),1,'report',
+                        'selected' if reason in ('new','urgent') else 'suppressed','deliver',reason,now=now)
             if any(r[0] in accepted for r in c.execute(
                     "SELECT execution FROM report_seen WHERE job=? AND fingerprint=? AND created>?",
                     (job,fp,now-86400))):
+                trace("duplicate")
                 continue
             held=c.execute("""SELECT h.delivery,d.status FROM report_hold h LEFT JOIN deliveries d
                 ON h.delivery=d.task WHERE h.job=? AND h.fingerprint=? AND h.created>?""",
                 (job,fp,now-86400)).fetchone()
             if held and (held[1] in ('accepted','queued','sending','uncertain') or not held[0] and not urgent):
+                trace("duplicate")
                 continue
             if quiet(now) and not urgent:
+                trace("quiet")
                 c.execute("INSERT OR REPLACE INTO report_hold VALUES(?,?,?,?,NULL)",(job,fp,now,part))
                 continue
             if urgent and held and not held[0]:
                 c.execute('DELETE FROM report_hold WHERE job=? AND fingerprint=?',(job,fp))
+            trace("urgent" if urgent else "new")
             keep.append(part)
             c.execute("INSERT OR IGNORE INTO report_seen VALUES(?,?,?,?)",(job,fp,execution,now))
         return '\n\n'.join(keep) or SILENT
@@ -151,6 +159,11 @@ def flush(w,c,jobs,now):
     batches={}
     for job,fp,part in pending:
         if job not in enabled:
+            c.execute('DELETE FROM report_hold WHERE job=? AND fingerprint=?',(job,fp))
+            continue
+        # Holds may predate this policy. Never enqueue an empty notification.
+        part=w.voice.render(part)
+        if not part:
             c.execute('DELETE FROM report_hold WHERE job=? AND fingerprint=?',(job,fp))
             continue
         group=batches.setdefault(job,[[]])

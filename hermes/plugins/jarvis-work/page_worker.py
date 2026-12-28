@@ -297,12 +297,44 @@ def fill_one(frame,field,value):
     if field.input_value()!=value:raise Pause("manual")
 
 
+def check_identity(page,spec,summary,values):
+    if page.url!=spec["url"]:raise Pause("login")
+    if not spec.get("application"):return
+    title=" ".join(spec["application"].split()).casefold()
+    if not title or not re.search(r"(?<!\w)"+re.escape(title)+r"(?!\w)",summary.casefold()):
+        raise Pause("manual")
+    account=(spec.get("application_account") or values.get("email","")).casefold()
+    if SENSITIVE.search(summary) or (not spec.get("public") and (not account or addresses_in(summary)!={account})):
+        raise Pause("manual")
+
+
+def recheck(page,form,spec,site,values,uploaded):
+    """Read the actual controls, including prior wizard steps and external form members."""
+    check_identity(page,spec,check_page(page,site),values)
+    if not form.evaluate("""(f,{post,values,file})=>{
+        if(f.action!==post || f.method!=='post')return false;
+        const controls=Array.from(f.elements);
+        for(const [name,value] of Object.entries(values)){
+            const group=controls.filter(x=>x.name===name);
+            if(!group.length || group.some(x=>x.matches(':disabled')))return false;
+            const radio=group.every(x=>x.type==='radio');
+            if(!radio && group.length!==1)return false;
+            const selected=group.filter(x=>!['radio','checkbox'].includes(x.type)||x.checked);
+            if(selected.length!==1 || selected[0].value!==value || selected[0].multiple)return false;
+        }
+        const uploads=controls.filter(x=>x.type==='file');
+        return !file || (uploads.length===1 && uploads[0].name===file &&
+            !uploads[0].matches(':disabled') && uploads[0].files.length===1 &&
+            uploads[0].files[0].name==='Resume.pdf');
+    }""",dict(post=spec["post"],values=values,file=spec.get("pdf_field") if uploaded else None)):
+        raise Pause("manual")
+
+
 def prepare(page,spec,site,receipt,private_fields):
     """Re-discover controls after local changes. Only the last action can arm transport."""
     values=dict(spec["values"])
     done=set()
     visited=set()
-    fills={}
     known=set()
     uploaded=False
     deadline=time.monotonic()+24
@@ -324,12 +356,8 @@ def prepare(page,spec,site,receipt,private_fields):
         if meta["overflow"]:raise Pause("manual")
         if form.locator("input[type=password],input[autocomplete=one-time-code]").count():raise Pause("login")
         if spec.get("application"):
-            if initial:
-                if spec["application"].casefold() not in summary.casefold():raise Pause("manual")
-                account=(spec.get("application_account") or values.get("email","")).casefold()
-                if not spec.get("public") and (not account or addresses_in(summary)!={account}):
-                    raise Pause("manual")
-            if (SENSITIVE.search(summary) or any(SENSITIVE.search(x["label"]) or
+            check_identity(page,spec,summary,values)
+            if (any(SENSITIVE.search(x["label"]) or
                     x["type"] not in {"text","email","url","textarea","tel","select-one"} for x in meta["controls"])
                     or form.locator('input[type=checkbox],input[type=radio],[role=checkbox],[role=radio]').count()):
                 raise Pause("manual")
@@ -340,6 +368,7 @@ def prepare(page,spec,site,receipt,private_fields):
             print(json.dumps({"discover":meta}),flush=True)
             update=json.loads(sys.stdin.readline())
             if not update.get("values"):raise Pause("manual")
+            if any(k in values and values[k]!=v for k,v in update["values"].items()):raise Pause("manual")
             values.update(update["values"])
             if update.get("pdf_field"):
                 spec.update(pdf_field=update["pdf_field"],pdf_bytes=update["pdf_bytes"])
@@ -361,11 +390,7 @@ def prepare(page,spec,site,receipt,private_fields):
             if not FIELD.fullmatch(name):raise Pause("manual")
             field=form.locator(f'[name="{name}"]:visible:enabled')
             if field.count():
-                if name in done:
-                    kind=field.first.evaluate("e=>e.type")
-                    if kind in ("radio","checkbox") or field.first.input_value()==value:continue
-                fills[name]=fills.get(name,0)+1
-                if fills[name]>2:raise Pause("manual")
+                if name in done:continue
                 fill_one(frame,field,value)
                 done.add(name)
                 progress=True
@@ -396,6 +421,7 @@ def prepare(page,spec,site,receipt,private_fields):
                 if time.monotonic()-stable>3:raise Pause("manual")
                 page.wait_for_timeout(150)
                 continue
+            recheck(page,form,spec,site,{k:values[k] for k in done},uploaded)
             visited.add(signature)
             form.get_by_role("button",name=button["label"],exact=True).click(timeout=2400)
             page.wait_for_timeout(180)
@@ -408,9 +434,8 @@ def prepare(page,spec,site,receipt,private_fields):
             if time.monotonic()-stable>2:raise Pause("manual")
             page.wait_for_timeout(140)
             continue
-        if not form.evaluate("(f,url)=>f.action===url && f.method==='post'",spec["post"]):raise Pause("manual")
-        check_page(page,site)
-        return frame,form,button
+        recheck(page,form,spec,site,values,uploaded)
+        return frame,form,button,values
     raise Pause("manual")
 
 
@@ -679,7 +704,7 @@ def main(spec):
         if spec.get("post"):
             open_page(page,site,spec["url"])
             try:
-                submitted_frame,form,button=prepare(page,spec,site,ACK,private_fields)
+                candidate_frame,form,button,values=prepare(page,spec,site,ACK,private_fields)
                 if history and snapshot(history,history.main_frame,spec)!="empty":
                     raise Pause("manual")
             except Pause:
@@ -690,6 +715,8 @@ def main(spec):
             print(json.dumps({"ready":True}),flush=True)
             if not json.loads(sys.stdin.readline()).get("ready"):
                 raise Pause("manual")
+            recheck(page,form,spec,site,values,bool(spec.get("pdf_field")))
+            submitted_frame=candidate_frame
             with page.expect_response(lambda r:r.request.method=="POST" and r.url==spec["post"],timeout=10000) as submission:
                 if button:
                     form.get_by_role("button",name=button["label"],exact=True).click(timeout=3500)

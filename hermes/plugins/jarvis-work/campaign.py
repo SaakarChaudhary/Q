@@ -757,7 +757,13 @@ def listing(w,source,label,profile,*,restored=False):
     if not allowed and profile.get("discover_employers") and links.get("apply"):
         allowed=verified_careers(w,source,label,home,domain)
     if not direct and not allowed:raise ValueError("No verified employer link")
-    return dict(site=site,domain=domain,title=title,expires=int(expires.timestamp()),links=links,portal_allowed=allowed)
+    identifier=job.get("identifier")
+    reference=None
+    if isinstance(identifier,dict) and w.goals.identity(identifier.get("name") or "")==w.goals.identity(label):
+        value=identifier.get("value")
+        if isinstance(value,(str,int)) and re.fullmatch(r"[\w./-]{1,100}",str(value)):
+            reference=str(value)
+    return dict(site=site,domain=domain,title=title,requisition=reference,expires=int(expires.timestamp()),links=links,portal_allowed=allowed)
 
 
 def day_start(w,now):
@@ -822,6 +828,11 @@ def prepare(w,candidate):
                         AND event='portal_reconnected' AND marker=?""",
                         (task,run["revision"],w.key(url,w.site.origin(url)))).fetchone())
             post=listing(w,url,candidate["label"],settings,restored=restored)
+        if post and post.get("title"):
+            with w.db() as c:
+                if w.goals.vacancy_taken(c,*w.goals.vacancy_keys(key,post["title"],post.get("requisition"))):
+                    post={}
+                    question="This role matches an earlier application. Review before sending again."
         if post is None:
             kind,question="excluded","Outside saved criteria."
         elif not post:
@@ -892,6 +903,7 @@ def prepare(w,candidate):
                 else:
                     payload["body"]+="\n"+settings["resume"]
             payload["campaign"]=ident
+            if post.get("requisition"):payload["requisition"]=post["requisition"]
             if form:
                 c.execute("INSERT INTO site_checks VALUES(?,?,0,NULL)",(ident,form["generation"]))
             c.execute("""INSERT INTO approvals(id,origin,expires,payload,state,changed,task,revision)
@@ -907,7 +919,11 @@ def reserve(c,w,row,now):
     run=live(c,row["task"],now)
     case=c.execute("SELECT * FROM job_cases WHERE id=? AND task=? AND stage='ready'",
                    (row["id"],row["task"])).fetchone()
-    if not run or not case:return False
+    if not run or not case or run["revision"]!=row["revision"]:return False
+    payload=json.loads(row["payload"])
+    if (payload.get("campaign")!=row["id"] or w.goals.identity(payload.get("employer",""))!=case["employer"]
+            or not c.execute("""SELECT 1 FROM goal_items WHERE task=? AND identity=? AND source=? AND stage='sending'""",
+                             (row["task"],case["employer"],case["source"])).fetchone()):return False
     settings=json.loads(run["settings"])
     used=c.execute("SELECT count(*) FROM job_writes WHERE stamp>=?",(day_start(w,now),)).fetchone()[0]
     if used>=settings["target"] or w.continuity.seen(c,case["source"]):return False
@@ -1302,9 +1318,14 @@ def submit(w,row,payload):
     def authorized():
         if not cv_still_enabled(w,payload.get("document")):return False
         with w.db() as c:
-            return bool(live(c,row["task"],time.time()) and c.execute("""SELECT 1 FROM approvals
-                WHERE id=? AND state='sending' AND expires>? AND revision=?""",
-                (row["id"],time.time(),row["revision"])).fetchone())
+            now=time.time()
+            run=live(c,row["task"],now)
+            return bool(run and run["revision"]==row["revision"] and c.execute("""SELECT 1 FROM approvals a
+                JOIN job_cases j ON j.task=a.task AND j.id=a.id AND j.stage='sending'
+                JOIN job_writes x ON x.id=j.id AND x.task=j.task AND x.source=j.source AND x.employer=j.employer
+                WHERE a.id=? AND a.task=? AND a.state='sending' AND a.expires>? AND a.revision=?
+                AND a.payload=? AND j.employer=?""",
+                (row["id"],row["task"],now,row["revision"],row["payload"],w.goals.identity(payload["employer"]))).fetchone())
     if not authorized():raise ValueError("Inactive request")
     spec=w.site.validate(payload["spec"])
     spec.update(generation=payload["generation"],application=payload["title"],application_account=payload["account"],

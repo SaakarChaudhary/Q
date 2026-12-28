@@ -36,6 +36,7 @@ authoring=component("authoring")
 adaptive=component("adaptive")
 access=component("access")
 plus=component("plus_one")
+journey=component("journey")
 cron_guard=component("cron_guard")
 reporting=component("reporting")
 voice=component("voice")
@@ -374,6 +375,7 @@ def _init_schema(con):
       PRIMARY KEY(origin,anchor));
     CREATE INDEX IF NOT EXISTS expiry_previews ON previews(expires);
     """)
+    journey.schema(con)
     plus.schema(con)
     coord.schema(con)
     conversation.schema(con)
@@ -473,6 +475,8 @@ def create(origin, args, chat=None, anchor=None, *, selection=None):
             VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (task,origin,source,worker,kind,goal,title,due,cadence,mode,stop,expires,chat,anchor,now))
         c.execute("INSERT INTO request_policy VALUES(?,?,?,?)",(task,int(automatic),scheduled,None if selection else scope))
+        journey.record(c,journey.root(chat,anchor,task),('work',task,due),1,
+                       'batch' if quantity else 'watch' if cadence else 'task','opened','review',now=now)
         if anchor:
             skip,trip,calendar=plus.scope(chat,anchor)
             c.execute("INSERT OR IGNORE INTO plus_policy VALUES(?,?,?,?)",(task,int(skip),int(trip),int(calendar)))
@@ -702,7 +706,7 @@ def claim(task):
 
 def globals_adapter():
     from types import SimpleNamespace
-    return SimpleNamespace(home=home,owner=owner,component=component,db=db,site=site,view=view,continuity=continuity,execution=execution,shortlist=shortlist,goals=goals,batches=batches,SECRET=SECRET,key=key,planner=planner,timestamp=timestamp,clean=clean)
+    return SimpleNamespace(journey=journey,plus=plus,home=home,owner=owner,component=component,db=db,site=site,view=view,continuity=continuity,execution=execution,shortlist=shortlist,goals=goals,batches=batches,SECRET=SECRET,key=key,planner=planner,timestamp=timestamp,clean=clean)
 
 
 # Extra reads are bounded per episode. A normal scheduled check always wins.
@@ -763,7 +767,13 @@ def finish(job, result, *, proofs=()):
             authoring.observed(globals_adapter(),c,row,result,authored,now)
         decision=planner.decide(globals_adapter(),c,row,result,now)
         if goals.get(c,row["id"]):
-            return goals.progress(c,globals_adapter(),row,result,proofs,now,decision)
+            outcome=goals.progress(c,globals_adapter(),row,result,proofs,now,decision)
+            updated=c.execute('SELECT status FROM work WHERE id=?',(row['id'],)).fetchone()
+            if updated:
+                journey.record(c,journey.root(row['chat'],row['anchor'],row['id']),('work',row['id'],row['due']),
+                    row['revision'],'batch',updated[0] if updated[0] in ('completed','blocked') else 'pending',
+                    'reconcile','confirmed' if updated[0]=='completed' else 'incomplete',now=now)
+            return outcome
         coverage=result.get("coverage")
         result=coord.validate(result,row)
         if recurring and coverage in ("partial","unavailable"):
@@ -863,6 +873,9 @@ def finish(job, result, *, proofs=()):
             notify=bool(notify and decision.get("notify") and signal!=row["prior"] and not result.get("_prepared"))
         if decision.get("step")=="approval":
             notify=False
+        journey.record(c,journey.root(row['chat'],row['anchor'],row['id']),('work',row['id'],slot),row['revision'],
+                       'watch' if row['cadence'] else 'task','completed' if done else 'blocked' if blocked else 'pending',
+                       'deliver' if notify else 'none','confirmed' if done else 'incomplete' if blocked else 'no_change',now=now)
         if authored:
             authoring.log_run(c,row,result,now,blocked)
         if attempts>=4:
@@ -971,6 +984,10 @@ def record_delivery(d,status,receipt=None):
     with db() as c:
         c.execute("UPDATE deliveries SET status=?,receipt=?,updated=? WHERE rowid=?",
                   (status,receipt,int(time.time()),d["seq"]))
+        try:
+            journey.delivered(c,d,status,receipt,int(time.time()))
+        except (sqlite3.Error,TypeError,KeyError,ValueError):
+            pass  # A receipt must survive telemetry failure.
         if d["channel"]=="whatsapp" and status!="accepted":
             c.execute("""UPDATE deliveries SET body=body||? WHERE task=? AND slot=?
                        AND channel='telegram' AND status='queued'""",

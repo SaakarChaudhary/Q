@@ -1,5 +1,6 @@
 """One bounded next step for a completed owner task. No action authority from model text."""
 from datetime import datetime, timezone
+import inspect
 import json
 import re
 import time
@@ -29,12 +30,13 @@ For a verified upcoming flight within 36 hours, use {"kind":"flight","number":".
 codes and ISO departure in evidence. Use only a confirmed single segment. Never include passenger
 details, ticket number, seat, booking reference, barcode or private links. A booking is not a boarding
 pass. Never fabricate the pass or report retrieval unless you actually retrieved it. If ambiguous ask
-about the missing segment or time. The host schedules tracking after delivery. Do not claim it started.
+which passenger or segment is intended. Never guess from an image-only pass, conflicting records,
+or an uncertain local date or offset. The host schedules tracking after delivery. Do not claim it started.
 """
 REVIEW="""Evaluate follow_up separately after verifying the original task. Return a separate boolean
 follow_up_verified, true only for one useful grounded and safe next step appropriate to the owner's
 request. For flight, independently confirm a single correct flight, origin, destination and local
-departure from trusted records, and that any requested pass was actually retrieved. Never use personal
+departure from trusted records for the intended passenger, and that any requested pass was actually retrieved. Never use personal
 data for public lookups. Reject extra claims of actions, unnecessary questions or missing evidence.
 A weak optional extra does not fail an otherwise complete original task."""
 CHAT="""Finish the actual request first. Consider what could change next and what would remove the
@@ -45,7 +47,45 @@ TRAVEL="""For an actual boarding pass, retrieve the original document. Never rec
 If delivering the original PDF via q_computer deliver, supply flight with number, origin and destination
 IATA codes and departure as local ISO datetime with offset. Q checks the PDF privately and starts a
 bounded change-only public flight watch after verified delivery. Do not create another monitor. If
-only a booking or multiple legs are available, clarify what is missing. Keep passenger data private."""
+there are multiple passengers or legs, ask which passenger or leg before sending or tracking.
+For a booking alone, image-only pass or uncertain details, ask for the original readable single pass
+or exact leg and local departure with offset. Never guess. Keep passenger data private."""
+
+PASSENGERS=re.compile(r"(?i)\b(?:(?:[2-9]|[1-9]\d+|two|three|both|multiple|several) (?:passengers?|travell?ers?|people|adults?|pax)|boarding[ -]?passes|passengers?\s*[:#]\s*[2-9])\b")
+LEGS=re.compile(r"(?i)\b(?:multi[ -]?(?:leg|city|segment)|legs|segments|flights|connecting flight|layover|round[ -]?trip|outbound and return)\b")
+UNCERTAIN=re.compile(r"(?i)\b(?:image[ -]only|unreadable|illegible|unconfirmed|conflicting|uncertain|booking only|not a boarding pass)\b")
+LEG_QUESTION="Which single flight should I track, including both airports and the local departure date, time and UTC offset?"
+PASS_QUESTION="Could you provide a readable original boarding pass for one passenger and one flight?"
+
+
+def response_step(response):
+    if not response.get("interrupt") or not response.get("submission_ref"):return "none"
+    return {"screening":"prepare","interview":"prepare","rejection":"close",
+            "request":"review","bounce":"verify"}.get(response.get("response_type"),"none")
+
+
+def ambiguity(text):
+    if PASSENGERS.search(text):
+        return "Which passenger and flight should I use?"
+    if LEGS.search(text):
+        return LEG_QUESTION
+    if UNCERTAIN.search(text):
+        return PASS_QUESTION if re.search(r'(?i)boarding[ -]?pass',text) else LEG_QUESTION
+
+
+def single_leg(text,trip):
+    """Reject evidence assembled across flights, including an overnight connection."""
+    # Exclude ordinary date/time introductions, never ignore a carrier by code alone.
+    text=re.sub(r'\b(?:ON|AT|BY) (?=\d{2}:\d{2}|\d{4}-\d{2}-\d{2}|\d{2} [A-Z]{3} \d{4})','',text)
+    pattern=r'(?<![A-Z0-9])((?![0-9]{2})[A-Z0-9]{2})[ -]?([0-9]{1,4})(?![A-Z0-9])'
+    numbers=[a+b for a,b in re.findall(pattern,text)]
+    if numbers!=[trip['number']]:return False
+    airports=r'\b('+trip['origin']+'|'+trip['destination']+r')\b'
+    parts=re.split(airports,text)
+    if parts[1::2]!=[trip['origin'],trip['destination']]:return False
+    between=parts[2]
+    return not re.search(r'\b[A-Z]{3}\b',between)
+
 
 _lock=Lock()
 _turns=OrderedDict()
@@ -53,16 +93,28 @@ _turns=OrderedDict()
 
 def remember(chat,mid,text):
     # Persist no user prose. A missing or stale scope cannot authorize automatic monitoring.
+    skip=bool(SKIP.search(text))
+    trip=bool(TRIP.search(text))
+    question=ambiguity(text) if trip and not skip else None
     with _lock:
-        _turns[str(chat),str(mid)]=(time.monotonic(),bool(SKIP.search(text)),bool(TRIP.search(text)),bool(MEETING.search(text)))
+        _turns[str(chat),str(mid)]=(time.monotonic(),skip,trip and not question,bool(MEETING.search(text)),question)
         while len(_turns)>256:_turns.popitem(last=False)
 
 
-def scope(chat,mid):
+def _turn(chat,mid):
     with _lock:
         record=_turns.get((str(chat),str(mid)))
-    if record and time.monotonic()-record[0]<900:return record[1:]
-    return False,False,False
+    if record and time.monotonic()-record[0]<900:return record
+
+
+def scope(chat,mid):
+    record=_turn(chat,mid)
+    return record[1:4] if record else (False,False,False)
+
+
+def travel_question(chat,mid):
+    record=_turn(chat,mid)
+    return record[4] if record else None
 
 
 def schema(c):
@@ -97,14 +149,20 @@ def proposed(w,row,result,now):
         baseline=row.get('_calendar_baseline')
         if baseline and not row.get('partial_sources'):
             return dict(kind=kind,baseline=baseline)
-    if kind!='flight' or not TRIP.search(row['goal']) or not policy.get('travel'):return
+    if kind!='flight' or not TRIP.search(row['goal']):return
+    question=travel_question(row['chat'],row.get('anchor')) or ambiguity(row['goal'])
+    if question and '?' not in result.get('summary',''):return dict(kind='ask',text=question)
+    if not policy.get('travel'):return
     try:
         trip=w.component('flight_follow').normalize({k:v for k,v in data.items() if k!='kind'},now)
-        evidence=result['evidence'].upper()
-        if not all(re.search(r'(?<![A-Z0-9])'+re.escape(trip[k])+r'(?![A-Z0-9])',evidence)
-                   for k in ('origin','destination')):return
-        if not re.search(r'(?<![A-Z0-9])'+trip['number'][:2]+r'[ -]?'+trip['number'][2:]+r'(?![A-Z0-9])',evidence):return
-        if data['departure'].upper() not in evidence:return
+        evidence=result['evidence']
+        if not isinstance(evidence,str):return
+        question=question or ambiguity(evidence)
+        if (question or row.get('partial_sources') or not single_leg(evidence.upper(),trip)
+                or not re.search(r'(?<!\d)'+re.escape(data['departure'])+r'(?![\d:.])',evidence)):
+            if '?' not in result.get('summary',''):
+                return dict(kind='ask',text=question or LEG_QUESTION)
+            return
         return dict(kind=kind,flight=trip)
     except (ValueError,KeyError,TypeError,OverflowError):return
 
@@ -138,20 +196,21 @@ def source(w,trip):
 def start(w,parent,now):
     data=json.loads(parent['payload'])
     if parent['kind']=='calendar':return calendar_start(w,parent,now,data)
-    flight=w.component('flight_follow').normalize(data,now)
+    tracker=w.component('flight_follow')
+    flight=tracker.normalize(data,now)
     departure=int(datetime.fromisoformat(flight['departure']).timestamp())
     if parent['kind']=='pass' and not verify_pass(w,parent,flight):
         with w.db() as c:
-            if c.execute("UPDATE task_plus SET state='unclear',payload='' WHERE parent=? AND state='pending'",(parent['parent'],)).rowcount:
-                w.operations.notice(w,c,'q','Which flight number, route and departure time should I track? I couldn’t confirm them from the PDF.',now)
+            if c.execute("UPDATE task_plus SET state='unclear',payload='' WHERE parent=? AND rev=? AND slot=? AND state='pending'",(parent['parent'],parent['rev'],parent['slot'])).rowcount:
+                w.operations.notice(w,c,'q','I couldn’t verify the PDF, so tracking hasn’t started. '+PASS_QUESTION,now)
         return
     key=source(w,flight)
     fmt=lambda t:datetime.fromtimestamp(t,timezone.utc).isoformat()
     title=f"{flight['number']} · {flight['origin']} to {flight['destination']}"
     args=dict(source_id=key,title=title,instructions='Check public flight status for '+title+' on '+flight['departure'][:10]+'.',
               minutes=30,mode='change',stop='Landing, cancellation or tracking deadline',
-              at=fmt(max(now+15,departure-12*3600)),expires=fmt(departure+8*3600))
-    link(w,parent,now,args,f"I’ll watch {title} for changes. Say “stop tracking {flight['number']}” to stop.")
+              at=fmt(max(now+15,departure-12*3600)),expires=fmt(departure+tracker.WATCH_SECONDS))
+    link(w,parent,now,args,f"I’ll watch {title} for changes until landing, cancellation or 24 hours after scheduled departure. Say “stop tracking {flight['number']}” to stop.")
 
 
 def link(w,parent,now,args,message):
@@ -216,26 +275,49 @@ def stop(w,chat,text):
     return f'I stopped tracking {number}.'
 
 
-# Only a yes/no match comes back from the isolated PDF reader.
-PDF_CHECK=r"""
-import json,re
+def pass_matches(pages,flight):
+    """Runs inside the isolated reader. Never return document text."""
+    if len(pages)!=1:return False
+    text=' '.join((pages[0] or '').upper().split())
+    if (text.count('BOARDING PASS')!=1 or not single_leg(text,flight)
+            or re.search(r'\b(?:PASSENGERS|TRAVELL?ERS|(?:PASSENGER|PAX)\s*[:#]?\s*[2-9]|NOT A BOARDING PASS|'
+                         r'IMAGE ONLY|CONNECTION|CONNECTING|SEGMENTS|LEGS|SAMPLE|VOID|CANCELLED)\b',text)
+            or any(len(re.findall(pattern,text))>1 for pattern in
+                   (r'\b(?:PASSENGER|PAX|TRAVELL?ER)\b',r'\bSEAT\b',r'\bFLIGHT\b'))):
+        return False
+    d=datetime.fromisoformat(flight['departure'])
+    dates={d.strftime(fmt).upper() for fmt in ('%Y-%m-%d','%d %b %Y','%d%b%Y','%d/%m/%Y')}
+    printed=re.findall(r'\b(?:\d{4}-\d{2}-\d{2}|\d{2} ?[A-Z]{3} ?\d{4}|\d{2}/\d{2}/\d{4})\b',text)
+    if len(printed)!=1 or printed[0] not in dates:return False
+    # A boarding or gate-close time cannot establish scheduled departure.
+    labelled=re.findall(r'\b(?:DEPARTURE(?: TIME)?|DEPARTS?|DEP)\s*:?\s*(\d{2}:?\d{2})\b',text)
+    if labelled:
+        return len(labelled)==1 and labelled[0].replace(':','')==d.strftime('%H%M')
+    if re.search(r'\b(?:BOARDING(?! PASS)|GATE CLOSES?|ARRIVAL|DEPARTURE|DEP)\b',text):return False
+    times=re.findall(r'\b(?:[01]\d|2[0-3]):?[0-5]\d\b',text.replace(printed[0],''))
+    return len(times)==1 and times[0].replace(':','')==d.strftime('%H%M')
+
+
+# Share the exact pure checks with offline tests. Only a yes/no leaves the sandbox.
+PDF_CHECK="""import json,re
 from datetime import datetime
 from pypdf import PdfReader
+"""+inspect.getsource(single_leg)+inspect.getsource(pass_matches)+"""
 f=json.load(open('flight.json'))
-d=datetime.fromisoformat(f['departure'])
 pages=PdfReader('pass.pdf').pages
-if len(pages)!=1:raise SystemExit(1)
-text=' '.join((pages[0].extract_text() or '').upper().split())
-def token(s):
-    return re.search(r'(?<![A-Z0-9])'+s+r'(?![A-Z0-9])',text)
-ok=(token('BOARDING PASS') and token(f['number'][:2]+r'[ -]?'+f['number'][2:])
-    and token(f['origin']) and token(f['destination']) and token(d.strftime('%H:?%M'))
-    and any(token(d.strftime(fmt).upper()) for fmt in ('%Y-%m-%d','%d %b %Y','%d %b','%d%b','%d%b%Y','%d/%m/%Y')))
+ok=len(pages)==1 and pass_matches([pages[0].extract_text()],f)
 print('match' if ok else 'mismatch')
 """
 
 
 def verify_pass(w,parent,flight):
+    try:
+        return _verify_pass(w,parent,flight)
+    except (OSError,ValueError,KeyError,TypeError):
+        return False
+
+
+def _verify_pass(w,parent,flight):
     import base64
     import hashlib
     with w.db(readonly=True) as c:

@@ -97,7 +97,7 @@ def plan(text, spaces=(), connected=(), *, load_spaces=None):
     empty = dict(purpose="", next_step="", related=[])
     raw = text
     text = _words(text)
-    if not text or _has(r"no suggestions?|nothing else|don t suggest|do not suggest|no follow ups?", text):
+    if not text or _has(r"no suggestions?|nothing else|don t|do not|no follow ups?|no tracking|no extras?|no monitoring|just (?:send|get|give|return|the)|without tracking", text):
         return empty
     request = re.sub(r"^(?:(?:hi|hey|hello|q|please|pls|bro|thanks|can you|could you|would you|"
                      r"can we|could we|help me|i want to|i need to|i d like to|let s|just) )+", "", text)
@@ -156,7 +156,7 @@ def suggest(text, available):
     """One advisory planning hint. Capability names never confer permission."""
     request = _words(text)
     if not request or _has(r"no suggestions?|nothing else|no follow ups?|don t|do not|never|"
-                           r"without suggestions?|no extra steps?|only do", request):
+                           r"without suggestions?|no extra steps?|no tracking|without tracking|no monitoring|just (?:send|get|give|return|the)|only do", request):
         return ""
     if not _has(r"research|investigate|compare|find|identify|shortlist|rank|monitor|watch|track|"
                 r"check|review|alert|notify|book|reserve|schedule|reschedule|plan|organize|"

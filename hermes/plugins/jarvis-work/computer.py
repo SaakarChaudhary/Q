@@ -100,6 +100,8 @@ def deliver(w,c,chat,anchor,project,path,files,now):
     task=w.operations.owner_notice(c,chat,'q','Q · '+path,now)
     c.execute("INSERT INTO files VALUES(?,1,?,?,?,1)",(task,now,digest,ext))
     c.execute("INSERT INTO computer_delivery VALUES(?,?)",(key,task))
+    c.execute("UPDATE work SET anchor=? WHERE id=?",(str(anchor),task))
+    w.journey.record(c,('turn',str(chat),str(anchor)),('work',task,now),1,'attachment','completed','verify','confirmed',digest,now)
     return dict(queued=True,task=task,sha256=digest,bytes=len(raw))
 
 
@@ -141,7 +143,12 @@ def dispatch(w,identity,a):
             files=json.loads(row[1]) if row else {}
             validate(files)
             path=a.get('path','')
+            question=w.plus.travel_question(chat,anchor)
+            if question and (a.get('flight') or path.lower().endswith(('.pdf','.png','.jpg','.jpeg','.pkpass'))):
+                return dict(queued=False,clarification=question)
             result=deliver(w,c,chat,anchor,project,path,files,now)
+            if result.get('queued') and w.plus.scope(chat,anchor)[0]:
+                c.execute('INSERT OR IGNORE INTO plus_policy VALUES(?,1,0,0)',(result['task'],))
             if (result.get("queued") and path.lower().endswith(".pdf") and a.get("flight")
                     and w.plus.scope(chat,anchor)[:2]==(False,True)):
                 try:

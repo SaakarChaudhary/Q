@@ -54,14 +54,15 @@ def _commitments(w,now,rows):
         yield row.get("task") or title.casefold(),title,row["state"],decision,expires
 
 
-def detect(w,now,calendars,items,commitments,priorities):
+def detect(w,now,calendars,items,commitments,priorities,*,anticipation=False):
     """Prepare evidence for the existing private screen, without initiating work."""
     now=now.astimezone(IST)
     stamp=int(now.timestamp())
     horizon=stamp+36*3600
     agenda=w.continuity
-    events,_=agenda.agenda_events(w,now,calendars,datetime.fromtimestamp(horizon,IST))
-    tasks_due,_=agenda.agenda_tasks(w,now,items)
+    timing={} if anticipation else None
+    events,_=agenda.agenda_events(w,now,calendars,datetime.fromtimestamp(horizon,IST),timing=timing)
+    tasks_due,_=agenda.agenda_tasks(w,now,items,timing=timing)
     valid_until=stamp+agenda.AGENDA_TTL
     focus={agenda._label(w,p):priorities[p] if isinstance(priorities,dict) else valid_until for p in priorities}
     records={}
@@ -75,6 +76,14 @@ def detect(w,now,calendars,items,commitments,priorities):
             return key
     def clock(t):
         return datetime.fromtimestamp(t,IST).strftime("%d %b %H:%M IST")
+    def attach(key,estimate):
+        if not key:return
+        row=records[key]
+        row.update(estimate)
+        start=estimate["latest_safe_start"]
+        if start is not None:row["summary"]+=" · Start by "+clock(start)
+        if estimate["unknown"]:
+            row["summary"]+=" · Unknown "+", ".join(x.replace("_"," ") for x in estimate["unknown"])
     def identity(e):
         return e[0],e[1],e[3].casefold()
 
@@ -95,11 +104,15 @@ def detect(w,now,calendars,items,commitments,priorities):
         priority=agenda.priority_match(title,focus)
         line=f"{title} · due {day}"
         detail=line+(f" · Priority · {priority}" if priority else "")
-        key=add("deadline",[task,day],detail,focus.get(priority))
+        estimate=timing[day,task] if anticipation else {}
+        due=estimate.get("deadline")
+        if due:detail=detail.replace("due "+day,"due "+clock(due))
+        key=add("deadline",[task,due or day],detail,focus.get(priority))
+        if anticipation:attach(key,dict(estimate,due_day=day))
         context.append((agenda.topics(title),"Check "+line+".",key,None))
 
     matches={e:agenda.priority_match(e[3],focus) for e in events if e[4]}
-    for a,b in agenda.overlaps(events,stamp,horizon):
+    for a,b in agenda.overlaps([e for e in events if e[1] is not None],stamp,horizon):
         start=b[0]
         end=min(a[1],b[1])
         step="Decide which to keep and which to move."
@@ -119,7 +132,8 @@ def detect(w,now,calendars,items,commitments,priorities):
     for event,priority in matches.items():
         start,_,_,title,_=event
         if start<=stamp or title=="Private item":continue
-        if start>prep_until and not priority:continue
+        safe=timing[event]["latest_safe_start"] if anticipation else None
+        if (safe or start)>prep_until and not priority:continue
         words=agenda.topics(title)
         # A distant priority meeting must not absorb a deadline that needs attention now.
         candidates=context if start<=prep_until else ()
@@ -127,16 +141,20 @@ def detect(w,now,calendars,items,commitments,priorities):
                          key=lambda pair:(pair[0],bool(pair[1][2])),default=(0,None))
         if score:
             _,step,key,expires=linked
-            records.pop(key,None)
+            if anticipation and records.get(key,{}).get("kind")=="deadline":
+                step=_preparation(title)
+                key=expires=None
+            else:records.pop(key,None)
             context.remove(linked)
         else:
             step,key,expires=_preparation(title),None,None
-        if not step and not priority:continue
+        if not step and not priority and safe is None:continue
         line=f"{title} · {clock(start)}."
         if priority:line+=f" Priority · {priority}."
         line+=" "+(step or "Choose the outcome to ask for and the evidence to bring.")
-        add("priority" if priority else "prepare",[identity(event),(priority or "").casefold(),key],
+        key=add("priority" if priority else "prepare",[identity(event),(priority or "").casefold(),key],
             line,start,focus.get(priority),expires,at=start)
+        if anticipation:attach(key,timing[event])
     return records
 
 
@@ -188,9 +206,35 @@ def agenda_sources(w):
     return now,status,calendars,items,commitments,priorities
 
 
-def collect(w):
+def rank_status(item,current):
+    """Body-free proposal. Rank by time pressure before novelty."""
+    kind=item["kind"]
+    safe=item.get("latest_safe_start")
+    at=safe if safe is not None else item.get("deadline") or item.get("at")
+    if at is not None and at<=current+3600:reason="time_sensitive"
+    elif item.get("interrupt") or kind=="job_reply":reason="material_change"
+    elif kind=="deadline" or safe is not None:reason="deadline"
+    elif kind=="reply":reason="routine_mail"
+    else:reason="agenda"
+    return dict(kind=kind,reason=reason,latest_safe_start=safe,unknown=item.get("unknown",[]),
+                at=at,due_day=item.get("due_day"))
+
+
+def rank_key(item,current):
+    status=rank_status(item,current)
+    order=("time_sensitive","material_change","deadline","agenda","routine_mail")
+    at=status["at"]
+    day=status["due_day"] or (datetime.fromtimestamp(at,IST).date().isoformat() if at else "")
+    return (order.index(status["reason"]),day,at if at is not None else float("inf"),
+            not item.get("first_seen",True),_ORDER.get(item["kind"],6))
+
+
+def collect(w,*,anticipation=False,shadow=None):
     now,status,calendars,items,commitments,priorities=agenda_sources(w)
-    records=detect(w,now,calendars,items,commitments,priorities)
+    args=w,now,calendars,items,commitments,priorities
+    records=detect(*args,anticipation=anticipation)
+    responses={}
+    proposed_mail={}
     try:
         _,status["employer_mail"]=w.campaign.responses(w)
     except Exception:
@@ -199,11 +243,34 @@ def collect(w):
     # responses pending even when this run cannot reach the mailbox.
     with w.db() as c:
         records.update(w.campaign.pending_alerts(c))
+        if shadow is not None or anticipation:
+            for ref,kind,case in c.execute("""SELECT s.ref,s.kind,s.case_id FROM job_responses s
+                    JOIN job_pending_alerts a ON a.ref=s.ref"""):
+                if ref not in records:continue
+                proposed_mail[ref]=dict(response_type=kind,interrupt=True,submission_ref=w.key("case",case))
+                if anticipation:records[ref].update(proposed_mail[ref])
     try:
-        updates,status["tracked_mail"]=w.continuity.replies(w)
-        records.update(updates)
+        if anticipation or shadow is not None:
+            updates,status["tracked_mail"]=w.continuity.replies(w,anticipation=anticipation,shadow=responses)
+        else:
+            updates,status["tracked_mail"]=w.continuity.replies(w)
+        for ref,update in updates.items():
+            if anticipation and ref in responses:update.update(responses[ref])
+            if not anticipation or ref not in records:records[ref]=update
     except Exception:
         status["tracked_mail"]="unavailable"
+    if shadow is not None:
+        responses.update(proposed_mail)
+        proposed=detect(*args,anticipation=True)
+        for ref,row in records.items():
+            if row["kind"] in ("reply","job_reply"):
+                proposed[ref]=dict(row,**responses.get(ref,{}))
+        current=int(now.timestamp())
+        ranked=sorted((ref for ref in proposed if responses.get(ref,{}).get("interrupt",True)),
+                      key=lambda ref:rank_key(proposed[ref],current))
+        shadow.update(responses)
+        for rank,ref in enumerate(ranked,1):
+            shadow[ref]=dict(responses.get(ref,{}),**rank_status(proposed[ref],current),rank=rank)
     return now,status,records
 
 
@@ -211,7 +278,7 @@ _ORDER={"reply":0,"job_reply":0,"conflict":1,"priority":2,"prepare":3,"deadline"
 _AGENDA=("conflict","priority","prepare","deadline","blocked")
 
 
-def store(w,now,status,records,*,as_of=None):
+def store(w,now,status,records,*,as_of=None,anticipation=False):
     stamp=int(now.timestamp())
     # Mail checks can take long enough for a meeting to start after agenda collection.
     current=int(as_of.timestamp()) if as_of else stamp
@@ -256,7 +323,7 @@ def store(w,now,status,records,*,as_of=None):
             at=item.get("at",current+36*3600)
             # Don't let tomorrow's overlaps crowd an imminent decision out of the 18-item brief.
             return not item["first_seen"],order!=0,at>current+3600,order,at
-        result.sort(key=rank)
+        result.sort(key=(lambda item:rank_key(item,current)) if anticipation else rank)
         # Only acknowledge records that fit in this brief. Overflow must compete
         # as fresh next time even if we already stored its opportunity record.
         c.executemany("DELETE FROM job_pending_alerts WHERE ref=?",
@@ -271,7 +338,8 @@ if __name__=="__main__":
     sys.path.insert(0,str(Path.home()/".hermes/jarvis-work"))
     import work
     with work.connected.screening_reads():
-        now,status,records=collect(work)
+        shadow={}
+        now,status,records=collect(work,shadow=shadow)
     if "--diagnose" in sys.argv:
         print(status,len(records))
     else:
@@ -280,6 +348,11 @@ if __name__=="__main__":
         except (OSError,ValueError,KeyError,sqlite3.Error):
             status["connections"]="unavailable"
         result=store(work,now,status,records,as_of=datetime.now(IST))
+        try:
+            with work.db() as c:
+                work.journey.rank(c,shadow,int(now.timestamp()),work.plus)
+        except (sqlite3.Error,ValueError,TypeError):
+            status["observation"]="deferred"
         folder=work.home("q")/"cron"
         try:
             work.voice.archive_checks(folder)

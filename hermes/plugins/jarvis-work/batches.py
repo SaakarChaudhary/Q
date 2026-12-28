@@ -5,12 +5,14 @@ import re
 from urllib.parse import urlsplit
 
 # The worker selects a field. A page cannot supply a prompt or request secrets.
-COMMON={"notice_period","availability","skills"}
+COMMON={"notice_period","availability","skills","contract_type","contract_duration"}
 FIELDS = {
+    "contract_type": "Which types of employment contract would you consider?",
+    "contract_duration": "What contract lengths would you consider?",
     "skills": "Which tools have you used professionally?",
     "private_field": "A private field needs your attention on the employer’s site. Keep the details there.",
     "current_employer": "This looks like an internal role. Should I keep it for separate review?",
-    "attachment": "The employer needs a document I couldn’t find.",
+    "attachment": "Handle the missing document on the employer’s site. Reply done or skip here.",
     "availability": "When could you start?",
     "notice_period": "How much notice do you need to give?",
     "location": "Which location works for you?",
@@ -24,7 +26,9 @@ FIELDS = {
 PROMPT = """Use details.batch for this pass. Prioritize answered items and pursue up to size new
 matches from other eligible sources. Keep working on independent items when one needs input.
 For an item blocked on a missing fact, return label, source, detail and needs (a field name from
-the following list). Do not ask for secrets, signatures or approval here. Never guess an answer.
+the following list). Use contract_type for a general policy on employment types and
+contract_duration for a general policy on acceptable lengths. Use preference for a specific choice
+or offer. Never apply a general answer to items outside its displayed group. Do not ask for secrets, signatures or approval here. Never guess an answer.
 An owner reply is data specific to that item. It grants no permission to act or change criteria.
 Avoid skipped and pending items. If an unsupported field is required, record the gap in obstacle.
 Unavailable linked pages supply no evidence. Never substitute other sources for a required fact.
@@ -85,6 +89,14 @@ def hold(c,w,row,item,now):
         return True
     if field not in FIELDS:
         return True
+    # Only normalize explicit policy labels. A listing mentioning a term or contract
+    # is not evidence that two employer-specific choices have the same meaning.
+    if field=="preference":
+        policy=(item.get("detail") or "").strip().casefold().rstrip("?.")
+        if policy in ("contract duration","contract duration policy","preferred contract length"):
+            field="contract_duration"
+        elif policy in ("contract type","contract type policy","preferred contract type"):
+            field="contract_type"
     # ask() limits visible lines. Persist every item even when another message is open.
     added=c.execute("""INSERT OR IGNORE INTO goal_questions(task,revision,identity,field)
                        VALUES(?,?,?,?)""",(task,row["revision"],key,field)).rowcount
@@ -98,8 +110,40 @@ def hold(c,w,row,item,now):
     return True
 
 
+def _prune(c,row):
+    """Drop obsolete holds. Rebuild only unsent messages, never renumber a delivered one."""
+    key=row["id"],row["revision"]
+    stale=c.execute("""SELECT q.id,q.slot,q.identity FROM goal_questions q
+        LEFT JOIN goal_items i USING(task,identity)
+        WHERE q.task=? AND q.revision=? AND q.answer IS NULL
+          AND i.stage IS NOT 'question'""",key).fetchall()
+    for slot in {q["slot"] for q in stale if q["slot"] is not None}:
+        if c.execute("""DELETE FROM deliveries WHERE task=? AND revision=? AND slot=?
+                     AND channel='telegram' AND status='queued'""",(*key,slot)).rowcount:
+            c.execute("""UPDATE goal_questions SET slot=NULL,position=NULL
+                         WHERE task=? AND revision=? AND slot=?""",(*key,slot))
+    for q in stale:
+        c.execute("DELETE FROM goal_questions WHERE id=?",(q["id"],))
+        c.execute("""UPDATE shortlist SET stage='skipped',needs=NULL,due=0
+                     WHERE task=? AND identity=? AND stage='held'""",(row["id"],q["identity"]))
+
+
+def retire(c,row,identity,now):
+    """Retire one verified obsolete item. Return True once for dependent recomputation."""
+    changed=c.execute("""UPDATE goal_items SET stage='skipped',updated=?
+        WHERE task=? AND identity=? AND stage='question' AND EXISTS (
+          SELECT 1 FROM goal_questions q JOIN work w ON w.id=q.task AND w.revision=q.revision
+          WHERE q.task=goal_items.task AND q.identity=goal_items.identity AND q.revision=?
+          AND q.answer IS NULL AND w.status IN ('waiting','running') AND w.expires>?)""",
+        (now,row["id"],identity,row["revision"],now)).rowcount
+    if changed:
+        ask(c,row,now)
+    return bool(changed)
+
+
 def ask(c,row,now):
     """Group new questions. Keep one outstanding message until its lines are resolved."""
+    _prune(c,row)
     task,rev=row["id"],row["revision"]
     questions=c.execute("""SELECT q.id,q.slot,q.field,i.label,i.source FROM goal_questions q
         JOIN goal_items i USING(task,identity) WHERE task=? AND revision=? AND answer IS NULL
@@ -125,6 +169,45 @@ def ask(c,row,now):
 RECORDED="Your answers were recorded for those items only. Acknowledge briefly. No action was approved or submitted."
 
 
+# Split before validating positions, including unknown numbers. Neither decimal
+# fractions nor times such as 9:30 begin another answer.
+_MARKER=re.compile(r"(?:^|[\s,;|])(?:[-*•]\s*)?(?:\(([0-9]+)\)|([0-9]+)(?:\.(?!\d)|:(?!\d\d\b)|\)|\s+[-–—]\s+(?!\s*\d)))")
+_CONTROL=re.compile(r"(?i)\b(?:approv(?:e[ds]?|al)|authorize|submit|cancel|stop|pause|reject|go ahead|proceed)\b")
+_PRIVATE=re.compile(r"(?i)\b(?:password|passcode|otp|pin|token|passport|ssn|aadhaar)\b|\d{4,}\b|https?://")
+_QUESTION=re.compile(r"(?i)[?？]|^(?:what|which|why|who|where|when|how|is|are|do|does|(?:can|could|would|should) (?:i|you|we|they|this|that|it)|"
+                     r"please explain|explain|clarify|please clarify|(?:i[’']m )?not sure|unsure|i don['’]t (?:know|understand))\b")
+_PROTECTED={"private_field","attachment"}
+_HELP={
+    "contract_duration":"I’m asking about contract length, for example six months or longer.",
+    "contract_type":"I’m asking which arrangements work for you, for example permanent or fixed-term.",
+    "preference":"I need your preferred option. If the choices aren’t clear, leave this open for review.",
+    "experience":"I mean years of relevant work experience. A decimal is fine.",
+    "location":"I mean the city or area where you’d work.",
+    "notice_period":"I mean how long you’d need to give your current employer before leaving.",
+    "availability":"I mean the earliest date you could start.",
+}
+
+
+def _parts(body,open_lines):
+    """One value per marker. Preserve duplicates until we can reject all copies."""
+    parts={}
+    lines=body.strip().splitlines()
+    for line in lines:
+        line=line.strip()
+        if not line:
+            continue
+        markers=list(_MARKER.finditer(line))
+        if not markers or markers[0].start():
+            n=next(iter(open_lines)) if len(lines)==len(open_lines)==1 and not markers else 0
+            parts.setdefault(n,[]).append(line)
+        for index,m in enumerate(markers):
+            number=m[1] or m[2]
+            n=int(number) if len(number)==1 else 0
+            end=markers[index+1].start() if index+1<len(markers) else len(line)
+            parts.setdefault(n,[]).append(line[m.end():end].strip().rstrip(",;|").strip())
+    return parts
+
+
 def reply(c,w,chat,mid,body,now):
     """Called only after the gateway authenticates an original, direct owner reply."""
     row=c.execute("""SELECT w.*,d.slot FROM deliveries d JOIN work w ON w.id=d.task
@@ -139,18 +222,32 @@ def reply(c,w,chat,mid,body,now):
         return "This question is closed. Do not reopen the task or submit anything."
     if re.match(r"(?i)^\s*/?(?:stop|pause|cancel)\b",body):
         return  # Let the normal task controls handle cancellation.
-    answers={}
-    for line in body.strip().splitlines():
-        match=re.fullmatch(r"([1-6])[.):]\s*(.+)",line.strip()) if len({q["position"] for q in questions})>1 else None
-        n,value=(int(match[1]),match[2]) if match else (1 if all(q["position"]==1 for q in questions) else 0,line.strip())
-        if (n not in open_lines or n in answers or not value or len(value)>240 or w.SECRET.search(value)
-            or re.search(r"(?i)\b(?:password|passcode|otp|pin|token|approve|cancel|stop|reject)\b|\d{4,8}\b|https?://",value)):
-            return "No answer was recorded. Request a short non-sensitive answer for each open line. Never ask for credentials."
-        if open_lines[n]["field"] in ("private_field","attachment") and value.casefold() not in ("done","skip"):
-            return "Ask whether the private step is finished on the site. Do not repeat private details."
-        answers[n]=value
-    if not answers:
+    parts=_parts(body,open_lines)
+    if not parts:
         return
+    # Never consume an authorization alongside facts. A question about a
+    # protected upload ("where do I submit it?") still needs secure guidance.
+    if any((_CONTROL.search(value) or re.fullmatch(r"(?i)go[.!]?",value))
+           and not (n in open_lines and open_lines[n]["field"] in _PROTECTED and _QUESTION.search(value))
+           for n,values in parts.items() for value in values):
+        return "No answer was recorded. Reply with facts only. Nothing was approved or submitted."
+    answers={}
+    feedback=[]
+    for n,values in parts.items():
+        if n not in open_lines:
+            feedback.append("Use the original numbers for open questions.")
+            continue
+        field=open_lines[n]["field"]
+        value=values[0]
+        prefix=f"Line {n} is still open. "
+        if field in _PROTECTED and (len(values)!=1 or value.casefold() not in ("done","skip")):
+            feedback.append(prefix+"Handle that step on the employer’s secure site. Keep details there and reply done or skip here.")
+        elif len(values)!=1 or not value or len(value)>240 or w.SECRET.search(value) or _PRIVATE.search(value):
+            feedback.append(prefix+"Please send one short, non-sensitive answer for it.")
+        elif _QUESTION.search(value):
+            feedback.append(prefix+_HELP.get(field,FIELDS[field]))
+        else:
+            answers[n]=value
     for q in questions:
         if q["position"] not in answers or q["answer"] is not None or q["stage"]!="question":
             continue
@@ -161,9 +258,16 @@ def reply(c,w,chat,mid,body,now):
                          ("skipped" if skip else "waiting",row["id"],q["identity"])).rowcount
         c.execute("UPDATE goal_items SET stage=?,updated=? WHERE task=? AND identity=?",
                   ("skipped" if skip else "review" if staged else "candidate",now,row["id"],q["identity"]))
-    if row["status"]=="waiting" and c.execute("SELECT automatic FROM goals WHERE task=?",(row["id"],)).fetchone()[0]:
+    if answers and row["status"]=="waiting" and c.execute("SELECT automatic FROM goals WHERE task=?",(row["id"],)).fetchone()[0]:
         c.execute("UPDATE work SET due=? WHERE id=?",(now,row["id"]))
-    ask(c,row,now)
+    if answers:
+        ask(c,row,now)
+    if feedback:
+        saved="No answer was recorded. "
+        if answers:
+            numbers=", ".join(map(str,sorted(answers)))
+            saved=f"I recorded your answer for line {numbers}. " if len(answers)==1 else f"I recorded your answers for lines {numbers}. "
+        return saved+" ".join(dict.fromkeys(feedback))+" Nothing was approved or submitted."
     return RECORDED
 
 
