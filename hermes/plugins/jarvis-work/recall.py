@@ -847,6 +847,10 @@ def context(w,chat,anchor,text,view):
         items=retrieve(w,chat,anchor,text,view.get('reply'))
     if not items:return ''
     instruction=_INSTRUCTION
+    if view.get('uncertainty'):
+        instruction+=" Scenario calculations and provisional attendance remain conditional. Earlier answers cannot confirm a commitment. Respect withdrawals and keep confirmed and possible headcounts separate."
+        if not view.get('reply'):
+            items=[x for x in items if x.get('source') not in ('previous Telegram reply','past answer')]
     if _OWNERSHIP.fullmatch(text) or any(item['source']=='disputed notice' for item in items):
         instruction+=" The owner disputes the attribution in the earlier notice. Do not guess the person's identity."
     return '\n'+instruction+'\n'+json.dumps(items,ensure_ascii=False)
@@ -952,6 +956,7 @@ def deadline_hints(w,chat,anchor,first,last):
         if _REVISION.search(line) or re.search(r"(?i)\b(updated|completed|confirmed|resolved)\b",line):
             seen.add(key)
             continue
+        if w.conversation.certainty(_DATE.sub(' ',line)) in ('tentative','hypothetical'):continue
         if key in seen or not re.search(r"(?i)\b(deadline|needs?|due|submit\w*|expire\w*|required|must)\b",line):continue
         if re.search(r"(?i)\b(if|whether|unless|or|might|not|possibly|would|maybe|could)\b",line):continue
         dates=list(_DATE.finditer(line))

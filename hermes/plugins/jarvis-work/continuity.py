@@ -475,7 +475,11 @@ def replies(w,*,anticipation=False,shadow=None):
 
 
 SMALL_NUMBERS="zero one two three four five six seven eight nine ten eleven twelve".split()
-REMIND=re.compile(r"(?i)(?:please )?remind me in (\d{1,4}|[a-z]+|half an|a couple of) (mins?|minutes?|hrs?|hours?|days?) (?:to |about )(.{1,280})")
+_SALUTE=r"(?:(?:hey|hi|yo)[, ]+)?(?:q[, ]+)?(?:please )?(?:(?:can|could|would) you )?"
+_REMINDER_PREFIX=_SALUTE+r"(?:(?:also|and)[, ]+)?(?:please )?(?:remind me|set (?:me )?a reminder) "
+_DELAY=r"(?:in|after) (\d{1,4}|[a-z]+|half an|a couple of) *(mins?|minutes?|hrs?|hours?|days?)"
+REMIND=re.compile(_REMINDER_PREFIX+r"(?:"+_DELAY+r"(?: (?:to|about) (.{1,280}))?|"
+                  r"(?:to|about) (.{1,280}?) "+_DELAY+r")[.!?]?",re.I)
 STATUS=re.compile(r"(?i)(?:what(?:'s| is) (?:still )?(?:running|pending)|what are you (?:working on|tracking)|(?:show |list )?(?:my |all )?(?:active |open |pending )?(?:tasks|goals)|task status)[?.! ]*")
 
 
@@ -495,20 +499,48 @@ def _label(w,value):
     return re.sub(r"[\[\]*_~<>|"+chr(96)+r"]","",s)[:90].strip() or "Private item"
 
 
+_ITEMS=r"(?:routines|reminders|watches|monitors)"
+_FILTER=r"(?:(?:active|open|pending|scheduled|upcoming|current|one[- ]off|recurring) )?"
+_SHOW=r"(?:(?:show(?: me)?|list|tell me|give me) )?(?:all )?(?:my |the )?"
 ACTIVITY=re.compile(
-    r"(?:(?P<current>(?:what are you (?:working on|doing|tracking)|what(?:['’]?s| is) (?:still )?(?:open|running|in progress)|"
-    r"(?:show(?: me)?|list) (?:my )?(?:active|open|ongoing) (?:goals|work))(?: right now| now)?)|"
-    r"(?:(?:show(?: me)?|list) (?:my )?(?:active |scheduled )?(?P<show>routines|reminders)|"
-    r"what (?P<active>routines|reminders) are active|"
-    r"how many (?:active |scheduled )?(?P<count>routines|reminders) do i have))[?.! ]*",re.I)
+    _SALUTE+r"(?:"
+    r"(?P<current>(?:what(?: all)? (?:are you|are we|am i) (?:currently |still )?"
+    r"(?:working on|doing|tracking|watching|monitoring|keeping (?:an eye|tabs) on)(?: for me)?|"
+    r"what(?:['’]?s| is) (?:still |currently )?(?:open|running|in progress|being (?:tracked|watched|monitored))|"
+    r"(?:show(?: me)?|list) (?:my )?(?:active|open|ongoing) (?:goals|work|tasks)))|"
+    r"(?:what(?:['’]?s| are) |do (?:i|we|you) have (?:any )?|are there (?:any )?|any |"+_SHOW+r")"
+    r"(?:my )?"+_FILTER+r"(?P<show>"+_ITEMS+r")(?: (?:left|scheduled|pending|set|active|running|coming up|for me))?|"
+    r"(?:what(?: all)?|which) "+_FILTER+r"(?P<active>"+_ITEMS+r") (?:are (?:still )?(?:active|scheduled|running|pending|set)|"
+    r"do (?:i|we|you) have(?: (?:left|scheduled|pending|set|active|for me|coming up|set up))?|have (?:i|you) (?:set|scheduled)(?: for me)?)|"
+    r"how many "+_FILTER+r"(?P<count>"+_ITEMS+r") do i have|"
+    r"(?:(?P<tracking>are you (?:still |currently )?(?:tracking|monitoring|watching)) |is |"
+    r"(?:what(?:['’]?s| is) (?:the )?)?status of )(?:my |the )?"
+    r"(?P<name>[\w+-]+(?:[. ][\w+-]+){0,6}?)(?(tracking)(?: watch| monitor)?| (?:watch|monitor)(?: still)?(?: active| running| scheduled)?)"
+    r")(?: right now| now| currently| at the moment| please)?[?.! ]*",re.I)
+
+
+def _local_time(stamp):
+    if not stamp:return ""
+    try:
+        if isinstance(stamp,str):stamp=_instant(stamp).timestamp()
+        local=datetime.fromtimestamp(stamp,ZONE)
+        return local.strftime("%d %b at ")+local.strftime("%I:%M %p IST").lstrip("0")
+    except (ValueError,TypeError,OverflowError,OSError):
+        return ""
 
 
 def work_reply(w,chat,text):
     """Answer bounded owner questions from the two schedulers without invoking a model."""
-    query=ACTIVITY.fullmatch((text or "").strip())
+    request=re.sub(r"(?i)^and\s+","",(text or "").strip())
+    if re.fullmatch(r"(?i)what (?:am i (?:still )?being reminded about|are you (?:still )?reminding me (?:of|about))[?!. ]*",request):
+        request="show my reminders"
+    query=ACTIVITY.fullmatch(request)
     if not query or not chat or chat!=w.owner():return
+    if query["name"] and re.search(r"(?i)\b(?:and|or|then|also|cancel|stop|send|pause|delete|change)\b",query["name"]):return
     routines=[]
     reminders=[]
+    watches=[]
+    scheduled=[]
     running=[]
     tracked=[]
     attention=[]
@@ -517,7 +549,7 @@ def work_reply(w,chat,text):
     with w.db(readonly=True) as c:
         # The coordinator assigns timed retries even when a goal is one-off.
         # Only a declared interval or a separate scheduler makes it recurring.
-        for row in c.execute("""SELECT w.id,w.title,w.kind,w.status,w.cadence,g.automatic,
+        for row in c.execute("""SELECT w.id,w.title,w.kind,w.status,w.due,w.cadence,g.automatic,
                     p.reason,EXISTS(SELECT 1 FROM approvals a WHERE a.task=w.id AND a.revision=w.revision
                         AND a.state='pending' AND a.expires>?) AS approval
                 FROM work w LEFT JOIN goals g ON g.task=w.id
@@ -527,22 +559,34 @@ def work_reply(w,chat,text):
                 AND w.status IN ('running','waiting','blocked')
                 AND (w.expires IS NULL OR w.expires>?) ORDER BY w.changed DESC,w.rowid DESC""",(now,chat,now)):
             label=_label(w,row["title"])
-            if row["status"]!="blocked":
-                if row["kind"]=="reminder":reminders.append(label)
-                elif row["cadence"] and not row["automatic"]:routines.append(label)
-            if not query["current"]:continue
+            when=_local_time(row["due"])
+            recurring=row["cadence"] and not row["automatic"]
             if row["status"]=="blocked":
                 what={"login":"please sign in through Connect Q","challenge":"please finish verification in Connect Q"}.get(row["reason"],"needs review")
-                attention.append(f"{label} · {what}.")
+                state="Blocked · "+what
+            elif row["approval"]:state="waiting for your approval"
+            elif row["status"]=="running":state="Checking now" if row["kind"]=="watch" else "Running"
+            elif when:state=("Scheduled · next check " if row["kind"]=="watch" else "Scheduled · ")+when
+            else:state="Waiting"
+            entry=f"{label} · {state}"
+            if row["kind"]=="watch" and not row["automatic"]:
+                if not query["name"] or re.search(r"(?<!\w)"+re.escape(query["name"])+r"(?!\w)",label,re.I):
+                    watches.append(entry)
+            if row["status"]!="blocked":
+                if row["kind"]=="reminder":reminders.append(entry)
+                elif recurring:routines.append(entry)
+            if not query["current"]:continue
+            if row["status"]=="blocked":attention.append(entry)
             elif row["automatic"] is not None:
                 if len(tracked)<3:
                     progress=w.conversation.task_status(c,chat,row["id"])
-                    tracked.append(f"{label} · {progress}")
-                else:tracked.append(label)
-            elif row["approval"]:
-                attention.append(f"{label} is waiting for your approval.")
-            elif row["status"]=="running":running.append(label)
-            elif row["kind"]!="reminder" and not row["cadence"]:other.append(label)
+                    entry+=f" · {progress}"
+                tracked.append(entry)
+            elif row["approval"]:attention.append(entry)
+            elif row["status"]=="running":running.append(entry)
+            elif recurring or row["kind"]=="watch":scheduled.append(entry)
+            elif row["kind"]!="reminder":other.append(label)
+        if query["name"] and not watches:return
         if c.execute("SELECT 1 FROM job_profiles WHERE active=1 AND json_extract(settings,'$.daily')=1").fetchone():
             routines.append("Daily job search")
     unavailable=False
@@ -562,23 +606,28 @@ def work_reply(w,chat,text):
                 label+=" (delivery issue)"
             elif job.get("last_status") in ("failed","error"):label+=" (last run failed)"
             bucket=reminders if job["schedule"]["kind"]=="once" else routines
-            bucket.append(label)
+            when=_local_time(job.get("next_run_at"))
+            bucket.append(label+(" · "+when if when else ""))
     except (OSError,ValueError,KeyError,TypeError,AttributeError):
         unavailable=True
     what=(query["count"] or query["show"] or query["active"] or "routines").lower()
-    items=reminders if what=="reminders" else routines
-    noun=what[:-1] if len(items)==1 else what
+    if query["name"] or what in ("watches","monitors"):
+        items=watches
+        what="watches"
+        unavailable=False
+    else:items=reminders if what=="reminders" else routines
+    noun=("watch" if what=="watches" else what[:-1]) if len(items)==1 else what
     count=f"{len(items)} {noun}"
     if unavailable:count="I couldn’t check all schedules. I can see "+count
     if query["current"]:
         lines=[]
         if running:lines.append("I’m working on "+", ".join(running[:3])+".")
         # Show at least one entry from each queue before filling remaining space.
-        queues=(tracked,attention,other)
+        queues=(tracked,attention,scheduled,other)
         shown=0
-        for i in range(3):
+        for i in range(len(queues)):
             for group in queues:
-                if i>=len(group) or shown>=3:continue
+                if i>=len(group) or shown>=len(queues):continue
                 lines.append("Still open · "+group[i]+"." if group is other else group[i])
                 shown+=1
         remaining=sum(map(len,queues))-shown+max(0,len(running)-3)
@@ -869,7 +918,7 @@ def range_reply(w,chat,query,now,related=None):
         if scope in ('all','reminders'):
             for due,title in c.execute("""SELECT due,title FROM work WHERE origin='q' AND chat=? AND kind='reminder'
                     AND status='waiting' AND due>=? AND due<? ORDER BY due LIMIT 32""",(chat,left,right)):
-                lines.append((due,'Reminder · '+_label(w,title)))
+                lines.append((due,'Reminder · '+datetime.fromtimestamp(due,ZONE).strftime('%I:%M %p IST').lstrip('0')+' · '+_label(w,title)))
     if scope!='reminders':
         data=_snapshot(cache,now)
         if not data:return
@@ -963,17 +1012,36 @@ def agenda_reply(w,chat,text,*,related=None):
 def clock_reply(text):
     """Only unambiguous local clock reads. Leave other places and mixed requests alone."""
     if not isinstance(text,str):return
-    query=" ".join(text.casefold().replace("’","'").split()).rstrip("?.! ")
-    if re.fullmatch(r"(?:what time is it|what(?:'s| is) the time|tell me the time|current time|time now)(?: (?:now|in india|in mumbai|in ist|ist))?",query):
+    query=" ".join(text.casefold().split()).rstrip("?.! ")
+    query=re.sub("^"+_SALUTE,"",query)
+    query=re.sub(r" (?:please|in india|in mumbai|in ist|ist)$","",query)
+    query=re.sub(r"\s*['’‘ʼ`´]\s*s\b","s",query)
+    if re.fullmatch(r"(?:what time is it|what(?:s| is) the time|tell me the time|current time|time now)(?: now)?",query):
         return datetime.fromtimestamp(time.time(),ZONE).strftime("It’s %I:%M %p IST.").replace("It’s 0","It’s ")
-    if re.fullmatch(r"what(?:'s| is) (?:the date(?: today)?|today's date)|what (?:day|date) is (?:it|today)",query):
-        return datetime.fromtimestamp(time.time(),ZONE).strftime("It’s %A, %d %B %Y in India.")
+    days={"day before yesterday":-2,"yesterday":-1,"today":0,"tomorrow":1,"day after tomorrow":2}
+    day=r"(?P<day>"+"|".join(days)+r")"
+    topic=r"(?:day(?: of the week)?|date|day and date|date and day)"
+    for pattern in (
+        r"(?:what(?:s| is| will be| was)|tell me) (?:the )?"+day+r"s? "+topic,
+        r"(?:what(?:s| is| will be| was)|tell me) (?:the )?"+topic+r" (?:for |on )?(?:the )?"+day,
+        r"(?:what(?:s| is)|tell me) (?:the )?"+topic,
+        r"(?:what|which) "+topic+r" (?:is|was|will) (?:it be |it |be )?(?:the )?"+day+r"(?: be)?",
+        r"(?:the )?"+day+r"s? "+topic,
+        r"what "+topic+r" is it",
+    ):
+        match=re.fullmatch(pattern,query)
+        if match:
+            relative=match.groupdict().get("day") or "today"
+            local=datetime.fromtimestamp(time.time(),ZONE)+timedelta(days=days[relative])
+            lead={"today":"It’s","yesterday":"Yesterday was","day before yesterday":"The day before yesterday was",
+                  "tomorrow":"Tomorrow is","day after tomorrow":"The day after tomorrow is"}[relative]
+            return lead+local.strftime(" %A, %d %B %Y in India.")
 
 
 def dated_reminder(w,text,received,now):
     """Only explicit local clock times, leaving ambiguous or compound requests to Q."""
     clock=r"(today|tomorrow) at (0?[1-9]|1[0-2])(?::([0-5]\d))?\s*([ap]m)(?: ist)?"
-    prefix=r"(?:please )?remind me "
+    prefix=_REMINDER_PREFIX
     when=re.fullmatch(prefix+clock+r" (?:to|about) (.{1,280})",text.strip(),re.I)
     if when:
         day,hour,minute,period,body=when.groups()
@@ -993,7 +1061,12 @@ def dated_reminder(w,text,received,now):
 def reminder_spec(w,text,received,now):
     match=REMIND.fullmatch(text)
     if not match:return
-    count,unit,body=match.groups()
+    count,unit,body,first,n2,u2=match.groups()
+    if first:
+        if re.search(r"(?i)\b(?:today|tomorrow|at \d)",first):return
+        count,unit,body=n2,u2,first
+    if body is None:body="Reminder"
+    if not body.strip() or re.search(r"(?i)\b(?:in|after) \d+ *(?:mins?|minutes?|hrs?|hours?|days?)\b",body):return
     if w.SECRET.search(body) or re.search(r"(?i)\b(every|daily|weekly|monthly|recurring|password|otp|pin)\b|https?://",body):return None
     n=int(count) if count.isdecimal() else SMALL_NUMBERS.index(count.lower()) if count.lower() in SMALL_NUMBERS else 0
     unit=unit.lower()

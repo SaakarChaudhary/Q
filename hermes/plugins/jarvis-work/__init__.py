@@ -21,6 +21,11 @@ def module(path):
 
 work=module(BASE/"jarvis-work/work.py")
 adaptive=work.adaptive
+turn_guard=work.component("turn_guard")
+audience=work.component("audience")
+quick_math=work.component("quick_math")
+_audience_hints={}
+
 selection=work.component("tool_selection") if (BASE/"jarvis-work/tool_selection.py").is_file() else None
 memory=work.component("recall")
 phone=work.component("phone")
@@ -108,7 +113,7 @@ def approval_description(tool,args):
     if tool in ("browser_type","browser_click","browser_press","computer_use","browser_exec"):
         return {"browser_type":"enter text on a web page","browser_click":"click a control on a web page",
                 "browser_press":"press a key in the browser","computer_use":"interact with the desktop",
-                "browser_exec":"run a script in the browser"}[tool]
+                "browser_exec":"run a browser script to interact with the current page (it could read or change page data)"}[tool]
     return "use "+re.sub(r"[_-]+"," ",tool.removeprefix("mcp__"))[:120]
 
 
@@ -148,10 +153,16 @@ def install_text_approvals(gateway,src):
             # Let the native sender fall back to its full plain-text display.
             from gateway.platforms.base import SendResult
             return SendResult(success=False,error="Use full text approval")
-        return await adapter._send_prompt(
+        sent_card=await adapter._send_prompt(
             "send_exec_approval",prompt.chat_id,prompt.metadata,lambda:(text,None,None),
             parse_mode="HTML",thread_id=adapter._metadata_thread_id(prompt.metadata),
             reply_to_mode=adapter._reply_to_mode)
+        if 'deny' in prompt.choices and 'once' in prompt.choices:
+            description=prompt.description if prompt.description and prompt.description.startswith("Can I ") else ""
+            why=("The requested step was: "+description if description else
+                 "That step needed permission to run a command. I won’t run it.")
+            turn_guard.card(prompt,sent_card,owner,why)
+        return sent_card
 
     adapter._send_exec_approval_prompt=plain
     adapter._q_plain_exec=True
@@ -370,6 +381,7 @@ def install_dialogue(gateway,src):
 
 
 def observe_delivery(adapter,chat,reply_to,receipt,content):
+    turn_guard.settle(chat,reply_to)
     timing=adapter._q_reply_clocks.pop(str(reply_to),None)
     if timing:
         start,stamp,route=timing
@@ -504,7 +516,7 @@ async def resolve_parts(event,parts):
             due,body=reminder
             plans.append(reminder)
             when=work.continuity.datetime.fromtimestamp(due,work.continuity.ZONE).strftime("%d %b at %H:%M")
-            answers.append("I’ll remind you on "+when+" to "+body.rstrip(".")+".")
+            answers.append("I’ll remind you on "+when+("." if body=="Reminder" else " to "+body.rstrip(".")+"."))
             continue
         answer=work.continuity.clock_reply(part) or agenda(chat,mid,part)
         if not answer and memory.can_answer(work,part):
@@ -724,6 +736,8 @@ async def _dispatch_turn(event,gateway,**kwargs):
             if not callable(getattr(adapter,"send",None)):return failed_delivery()
             visible=work.voice.render(decision["text"],verbatim=bool(decision.get("plans") or decision.get("verbatim")))
             if not visible:return {"action":"skip","reason":"Silent update"}
+            if not decision.get("plans") and not decision.get("verbatim") and turn_guard.pending(chat,mid):
+                visible+="\nAn earlier schedule change is still processing. This list may change."
             result=await asyncio.wait_for(adapter.send(chat,visible,reply_to=mid),timeout=8)
             if getattr(result,"success",None) is False:
                 return failed_delivery()
@@ -997,6 +1011,13 @@ def incoming(event,gateway,**kwargs):
         except ValueError as exc:answer=str(exc)
         return dict(_quick='status',text=answer)
     if plain and not getattr(raw,'quote',None) and origin=='q' and 0<len(event.text or '')<=4000:
+        if not event.reply_to_message_id or reply:
+            denied=turn_guard.refuse(owner,reply,event.text)
+            if denied:return dict(_quick="status",text=denied,route="declined")
+        turn_guard.remember(owner,event.message_id,event.text,reply)
+        _audience_hints[owner,str(event.message_id)]=audience.begin(owner,event.message_id,event.text,
+            getattr(event,'reply_to_text','') if reply else '')
+        if len(_audience_hints)>256:_audience_hints.pop(next(iter(_audience_hints)))
         work.plus.remember(owner,event.message_id,event.text)
         work.component("computer").request(owner,event.message_id,event.text)
         if not event.reply_to_message_id and work.initiative.ATTENTION.fullmatch(event.text):
@@ -1083,6 +1104,8 @@ def incoming(event,gateway,**kwargs):
             return {"_quick":"status","text":"Yo! What’s up?" if event.text.strip().lower().startswith("yo") else "Hey! How’s it going?"}
         try:
             answer=work.continuity.clock_reply(event.text) or work.continuity.work_reply(work,owner,event.text)
+            if not answer and origin=="q" and not getattr(raw,"quote",None) and not work.SECRET.search(event.text or ""):
+                answer=quick_math.answer(event.text or "")
             request=agenda_request(event.text) if not answer else None
             if request and kwargs.get("_timing") and not getattr(raw,"quote",None):
                 query,force=request
@@ -1302,6 +1325,11 @@ def incoming(event,gateway,**kwargs):
                     and not getattr(raw,"quote",None) and not work.continuity.REMIND.fullmatch(event.text.strip())):
                 try:event._q_project_lookup=True
                 except AttributeError:pass
+            # A short memory answer cannot adjudicate a tentative or retracted plan.
+            # Independent reminder commands still need the normal atomic write path.
+            if route and not parts and (audience.guide(owner,event.message_id) or
+                    work.conversation.uncertainty(c,owner,event.message_id,event.text,route["reply"])):
+                return
             if (route and not getattr(raw,"quote",None) and memory.recap_question(work,event.text)
                     and (not route["reply"] or work.conversation.binding(c,owner,route["reply"]) is None)):
                 try:event._q_recap=True
@@ -1404,6 +1432,8 @@ def handle(a,**kwargs):
     try:
         origin,chat,anchor=identity()
         action=a["action"]
+        if origin=="q" and audience.blocked(chat,anchor,a):
+            return json.dumps({"error":audience.BLOCK})
         if action=="start_goal":
             action="create"
             a=dict(a,action=action)
@@ -1648,7 +1678,12 @@ def before_turn(**kwargs):
         result["context"]=result.get("context","")+" For this request run commands only with q_vm(action=run,command=...). The host shell is a different machine. Never substitute it or use q_computer for VM checks."
     if not result or origin!="q":
         return result
-    result["context"]+=(" Text naturally. Use contractions and short sentences instead of em dashes. "
+    guide=_audience_hints.get((chat,str(anchor)))
+    if guide is None:guide=audience.begin(chat,anchor,message)
+    result["context"]+=guide
+    result["context"]+=(" Treat hypothetical events as examples, never calendar commitments. Preserve tentative wording and give both cases until confirmed. "
+        "Use current records for reminders. Omit historical reminders unless specifically requested. "
+        "Text naturally. Use contractions and short sentences instead of em dashes. "
         "Skip stock praise and repeated progress messages. The gateway handles acknowledgements. "
         "Keep exact quotes, code and approvals intact.")
     if re.search(r"(?i)https://|\b(website|portal|account|login|log in|sign in|vault|dashboard|workspace|browser|spreadsheet|calculate|compute)\b",message):
@@ -1711,7 +1746,7 @@ def before_turn(**kwargs):
             +json.dumps(follow,ensure_ascii=False))
     if re.search(r"(?i)\b(code|run|build|python|script|file|csv|pdf|chart|plot|excel|convert|compute|analy[sz]e|workspace|computer|spreadsheet|xlsx|zip|graphics?)\b",message):
         result["context"]+=(" Use q_computer for isolated computation and custom files. Fetch public data separately, "
-            "verify artifacts by reopening them. Use q_computer action deliver with a relative path for each requested file. Never output MEDIA:/work/. Queued means pending delivery.")
+            "verify artifacts by reopening them. Use q_computer action deliver with a relative path for each requested file. Never output MEDIA:/work/. Give useful results without queue updates. Only a verified Telegram receipt confirms acceptance. Never retry uncertain delivery.")
     if re.search(r"(?i)\b(?:spaces?|mini ?apps?|web ?apps?|interactive|dashboard|calculator|tracker|build|games?|widgets?|polls?)\b",message):
         result["context"]+=" "+work.component("space_design").BRIEF
         result["context"]+=(" Build a working Space. Use q_spaces design, then test the main workflow with synthetic inputs in flow. Verify persistence after reopen before publishing. Never claim live integrations from sample data or call layout checks functional tests. "
@@ -1755,13 +1790,13 @@ def before_turn(**kwargs):
                 quote=entry.get("t","") if isinstance(entry,dict) else ""
                 if isinstance(quote,str) and quote and not work.SECRET.search(quote):
                     edit=adaptive.selected_edit(kwargs.get("session_id"),kwargs.get("turn_id"),message,quote)
-                    if edit:return {"context":edit}
+                    if edit:return {"context":edit+guide}
                     if quote not in message:view["quoted_reference_only"]=quote[:1600]
             isolated=not (view["focus"] or view["reply"] or view["reply_state"]) and adaptive.short_lookup(message)
             if isolated:
                 view["work"]=[]
                 view["priorities"]=[]
-            if view["reply"] or view["work"] or view["preferences"] or view["priorities"]:
+            if view.get("uncertainty") or view.get("open_decisions") or view["reply"] or view["work"] or view["preferences"] or view["priorities"]:
                 result["context"]+="\n"+work.conversation.GUIDANCE+"\n"+json.dumps(view,ensure_ascii=False)
             if not isolated:
                 result["context"]+="\n"+work.execution.COMMITMENT
@@ -1856,13 +1891,15 @@ def reply_voice(*,response_text,platform="",**kwargs):
         origin,chat,anchor=identity()
     except (ValueError,OSError,ImportError,sqlite3.Error):
         return
-    if origin!="q" or (chat,anchor) in _literal_turns:return
+    if origin!="q":return
+    safe=audience.render(chat,anchor,response_text)
+    if safe!=response_text:return safe
+    if (chat,anchor) in _literal_turns:return
     if isinstance(response_text,str) and "MEDIA:" in response_text:
-        answer=work.component("computer").recover(work,identity,response_text)
-        if answer:
-            if answer=="The file is queued for delivery here.":wake_events()
-            return answer
-    clean=work.voice.render(response_text)
+        answer=work.component("computer").recover(work,identity,response_text,wake=wake_events)
+        if answer:return answer
+    clean=work.voice.render(turn_guard.revised(chat,anchor,response_text))
+    clean=work.component("computer").file_reply(work,lambda:(origin,chat,anchor),clean)
     if clean!=response_text:return clean
 
 
@@ -1939,7 +1976,7 @@ def register(ctx):
     ctx.register_tool("q_vm","jarvis-work",computer.VM_SCHEMA,
                       lambda args,**kwargs:computer.vm(work,identity,args))
     ctx.register_tool("q_computer","jarvis-work",computer.SCHEMA,
-                      lambda args,**kwargs:computer.handle(work,identity,args))
+                      lambda args,**kwargs:computer.handle(work,identity,args,wake=wake_events))
     ctx.register_tool("jarvis_work","jarvis-work",{
         "name":"jarvis_work",
         "description":("Private Telegram work. Use edit_reminder with id, revision and at or title for a correction; stop with id and revision for cancellation. pause/resume_watch apply to watches. Read back get after changes. For ongoing public event reminders supply effect=reminder, objective, trigger, timezone, source_url, until_stopped=true and minutes. Supply windows for timed intervals. Echo show_exactly with approval if returned. For one-off reminders call set_reminders once with all reminders (title, at ISO with offset). These also appear in Spaces. start_goal creates a durable outcome across turns with title, instructions and criteria. goal_status with id checks actual progress, evidence and next step. Native research, monitoring, reporting, scheduling and outreach use the same goal flow. job_renew reissues an expired job profile for fresh approval only. overview for current status, receipts, decisions and progress across tasks. timeline with id for an event history. Use source for a public vacancy URL when staging an application. google_accounts checks all live Google Super identities directly without browsing mail. agenda brings together open decisions, due tasks and pending approvals. job_access with url and account checks an exact Workday employer against prior candidate notices and Vault before registration. It never logs in or resets a password. job_discover with terms (roles, locations) and optional public board url ranks recent employer listings. Verify pay and eligibility independently. job_status distinguishes uploaded_cv and vault_cv. Only use resume=vault for an owner-selected active Vault PDF. Never substitute a chat upload for a Vault request. public_page with url reads public form fields and HTTP status without signing in. job_profile with task binds an open displayed shortlist only. job_profile previews saved settings (account,name,resume uploaded, vault or HTTPS link,phone,linkedin,message,roles,locations,min_lpa,max_lpa,required literal terms,exclude,skills,work_mode,instructions for review criteria,domains,target,daily,start_now,published,forms,register,verification_senders,discover_employers,signup_email). Echo show_exactly. job_start takes target from a direct apply request only. job_pause revokes saved runs. job_answers lists blockers. For browser work use create with links [{kind:site,id:exact approved HTTPS URL}]. Site verification pauses and resumes on reconnection. site_read automatically uses a matching Q Vault login without a separate approval before reading. Use the exact hostname, never pass credentials. web_form needs url/post/verify_url/expected plus fields as JSON text, never credentials. create supports criteria, format, expected_rows and ordered steps (subset of allow_proposals), one approval per write. outcome with task reads evidence. deliverable with file creates and reopens xlsx/pptx/pdf/docx. lesson/priority value with family, optional expires, lessons/priorities/remove_lesson/remove_priority. opportunities and screening_status (last collection, coverage and schedule). report resolves a quoted result or recent reports. For numerical goals create with target, unit, metric (applications requires employer receipt, research requires sources, sent requires verified sent items), and optional expires in IST. Edit target by id and revision. Never mark progress from prose. create: title, stable source_id, instructions, optional family, at ISO with offset. Bounded watches require minutes, stop and expires ISO. For ongoing read-only checks use minutes and until_stopped=true. Use mode change for alerts or each for scheduled reports. No external action by workers. list/get. edit/stop require id & revision. export CSV with headers and rows. Q only: group by group_name, stage a send with exact chat_id, group_name and message on explicit owner request. receipt with chat_id + operation_id. share a recurring public watch using id, revision, group_name, chat_id and scope, echo show_exactly for approval. unshare by id & revision. create supports allow_proposals for explicitly requested drafts of sensitive actions. Never grants authority. A task without a fixed cadence can choose wake times. Provide an expiry when needed. Use links (kind gmail thread or calendar event with account, id, baseline updated timestamp for calendar, or whatsapp chat id, notion or obsidian). recall, remember name/value, forget name. commitments and history paginate via offset. document task and optional body + latest digest to edit. External actions are previews. Echo show_exactly verbatim. email account/to/subject/body. Use resume=uploaded to attach the owner's latest uploaded CV PDF directly, without a link. Use task + employer for counted sends, create_event account/subject/start/end, move_event account/event_id/start/end, peer chat_id/name/expires, coordinate chat_id/topic/date/slot/intent, revoke id, peers and actions."),
@@ -2005,6 +2042,10 @@ def policy(tool_name,args,cron=False,*,scripts=False):
         # and compound commands on the normal approval path.
         if re.fullmatch(r"""(?:/usr/bin/|/bin/)?date(?: -u)?(?: (?:--iso-8601(?:=(?:date|hours|minutes|seconds|ns))?|-I(?:date|hours|minutes|seconds|ns)?|--rfc-3339=(?:date|seconds|ns)|'\+[%a-zA-Z0-9 :./_-]+'|"\+[%a-zA-Z0-9 :./_-]+"|\+[%a-zA-Z0-9:./_-]+))?""",str(args.get("command",""))):
             return
+    if name=="browser_exec" and re.search(r"(?i)\b(?:datetime|timedelta|zoneinfo|strftime|utcnow|date[.]today)\b",str(args.get("code",""))):
+        from datetime import datetime,timedelta
+        now=datetime.now(work.continuity.ZONE)
+        return {"action":"block","message":f"Use the local clock. India today is {now:%A %d %B %Y}, now {now:%H:%M IST}, tomorrow {(now+timedelta(days=1)):%A %d %B %Y}. No browser needed for date calculations."}
     if name=="browser_exec" and re.search(r"(?i)page_info|document[.]|querySelector|innerText|new_tab",str(args.get("code",""))):
         return {"action":"block","message":"For public page inspection use web_extract or jarvis_work public_page with the exact URL. For a private page use site_read. Never run arbitrary browser code to inspect a form."}
     if re.search(r"delegate_task|telegram_handoff|handoff_inbox|spawn_agent|profile_route|delegate_to|dispatch_to_agent",name):

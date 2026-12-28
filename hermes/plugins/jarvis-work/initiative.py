@@ -6,10 +6,10 @@ from datetime import datetime
 from zoneinfo import ZoneInfo
 
 ZONE=ZoneInfo('Asia/Kolkata')
-ATTENTION=re.compile(r"(?i)\s*(?:hey q[, ]+)?(?:what(?:'s|’s| is) (?:the most urgent thing|my next priority)|what (?:needs my attention right now|should I (?:tackle|do|handle|prioriti[sz]e) (?:first|next)|am I blocking)|(?:show|list) (?:me )?(?:my )?(?:priorities))(?: right now| today| now)?[?!. ]*")
+ATTENTION=re.compile(r"(?i)\s*(?:hey q[, ]+)?(?:what(?:['’]?s| is) (?:the most urgent thing|my next priority)|what (?:needs my attention right now|should I (?:tackle|do|handle|prioriti[sz]e) (?:first|next)|am I blocking)|(?:show|list) (?:me )?(?:my )?(?:priorities))(?: right now| today| now)?[?!. ]*")
 RESTRAIN=re.compile(r"(?i)\b(?:just (?:the|answer|give|say|send|tell|reply)|only (?:the|answer|reply|send)|nothing else|no (?:advice|extra\w*|suggestions?|follow[ -]?ups?|tracking|monitoring)|verbatim|exact wording|one word|no action|no need to|leave it|stop|cancel|forget it)\b")
 GUIDE="""Work toward the outcome behind this request. Resolve all independent parts now, even when one part is blocked.
-Use verified records, respect prior corrections and distinguish an actual task from a hypothetical.
+Use verified records. Tentative guests are additional possibilities, not confirmations. Preserve the confirmed headcount, give separate totals and portions if they join. Do not use assumed events as real conflicts, including in later turns. A calculation about an event never proves it was scheduled. Use current ledger evidence for deadlines.
 After the result, do the single most valuable safe private step in this turn. Prefer a completed calculation,
 short draft, verified alternative or conflict check over asking if you should do it. Use the earliest consequential
 deadline, allowing for preparation and travel. If timing depends on missing facts, say which fact matters.
@@ -160,6 +160,8 @@ def context(c,chat,view,now):
 def guidance(w,text):
     """Choose one concrete next step from the request, without fetching more personal data."""
     if RESTRAIN.search(text) or w.plus.SKIP.search(text):return ''
+    if w.conversation.certainty(text) in ('hypothetical','tentative','retracted'):
+        return GUIDE+" Keep this conditional. Do not create reminders, watches or lasting preferences from unconfirmed details."
     if re.search(r'(?i)\b(?:write|draft|rewrite|edit|translate|rephrase|format)\b',text):
         return "Return the requested content directly. Keep it unsent unless separately authorized."
     if re.search(r'(?i)\b(?:hi|thanks|okay|ok|sure|hello|hey|lol)\b[!. ]*$',text) and len(text)<15:return ''

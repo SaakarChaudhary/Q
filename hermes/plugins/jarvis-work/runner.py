@@ -582,11 +582,17 @@ def send_document(d,doc):
     payload=work.component("widgets")._post(token[1],"sendDocument",
         head.encode()+content+f"\r\n--{boundary}--\r\n".encode(),
         "multipart/form-data; boundary="+boundary,timeout=35)
-    if not payload:return "uncertain",None
-    message=payload["result"]
-    if (payload.get("ok") and str(message["chat"]["id"])==d["target"] and message["message_id"]
-         and message["document"]["file_name"]==name and message["document"]["file_size"]==len(content)):
-        return "accepted",str(message["message_id"])
+    message=payload.get("result") if isinstance(payload,dict) else None
+    if not isinstance(message,dict) or payload.get("ok") is not True:
+        return "uncertain",None
+    mid=message.get("message_id")
+    chat=message.get("chat")
+    document=message.get("document")
+    if (type(mid) is int and mid>0 and isinstance(chat,dict)
+            and chat.get("type","private")=="private" and str(chat.get("id"))==d["target"]
+            and isinstance(document,dict) and document.get("file_name")==name
+            and type(document.get("file_size")) is int and document["file_size"]==len(content)):
+        return "accepted",str(mid)
     return "uncertain",None
 
 
@@ -612,7 +618,14 @@ def deliver(d):
         draft=c.execute("""SELECT p.artifact FROM plans p JOIN journal j ON j.task=p.task
           WHERE j.task=? AND j.revision=? AND j.event='draft' AND j.marker=?""",
           (d["task"],d["revision"],str(d["slot"]))).fetchone()
-        native=work.outcomes.file_record(work,c,d["task"],d["revision"],d["slot"])
+        try:
+            native=work.outcomes.file_record(work,c,d["task"],d["revision"],d["slot"])
+        except (ValueError,OSError):
+            return "blocked",None
+        # A missing export must never fall through to a caption-only text receipt.
+        if (not native and c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='computer_delivery'").fetchone()
+                and c.execute("SELECT 1 FROM computer_delivery WHERE task=?",(d["task"],)).fetchone()):
+            return "blocked",None
     if native:
         return send_document(d,native)
     if d.get("origin")=="q":
