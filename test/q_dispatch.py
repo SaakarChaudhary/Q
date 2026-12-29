@@ -55,9 +55,14 @@ class Gateway(unittest.IsolatedAsyncioTestCase):
         return await self.plugin.dispatch_turn(self.event(*a,**k),self.gateway)
 
     async def test_gateway_samples_and_quoted_receipts(self):
+        with self.work.db() as c:
+            c.execute("""INSERT INTO work(id,origin,source,worker,kind,goal,title,status,chat,changed)
+                         VALUES('unrelated','q','x','q','reminder','x','Return calls','waiting','777',?)""",(time.time(),))
         await self.ask(91, "how fast are you running?")
         self.assertIn("Gateway RAM", self.answers[-1][1])
         await self.ask(93, "60 calls a day, 22 days, 3 mins each at ₹3.68 per min, what should i charge for a 35% margin?")
+        with self.work.db() as c:
+            self.assertIsNone(self.work.conversation.binding(c, "777", "94"))
         quote = self.answers[-1][1]
         follow = self.event(95, "how much is left after call costs on that quote?", 94)
         follow.reply_to_text = quote

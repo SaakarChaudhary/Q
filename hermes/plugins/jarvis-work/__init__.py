@@ -1207,7 +1207,7 @@ def _route_commands(event,gateway,src,owner,origin,reply,raw,plain,kwargs):
                         else quick_math.answer(event.text or ""))
                 if answer:
                     with work.db() as c:
-                        work.conversation.observe(c,owner,event.message_id,None,event.text,remember_words=False)
+                        work.conversation.pointer(c,owner,event.message_id,None)  # Fully specified local result. No topic inference.
             request=agenda_request(event.text) if not answer else None
             if request and kwargs.get("_timing") and not getattr(raw,"quote",None):
                 query,force=request
