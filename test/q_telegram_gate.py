@@ -22,7 +22,7 @@ class TelegramGate(unittest.TestCase):
     def invoke(self, mode="--verify-live", pairs=PAIRS, cleanup="verified", ok=False):
         result = subprocess.run([sys.executable, "-B", str(GATE), mode, REV],
                                 env=dict(os.environ, HOME=str(self.home.parent),
-                                         Q_LIVE_PAIRS=json.dumps(pairs), Q_LIVE_CLEANUP=cleanup),
+                                         Q_LIVE_FEATURES="private outcome,second outcome", Q_LIVE_PAIRS=json.dumps(pairs), Q_LIVE_CLEANUP=cleanup),
                                 capture_output=True, text=True)
         output = result.stdout + result.stderr
         self.assertNotIn("private", output)
@@ -94,6 +94,8 @@ class TelegramGate(unittest.TestCase):
 
     def test_attestations(self):
         self.invoke(cleanup="")
+        self.invoke(pairs=PAIRS[:1])
+        self.invoke(pairs=[PAIRS[0],dict(PAIRS[1],feature="unrelated")])
         for pairs in ([], None, PAIRS[0], PAIRS * 2, *([dict(PAIRS[0], **change)] for change in
                       (dict(feature=" "), dict(anchor=True), dict(receipt="11"), dict(receipt=10),
                        dict(anchor=0), dict(anchor=9), dict(receipt=21)))):

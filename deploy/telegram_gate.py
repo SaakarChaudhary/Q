@@ -1,6 +1,7 @@
 """Server-local evidence for the latest Q deployment. Never print chat data."""
 from contextlib import closing
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -74,6 +75,10 @@ def save(path, data):
             tmp.unlink(missing_ok=True)
 
 
+def coverage(features):
+    return sorted(hashlib.sha256(item.strip().casefold().encode()).hexdigest() for item in features)
+
+
 def gate(home, mode, revision):
     require(re.fullmatch("[0-9a-f]{40}", revision), "Invalid revision.")
     with (home / ".q-production.lock").open("a") as lock:
@@ -83,7 +88,10 @@ def gate(home, mode, revision):
         generation = marker.stat().st_mtime_ns
         path = home / ".q-telegram-live.json"
         if mode == "--pending":
-            save(path, dict(status="pending", revision=revision, marker_ns=generation, applied=time.time()))
+            features=os.environ.get("Q_LIVE_FEATURES","").split(",")
+            require(all(f.strip() for f in features) and len(set(coverage(features)))==len(features),
+                    "Declare each live outcome before applying.")
+            save(path, dict(required=coverage(features),status="pending", revision=revision, marker_ns=generation, applied=time.time()))
             print("PENDING Telegram live checks for every requested feature. Run --verify-live after cleanup.")
             return
         require(mode == "--verify-live", "Unknown operation.")
@@ -92,6 +100,8 @@ def gate(home, mode, revision):
         require(record["revision"] == revision and record["marker_ns"] == generation
                 and record["status"] == "pending" and generation / 1e9 <= record["applied"] <= time.time(),
                 "No matching pending deployment.")
+        require(record["required"]==coverage(p["feature"] for p in pairs),
+                "Live evidence must cover exactly the declared release outcomes.")
         evidence(home, record["applied"], pairs)
         # Keep only IDs. Feature descriptions and message text stay out of the receipt.
         record.update(status="verified", verified=time.time(), cleanup="verified",

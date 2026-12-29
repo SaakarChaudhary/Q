@@ -381,6 +381,7 @@ def install_dialogue(gateway,src):
 
 
 def observe_delivery(adapter,chat,reply_to,receipt,content):
+    work.space_entries.delivered(chat,reply_to,receipt,content)
     turn_guard.settle(chat,reply_to)
     timing=adapter._q_reply_clocks.pop(str(reply_to),None)
     if timing:
@@ -581,6 +582,19 @@ async def _dispatch_turn(event,gateway,**kwargs):
             and not work.voice._QUIET.search(event.text or '')):
         adapter=gateway._delivery_adapter_for(event.source)
         start_reaction(adapter,str(event.source.chat_id),str(event.message_id),working_emoji(event.text))
+    if decision and decision.get("_quick") in ("space_correction","health"):
+        try:
+            args=(work,str(event.source.chat_id))
+            with work.db() as c:
+                work.conversation.observe(c,str(event.source.chat_id),event.message_id,event.reply_to_message_id,
+                                           event.text or "",remember_words=False)
+            if decision["_quick"]=="health":
+                answer=await asyncio.to_thread(_thread_call,work.initiative.health,*args)
+            else:
+                answer=await asyncio.to_thread(_thread_call,work.space_entries.correct,*args,event.message_id,decision["request"])
+        except Exception:
+            answer='I couldn’t verify the current state. Please check before retrying.'
+        decision=dict(_quick='status',text=answer)
     if decision and decision.get("_quick")=="phone":
         try:
             answer=await asyncio.to_thread(_thread_call,phone.command,work,str(event.source.chat_id),
@@ -1006,6 +1020,20 @@ def incoming(event,gateway,**kwargs):
     if any(getattr(raw,k,None) for k in ('forward_origin','forward_date','via_bot','forward_from','forward_from_chat','forward_sender_name','is_automatic_forward')):
         return
     plain=not getattr(event,"media_urls",None) and not getattr(event,"media_types",None)
+    if origin=='q':
+        if plain and not getattr(raw,'quote',None) and (not event.reply_to_message_id or reply) and 0<len(event.text or '')<=4000 and not work.SECRET.search(event.text):
+            work.space_entries.remember(owner,event.message_id,event.text)
+            correction=work.space_entries.continuation(owner,event.message_id,event.text,reply)
+            if reply and re.match(r'(?i)(?:add|put|save|track) (?:it|this|that) ',event.text):
+                body=sent('q').get(f'{owner}:{reply}',{}).get('t')
+                if isinstance(body,str) and len(body)<=600 and not work.SECRET.search(body):
+                    work.space_entries.bind_source(owner,event.message_id,body)
+            if correction:
+                return dict(_quick='space_correction',request=correction)
+            if not reply and work.initiative.HEALTH.fullmatch(event.text):
+                return dict(_quick='health')
+        else:
+            work.space_entries.begin(owner,event.message_id)
     grant=re.fullmatch(r"/?watch ([a-f0-9]{12})",(event.text or "").strip())
     if grant and plain and not getattr(raw,"quote",None) and origin=="q":
         try:answer=work.authoring.activate(work,owner,grant[1])
@@ -1060,7 +1088,6 @@ def incoming(event,gateway,**kwargs):
     if (origin=='q' and plain and (not event.reply_to_message_id or reply) and not getattr(raw,'quote',None)
             and not any(getattr(raw,k,None) for k in ('forward_from','forward_from_chat','forward_sender_name','is_automatic_forward'))):
         try:
-            work.space_entries.remember(owner,event.message_id,event.text or '')
             outcome=work.component('spaces').management(work,lambda:('q',owner,str(event.message_id)),event.text or '',reply=reply)
         except (ValueError,OSError,sqlite3.Error,KeyError,TypeError):
             outcome='I couldn’t confirm that change. Check Spaces before retrying.'
@@ -1705,6 +1732,11 @@ def before_turn(**kwargs):
     guide=_audience_hints.get((chat,str(anchor)))
     if guide is None:guide=audience.begin(chat,anchor,message)
     result["context"]+=guide
+    if not work.initiative.RESTRAIN.search(message):
+        result["context"]+=(" Connect this message to the owner's active outcome. Use confirmed preferences and earlier corrections within their scope. "
+            "For a shared link or notice, check relevant ongoing work and matching saved Space entries before proposing a new task. "
+            "Handle safe reversible preparation yourself. Check recipient-facing filenames and unsupported autofills. "
+            "Only ask about a consequential unresolved choice. Use the tools available in this turn and never imply an unverified write.")
     if not adaptive._plain_edit(message) and (chat,anchor) not in _literal_turns:
         try:
             with work.db(readonly=True) as c:

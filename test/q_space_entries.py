@@ -53,6 +53,23 @@ with TemporaryDirectory() as tmp, patch.object(Path,'home',return_value=Path(tmp
         assert 'error' in call('entry_delete',**turn('delete Original from subscriptions'))
         assert call('entry_delete',**turn('remove Music from my subscriptions space'))['verified']
         assert tool.snapshot(state)[1]==original
+        original['subscriptions']=[dict(data,name='Cedar Music'),dict(data,name='Music')]
+        state.write_text(json.dumps(dict(revision='a'*32,value=original)))
+        assert 'error' in call('entry_delete',**turn('remove Cedar Music from my subscriptions space'))
+        assert 'error' in call('entry_update',fields='{"amount":"10"}',**turn('change Cedar Music in subscriptions to 10'))
+        assert tool.snapshot(state)[1]==original
+        tool.begin('777','1')
+        a=turn('change Music in subscriptions to 10')
+        assert call('entry_update',fields='{"amount":"10"}',**a)['verified']
+        tool.delivered('777','1','2','Updated Music to 10')
+        tool.remember('777','3','actually make that 12')
+        request=tool.continuation('777','3','actually make that 12')
+        assert request and 'USD 12' in tool.correct(w,'777','3',request)
+        assert tool.snapshot(state)[1]['subscriptions'][0]['amount']=='9'
+        assert 'couldn’t' in tool.correct(w,'777','3',request)
+        assert tool.continuation('777','4','make it annual') is None
+        assert tool.matches_notice('Music USD 9 monthly next renewal 2027-04-04',data)
+        assert not tool.matches_notice('Music USD 8 monthly next renewal 2027-04-04',data)
         publish('Packing')
         state.write_text(json.dumps(dict(revision='e'*32,value=dict(trip=dict(items=['Hat'])))))
         assert call('entry_add',fields='{"value":"Boots"}',**turn('add boots to packing'))['verified']

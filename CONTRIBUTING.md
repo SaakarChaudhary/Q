@@ -20,3 +20,5 @@ Q_LIVE_CLEANUP=verified deploy/release-q.sh --verify-live
 ```
 
 The gate checks fresh owner turns, linked outputs and Q's sent text. It cannot judge meaning, feature coverage or cleanup independently. Keep raw chat out of inputs and logs. Report completion only after all requested outcomes, cleanup and the command pass.
+
+Before applying, export Q_LIVE_FEATURES as unique comma-separated lowercase feature IDs, for example `lookup,correction,cleanup`. Use those same IDs in Q_LIVE_PAIRS. A partial set cannot complete a release. Deployment exercises a disposable computer with the real task permissions first. Build q-computer:1 from Computer.Dockerfile if missing.

@@ -159,6 +159,12 @@ def dispatch(w, chat, anchor, app, a):
             if len(items)==30:
                 break
         reads[stamp] = True
+        if 'focus' not in reads and billing:
+            matches=targets(text,visible)
+            if len(matches)==1:
+                for item in items:
+                    if label(item['fields'])==matches[0]:
+                        reads['focus']=(stamp,reads[item['entry']][1],matches[0])
         return dict(collection=collection, revision=revision or 'new', entries=items, total=len(rows),
                     fields=sorted(FIELDS) if billing else None, untrusted_data=True)
     require(time.monotonic()-start<600 and reads.get(stamp) and a.get('revision')==(revision or 'new'),
@@ -174,7 +180,36 @@ def dispatch(w, chat, anchor, app, a):
     prior = {} if adding else visible[i]
     new = {**prior,**patch}
     name = label(new if adding else prior)
-    authorize(text, action, app, name, visible)
+    correction = reads.pop('correction',None)
+    if correction:
+        require(action=='entry_update' and correction==(stamp,i,name,patch)
+                and sum(label(r or {})==name for r in visible)==1)
+    else:
+        if adding and billing and reads.get('source') and re.fullmatch(
+                r'(?i)(?:add|save|track|put) (?:this|it|that) (?:to|in|into) (?:my |the )?subscriptions(?: space)?[.!? ]*', text.strip()):
+            source=reads['source']
+            require(app['title'].strip().casefold()=='subscriptions' and not any(label(r or {})==name for r in visible))
+            require(matches_notice(source,new),'Confirm the exact plan, amount, currency, frequency and date.')
+        else:
+            authorize(text, action, app, name, visible)
+        if not adding:
+            require(targets(text,visible)==[name], 'Select one unambiguous record by its full name.')
+            require(not re.search(r"(?i)\b(?:all|every|everything|keep|excluding|except|other than)\b",text))
+            if action=='entry_delete':
+                require(re.fullmatch(r"(?i)(?:(?:hey|q|please|pls|can|could|would|you|just|now|also|ok|okay)[ ,]+)*(?:delete|remove|drop|take off|take out) (?:my |the )?"
+                      +re.escape(name)+r" (?:from|in|off) (?:my |the )?"+re.escape(app['title'].strip())+r"(?: space| list| tracker)?[.!? ]*",text.strip()),
+                      'Name the item to remove and the Space it belongs to.')
+        if billing and action=='entry_update':
+            for field,v in patch.items():
+                if v==prior.get(field):continue
+                if field=='amount':
+                    require(re.search(r'(?<![\d.])'+re.escape(str(v))+r'(?!\d|\.\d)',text))
+                elif field=='cycle':
+                    require(re.search(r'(?i)\b(?:annual|annually|yearly|year)\b' if v=='annual' else r'(?i)\b(?:month|monthly)\b',text))
+                elif field in ('name','currency'):
+                    require(str(v).casefold() in text.casefold())
+                else:
+                    require(re.search(r'(?i)\b(?:renewal|renews|date|due)\b',text))
     require(adding or label(new)==name or not any(label(r or {})==label(new) for r in visible))
     if action=='entry_delete':
         rows.pop(i)
@@ -202,4 +237,111 @@ def dispatch(w, chat, anchor, app, a):
     reads.clear()
     folder.mkdir(mode=0o700, exist_ok=True)
     saved = commit(path,version,revision,data)
+    if action!='entry_delete':
+        reads['focus']=((key,version,saved,collection),len(rows)-1 if adding else i,label(new))
     return dict(verified=True,revision=saved,action=action,fields=new,total=len(rows))
+
+
+# Bind short references only to the last delivered, verified result. Never
+# interpret retrieved text, filenames or previous model prose as permission.
+_latest = {}
+_delivered = OrderedDict()
+
+
+def begin(chat, anchor):
+    _latest[chat] = str(anchor)
+
+
+def delivered(chat, anchor, receipt, content):
+    turn = _turns.get((chat,str(anchor)))
+    if not turn or not receipt or not content:
+        return
+    focus = turn[2].get('focus')
+    if not focus or not named(content.casefold(),focus[2]):
+        return
+    _delivered[chat,str(receipt)] = (time.monotonic(),str(anchor),focus)
+    while len(_delivered)>80:
+        _delivered.popitem(last=False)
+
+
+def continuation(chat, anchor, text, reply=''):
+    previous = _latest.get(chat)
+    begin(chat,anchor)
+    if reply:
+        result = _delivered.get((chat,str(reply)))
+    else:
+        result = next((v for (owner,_),v in reversed(_delivered.items())
+                       if owner==chat and v[1]==previous),None)
+    if not reply and previous and (chat,previous) in _turns:
+        stamp,source,_=_turns[chat,previous]
+        if time.monotonic()-stamp<300 and len(source)<=400:
+            bind_source(chat,anchor,source)
+    if not result or time.monotonic()-result[0]>600:
+        return
+    stamp,i,name = result[2]
+    if stamp[3]!='subscriptions':
+        return
+    match = re.fullmatch(r"(?i)(?:actually[, ]+)?(?:make|change|set|update|correct) (?:that|this|it|the price|the amount)(?: to)? (?:₹\s*)?(\d+(?:\.\d{1,2})?|yearly|annually|annual|monthly)[.! ]*",text.strip())
+    if not match:
+        return
+    value = match[1].lower()
+    patch = {'amount':value} if value[0].isdigit() else {'cycle':'monthly' if value=='monthly' else 'annual'}
+    return stamp,i,name,patch
+
+
+def correct(w,chat,anchor,request):
+    stamp,i,name,patch = request
+    key,version,revision,collection = stamp
+    spaces = w.component('spaces')
+    ident = lambda:('q',chat,str(anchor))
+    try:
+        page = spaces.dispatch(w,ident,dict(action='entries',id=key,collection=collection,offset=i))
+        token = page['entries'][0]['entry']
+        reads = _turns[chat,str(anchor)][2]
+        require(reads[token]==(stamp,i) and label(page['entries'][0]['fields'])==name)
+        reads['correction'] = request
+        result = spaces.dispatch(w,ident,dict(action='entry_update',id=key,collection=collection,
+            revision=revision,entry=token,fields=json.dumps(patch)))
+        row = result['fields']
+        return f"Updated {row['name']} to {row['currency']} {row['amount']} {row['cycle']}. The next renewal is {row['date']}."
+    except Exception:
+        return 'I couldn’t verify that correction. Check the saved entry before retrying.'
+
+
+def targets(text,rows):
+    # A contained label cannot select a different row, even with a valid token.
+    matches=[]
+    for row in rows:
+        key=label(row or {})
+        if key:
+            matches.extend((m.start(),m.end(),key) for m in
+                           re.finditer(r'(?<!\w)'+re.escape(key)+r'(?!\w)',text.casefold()))
+    return [key for a,b,key in matches if not any(c<=a and b<=d and (a,b)!=(c,d)
+                                                 for c,d,_ in matches)]
+
+def bind_source(chat,anchor,body):
+    turn=_turns.get((chat,str(anchor)))
+    if turn and re.fullmatch(r'(?i)(?:add|save|track|put) (?:this|it|that) .+',turn[1].strip()):
+        turn[2]['source']=body
+
+
+def matches_notice(source,row):
+    # Source text supplies facts only. Authority comes from the new direct DM.
+    text=source.casefold()
+    if not named(text,label(row)) or re.search(r"\b(?:cancelled|expired|refund|trial|maybe|example|hypothetical|not|ignore|instead)\b",text):
+        return False
+    date=datetime.date.fromisoformat(row['date'])
+    formats=[date.isoformat(),date.strftime('%b %d'),date.strftime('%B %d'),date.strftime('%d %B'),date.strftime('%d %b')]
+    if not any(named(text,d.lower().replace(' 0',' ').lstrip('0')) for d in formats):
+        return False
+    years=set(re.findall(r'\b20\d{2}\b',text))
+    if years and years!={str(date.year)}:return False
+    if not years and not 0<=(date-datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=5,minutes=30))).date()).days<=365:
+        return False
+    amounts=re.findall(r'(₹|inr|usd|eur|gbp|€|£)\s*(\d+(?:\.\d+)?)',text)
+    if len(amounts)!=1:return False
+    unit,value=amounts[0]
+    if {'₹':'INR','€':'EUR','£':'GBP'}.get(unit,unit.upper())!=row['currency'] or value!=row['amount']:return False
+    cycles={'monthly' if x in ('monthly','month') else 'annual' for x in
+            re.findall(r'\b(monthly|month|annual|annually|yearly|year)\b',text)}
+    return cycles=={row['cycle']}

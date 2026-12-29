@@ -15,6 +15,9 @@ if [[ "$(uname -s)" = Darwin ]]; then ssh_args+=(-o UseKeychain=yes); fi
 if [[ -n "${Q_SSH_KEY:-}" ]]; then ssh_args+=(-o IdentitiesOnly=yes -i "$Q_SSH_KEY"); fi
 ssh_args+=("$Q_SSH_HOST")
 if [[ "$mode" == --apply ]]; then
+  : "${Q_LIVE_FEATURES:?Declare comma-separated live feature IDs before deployment}"
+  [[ "$Q_LIVE_FEATURES" =~ ^[a-z][a-z0-9_-]*(,[a-z][a-z0-9_-]*)*$ ]]
+  python3 -B -c 'import os; a=os.environ["Q_LIVE_FEATURES"].split(","); assert len(set(a))==len(a)'
   revision=$(python3 -B deploy/publish_q.py --push)
   flag=--apply
 else
@@ -39,7 +42,7 @@ fi
 echo "Q release $revision"
 pending=
 if [[ "$mode" == --apply ]]; then
-  pending="python3 -B deploy/telegram_gate.py --pending $revision"
+  pending="Q_LIVE_FEATURES=$Q_LIVE_FEATURES python3 -B deploy/telegram_gate.py --pending $revision"
 fi
 git archive "$revision" | /usr/bin/ssh "${ssh_args[@]}" "set -eu
 umask 077
@@ -48,5 +51,6 @@ trap 'rm -rf -- \"\$stage\"' EXIT
 cd \"\$stage\"
 tar -xf -
 test -f deploy/telegram_gate.py
+if [ '$flag' = '--apply' ]; then python3 -B test/q_access.py --docker; fi
 python3 -B deploy/activate_q.py $revision $flag
 $pending"

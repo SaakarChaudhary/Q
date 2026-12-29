@@ -45,6 +45,15 @@ class Health(unittest.TestCase):
                 self.cycle(coverage)
             self.w.close_db()
 
+    def test_direct_health(self):
+        self.start()
+        self.episode()
+        with patch.object(self.w.component('computer'),'execute',return_value=dict(exit=0,output='55',truncated=False)):
+            answer=self.w.initiative.health(self.w,'777')
+            self.assertIn('5 incomplete checks',answer)
+            self.assertIn('verified the calculation sandbox',answer)
+            with self.assertRaises(ValueError):self.w.initiative.health(self.w,'999')
+
     def test_sustained_only_and_new_episode(self):
         self.start()
         for i,delay in enumerate((30,90,300,900)):

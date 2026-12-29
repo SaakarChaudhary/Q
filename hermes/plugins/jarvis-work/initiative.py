@@ -183,3 +183,44 @@ def guidance(w,text):
                 hint=step
                 break
     return GUIDE+(' '+hint if hint else '')
+
+
+HEALTH = re.compile(r"(?i)\s*(?:hey q[, ]+)?(?:what(?:['’]?s| is) (?:broken|stuck|blocked|failing|not working)(?: (?:right now|on your end|with my tasks))?|how are (?:my|the) (?:background tasks|automations|watches) doing|check (?:your|my) (?:automations|background tasks|system health)|are (?:my|the) (?:automations|background tasks|watches) working)[?!. ]*")
+
+
+def problems(w,chat,now):
+    if chat!=w.owner():
+        raise ValueError()
+    with w.db(readonly=True) as c:
+        watches=c.execute("""SELECT w.title,h.attempts,w.due FROM work w
+            JOIN watch_health h ON w.id=h.task AND w.revision=h.rev
+            WHERE w.chat=? AND w.origin='q' AND w.status IN ('waiting','running')
+            AND (w.expires IS NULL OR w.expires>?) AND h.attempts>=4
+            ORDER BY h.attempts DESC LIMIT 3""",(chat,now)).fetchall()
+        held=c.execute("""SELECT title,expires FROM work WHERE chat=? AND origin='q'
+            AND status='blocked' ORDER BY changed DESC""",(chat,)).fetchall()
+    def safe(title):
+        return 'Private task' if w.SECRET.search(title) else ' '.join(title.split())[:75]
+    return [(safe(t),n,due) for t,n,due in watches],[(safe(t),end) for t,end in held]
+
+
+def health(w,chat):
+    now=int(time.time())
+    watches,held=problems(w,chat,now)
+    lines=[]
+    for title,n,due in watches:
+        next_check=' Next check '+stamp(due)+'.' if due and due>now else ''
+        lines.append(f'{title} had {n} incomplete checks. I can’t rule out missed updates.'+next_check)
+    if held:
+        lines.append(f'{len(held)} blocked tasks on file, including '+', '.join(t for t,_ in held[:2])+'.')
+        lines.append('Check existing receipts before retrying anything that could submit twice.')
+    if not lines:
+        lines.append('I found no blocked tasks or persistent gaps in your watches.')
+    try:
+        probe=w.component('computer').execute(dict(language='python',code='print(sum(range(11)))',
+              timeout=5,files={},return_files=False))
+        ready=probe['exit']==0 and probe['output'].strip()=='55' and not probe['truncated']
+    except Exception:
+        ready=False
+    lines.append('I verified the calculation sandbox.' if ready else 'The calculation sandbox failed its check.')
+    return '\n'.join(lines)
