@@ -36,14 +36,19 @@ def unsafe_read(text):
     return UNSAFE_READ.search(re.sub("[^a-zA-Z]+"," ",words))
 
 
-def read_url(site,url):
+def read_url(site,url,*,docs=False):
     # One canonical spelling. No encoded delimiters, parameters, credentials,
     # fragments, dot segments, scheme-relative paths or signed query strings.
     if not isinstance(url,str) or not site.startswith("https://") or not url.startswith(site+"/") or len(url)>450:
         return False
     path=url[len(site):]
+    # On a documentation host the root book directory is a publication.
+    # Still check every component beneath it and all visible link labels.
+    words=path
+    if docs and site.startswith(("https://doc.","https://docs.")) and path.startswith("/book/"):
+        words=path[len("/book"):]
     return bool(re.fullmatch(r"/[a-zA-Z0-9_./~-]*",path) and "//" not in path
-                and not {".",".."} & set(path.split("/")) and not unsafe_read(path))
+                and not {".",".."} & set(path.split("/")) and not unsafe_read(words))
 
 
 def read_path(spec):
@@ -630,7 +635,7 @@ JOB_LINKS="""anchors=>{"""+READ_LABELS+"""
 }"""
 
 
-def read_info(page,site,visited):
+def read_info(page,site,visited,*,docs=False):
     frames=[f.locator(READ_NODES).evaluate_all(READ_INFO) for f in visible_frames(page,site)]
     def collect(key,limit):
         return [item for frame in frames for item in frame[key]][:limit]
@@ -641,7 +646,7 @@ def read_info(page,site,visited):
     workday=site.endswith(".myworkdayjobs.com") or any(f["workday"] for f in frames)
     links={}
     for url,label,_,text in sorted(collect("links",640),key=lambda link:not link[2]):
-        if (url not in visited and read_url(site,url) and not unsafe_read(label+" "+text)):
+        if (url not in visited and read_url(site,url,docs=docs) and not unsafe_read(label+" "+text)):
             links.setdefault(url,label)
         if len(links)>=32:break
     info=dict(headings=collect("headings",24),landmarks=collect("landmarks",12),controls=controls,
@@ -653,7 +658,7 @@ def read_info(page,site,visited):
     return info,any(f["busy"] for f in frames),any(f["scripted"] for f in frames)
 
 
-def inspect_read(page,site,url,visited,strict,*,navigate=True):
+def inspect_read(page,site,url,visited,strict,*,navigate=True,docs=False):
     """Wait for hydration and a stable view, including late controls in existing forms."""
     if navigate:page.goto(url,wait_until="domcontentloaded",timeout=16000)
     started=since=time.monotonic()
@@ -666,7 +671,7 @@ def inspect_read(page,site,url,visited,strict,*,navigate=True):
             if strict and current!=url:raise Pause("manual")
             # Do not send query strings or fragments from client-side navigation to callers.
             clean=current.split("?",1)[0].split("#",1)[0][:450]
-            info,busy,scripted=read_info(page,site,visited+[clean])
+            info,busy,scripted=read_info(page,site,visited+[clean],docs=docs)
             if current!=page.url:
                 if time.monotonic()-started>=6:raise Pause("manual")
                 continue
@@ -762,7 +767,7 @@ def main(spec):
             if follow:
                 # Do not let redirects, popups or a scripted navigation choose
                 # the next document. Subresources still use the host broker.
-                if (req.method!="GET" or req.post_data_buffer or not read_url(site,req.url)
+                if (req.method!="GET" or req.post_data_buffer or not read_url(site,req.url,docs=tour)
                     or req.resource_type not in ("document","stylesheet","script","fetch","xhr")):
                     r.abort()
                     return
@@ -797,16 +802,16 @@ def main(spec):
             previous=None
             query=None
             for _ in range(32):
-                if not read_url(site,target):raise Pause("manual")
+                if not read_url(site,target,docs=True):raise Pause("manual")
                 if previous is not None and page.url!=previous['url']:raise Pause("manual")
                 navigating=previous is None or target!=previous['url']
                 if previous and navigating:
-                    current,busy,_=read_info(page,site,[page.url])
+                    current,busy,_=read_info(page,site,[page.url],docs=True)
                     if (busy or not previous['settled'] or target not in dict(previous['navigation']['links'])
                         or dict(previous['navigation']['links'])[target]!=dict(current['navigation']['links']).get(target)):
                         raise Pause("manual")
                 destination=target if navigating else None
-                previous=inspect_read(page,site,target,[],True,navigate=navigating)
+                previous=inspect_read(page,site,target,[],True,navigate=navigating,docs=True)
                 if query:
                     full=check_page(page,site)
                     if full[:4200]!=previous['text']:raise Pause("manual")

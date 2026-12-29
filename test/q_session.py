@@ -26,6 +26,10 @@ def check(root,docker):
         assert req['method']=='GET' and not body and site==host
         assert not {'cookie','authorization'} & {k.lower() for k in req['headers']}
         calls.append(req['url'])
+        if req['url'].endswith('/latest'):
+            return dict(status=302,headers={'location':'/home'},body='')
+        if req['url'].endswith('/other'):
+            return dict(status=302,headers={'location':'https://other.example.org/'},body='')
         return dict(status=200,headers={'content-type':'text/html'},
                     body=base64.b64encode(bodies[req['url']].encode()).decode())
     r=browser.Reader(w,transport)
@@ -76,6 +80,15 @@ def check(root,docker):
             if r.stack is None:break
             time.sleep(.1)
         assert r.stack is None
+        host='https://docs.example.org'
+        url=host+'/book/'
+        bodies[url]='<h1>Manual</h1><a href="/book/delete">Delete</a><a href="/book/index">Index</a>'
+        assert [l['label'] for l in do('open',url=url)['untrusted_page']['links']]==['Index']
+        url=host+'/latest'
+        bodies[host+'/home']='<h1>Latest</h1>'
+        assert do('open',url=url)['untrusted_page']['url']==host+'/home'
+        url=host+'/other'
+        denied(lambda:do('open',url=url))
         assert do('close')['closed'] and not r.checkpoint('777')[0].exists()
         denied(lambda:do('resume'))
     finally:r.drop()

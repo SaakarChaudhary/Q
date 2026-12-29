@@ -23,6 +23,10 @@ def require(ok,message='I couldn’t verify that page. Refresh the browser befor
     if not ok:raise ValueError(message)
 
 
+class Redirect(Exception):
+    pass
+
+
 class Reader:
     def __init__(self,w,transport=None,idle=300):
         self.w=w
@@ -73,7 +77,7 @@ class Reader:
         except Exception:
             raise ValueError('Browser checkpoint unavailable. Open the starting URL again.') from None
 
-    def view(self,target,query=None):
+    def view(self,target,query=None,seen=None):
         site=self.site
         initial=self.stack is None
         if initial:
@@ -127,14 +131,31 @@ class Reader:
                 continue
             if not 200<=msg['status']<300:
                 if main:
+                    if seen is not None and initial and msg['status'] in site._REDIRECTS:
+                        target=site._redirect(self.scope,url,msg,seen,True)
+                        require(site.origin(target)==self.scope)
+                        raise Redirect(target)
                     site._check_status(self.scope,msg,True)
                     raise ValueError('Open the final URL directly.')
                 msg={'deny':True}
 
-    def replay(self,path):
+    def replay(self,path,opening=False):
         self.drop()
         self.scope=self.site.public_origin(path[0][0])
         page=None
+        if opening:
+            url=path[0][0]
+            seen={url}
+            deadline=time.monotonic()+45
+            while True:
+                require(time.monotonic()<deadline)
+                try:
+                    page=self.view(url,seen=seen)
+                    path[0][0]=url
+                    return page
+                except Redirect as hop:
+                    self.drop()
+                    url=hop.args[0]
         for url,label in path:
             if page is not None:
                 require(dict(page['navigation']['links']).get(url)==label,
@@ -179,7 +200,7 @@ class Reader:
             try:
                 try:
                     if replay:
-                        page=self.replay(path)
+                        page=self.replay(path,opening=action=="open")
                         if query:page=self.view(path[-1][0],query)
                     else:page=self.view(path[-1][0],query)
                 except (BrokenPipeError,self.site.TemporaryFailure) as exc:
