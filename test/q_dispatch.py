@@ -54,6 +54,15 @@ class Gateway(unittest.IsolatedAsyncioTestCase):
     async def ask(self,*a,**k):
         return await self.plugin.dispatch_turn(self.event(*a,**k),self.gateway)
 
+    async def test_owner_diagnostic_receipts(self):
+        with patch.object(self.work.component("computer"),"execute",return_value=dict(exit=0,output="55",truncated=False)):
+            await self.ask(71,"whats stuck right now?")
+            self.assertIn("verified the calculation sandbox",self.answers[-1][1])
+            await self.ask(73,"why did i get the same alert twice?")
+            self.assertIn("no repeated",self.answers[-1][1])
+        with self.work.db(readonly=True) as c:
+            self.assertEqual(2,c.execute("select count(*) from conversation_turns join conversation_outputs using(chat,anchor) where partial=0").fetchone()[0])
+
     async def test_project_shadow_routing(self):
         root=self.profile/'brain'
         root.mkdir()

@@ -170,6 +170,15 @@ class TestPlans(unittest.TestCase):
         with self.w.db() as c:
             self.assertFalse(c.execute("select 1 from work where kind='reminder'").fetchone())
             self.assertIn('No verified time',c.execute("select body from deliveries").fetchone()[0])
+        for post,expected in [('2136995950824673692',1),('2136995950824673693',2)]:
+            self.clock.return_value=self.get(task)['due']
+            repeat=report()
+            del repeat['observation']
+            repeat.update(announcement_only=True,signal='changed '+post,summary='Different wording https://twitter.com/example_lab/status/'+post)
+            with patch.object(self.runner,'examine',return_value=repeat),patch.object(self.runner,'review',return_value={'pass':True,'checks':['source']}):
+                self.runner.run(task)
+            with self.w.db() as c:
+                self.assertEqual(c.execute("select count(*) from deliveries where slot>0").fetchone()[0],expected)
     def test_pricing_and_appointment(self):
         for index,name in enumerate(('Supplier price drop','New clinic availability')):
             config=dict(BASE,title=name,trigger=name,source_id=name,source_url='https://example.org/news')

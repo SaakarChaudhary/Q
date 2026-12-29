@@ -582,13 +582,15 @@ async def _dispatch_turn(event,gateway,**kwargs):
             and not work.voice._QUIET.search(event.text or '')):
         adapter=gateway._delivery_adapter_for(event.source)
         start_reaction(adapter,str(event.source.chat_id),str(event.message_id),working_emoji(event.text))
-    if decision and decision.get("_quick") in ("space_correction","health"):
+    if decision and decision.get("_quick") in ("space_correction","health","duplicates"):
         try:
             args=(work,str(event.source.chat_id))
             with work.db() as c:
                 work.conversation.observe(c,str(event.source.chat_id),event.message_id,event.reply_to_message_id,
                                            event.text or "",remember_words=False)
-            if decision["_quick"]=="health":
+            if decision["_quick"]=="duplicates":
+                answer=await asyncio.to_thread(_thread_call,work.initiative.duplicates,*args)
+            elif decision["_quick"]=="health":
                 answer=await asyncio.to_thread(_thread_call,work.initiative.health,*args)
             else:
                 answer=await asyncio.to_thread(_thread_call,work.space_entries.correct,*args,event.message_id,decision["request"])
@@ -1030,6 +1032,8 @@ def incoming(event,gateway,**kwargs):
                     work.space_entries.bind_source(owner,event.message_id,body)
             if correction:
                 return dict(_quick='space_correction',request=correction)
+            if not reply and work.initiative.REPEATS.fullmatch(event.text):
+                return dict(_quick='duplicates')
             if not reply and work.initiative.HEALTH.fullmatch(event.text):
                 return dict(_quick='health')
         else:

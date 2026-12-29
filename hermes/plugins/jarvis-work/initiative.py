@@ -84,6 +84,12 @@ def priorities(w,chat,now):
                 JOIN opportunity o ON p.ref=o.fingerprint WHERE o.expires>? AND p.updated>?
                 ORDER BY p.position LIMIT 12""",(now,now-86400)):
             if summary and not w.SECRET.search(summary):rows.append((when or now+86400,1+rank/100,summary[:320]))
+        gap=c.execute("""SELECT w.title,h.attempts FROM work w JOIN watch_health h
+            ON w.id=h.task AND w.revision=h.rev WHERE w.chat=? AND w.origin='q'
+            AND w.status='waiting' AND (w.expires IS NULL OR w.expires>?)
+            AND h.attempts>=4 ORDER BY h.attempts DESC LIMIT 1""",(chat,now)).fetchone()
+        if gap and not w.SECRET.search(gap[0]):
+            rows.append((now+86400,3,f"Check the source for {gap[0][:75]}. Coverage was incomplete for {gap[1]} checks."))
     unique=list(dict.fromkeys(r[2] for r in sorted(rows)))
     if unique:return '\n'.join(unique[:3])
     return 'I found no open decisions or ranked alerts in Q, and no reminders due in the next 24 hours.'
@@ -212,8 +218,9 @@ def health(w,chat):
         next_check=' Next check '+stamp(due)+'.' if due and due>now else ''
         lines.append(f'{title} had {n} incomplete checks. I can’t rule out missed updates.'+next_check)
     if held:
-        lines.append(f'{len(held)} blocked tasks on file, including '+', '.join(t for t,_ in held[:2])+'.')
-        lines.append('Check existing receipts before retrying anything that could submit twice.')
+        expired=sum(bool(end and end<=now) for _,end in held)
+        lines.append(f'{len(held)} blocked tasks on file, {expired} past deadline. '+', '.join(t for t,_ in held[:2])+'.')
+        lines.append('I’ll check for receipts before any retry. I haven’t restarted expired work.')
     if not lines:
         lines.append('I found no blocked tasks or persistent gaps in your watches.')
     try:
@@ -224,3 +231,28 @@ def health(w,chat):
         ready=False
     lines.append('I verified the calculation sandbox.' if ready else 'The calculation sandbox failed its check.')
     return '\n'.join(lines)
+
+
+REPEATS=re.compile(r"(?i)\s*(?:why (?:did i get|did you send(?: me)?) (?:the )?same (?:alert|update|notification) twice|(?:check|show me|any) (?:for )?(?:repeated|duplicate) (?:alerts|updates|notifications))[?.! ]*")
+
+
+def duplicates(w,chat):
+    if chat!=w.owner():raise ValueError()
+    seen=set()
+    with w.db(readonly=True) as c:
+        for task,rev,title,body in c.execute("""SELECT d.task,d.revision,w.title,d.body
+              FROM deliveries d JOIN work w ON w.id=d.task AND w.revision=d.revision
+              WHERE w.chat=? AND w.origin='q' AND w.kind='watch' AND d.target=w.chat
+              AND d.channel='telegram' AND d.status='accepted' AND d.slot>0
+              AND d.updated>? ORDER BY d.updated DESC LIMIT 128""",(chat,int(time.time())-7*86400)):
+            if 'No verified time, so no reminder was added.' not in body:continue
+            plan=w.authoring.load(c,task,rev)
+            if not plan:continue
+            post=w.authoring.notice_key(plan,body)
+            if not post:continue
+            key=task,rev,post
+            if key in seen and not w.SECRET.search(title):
+                return (f"I sent the same {title[:75]} announcement twice. Both alerts linked to the same post. "
+                        "I now check the post ID before repeating an alert without a time. A verified time can still trigger a reminder.")
+            seen.add(key)
+    return 'I found no repeated untimed X announcements among the last 128 watch alerts from this week.'

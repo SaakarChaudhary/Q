@@ -304,6 +304,9 @@ def observed(w,c,row,result,p,now):
                           signal='unavailable',plan=dict(step='wait',notify=False))
             return
         if result.get('_checks') and result.get('announcement_only') is True:
+            if previous_notice(c,row,p,result['summary']):
+                result.update(state='watch',plan=dict(step='wait',notify=False),signal=row['prior'] or 'no-event')
+                return
             result.update(state='watch',summary=result['summary'][:2000]+' No verified time, so no reminder was added.',
                           plan=dict(step='wait',notify=True))
             return
@@ -324,7 +327,7 @@ def observed(w,c,row,result,p,now):
                 if ms<=now*1000+999:
                     result.update(state='watch',coverage='partial',signal=w.key(source,post,'timing'),
                         summary=p['title']+' · I verified the announcement but could not resolve its time. No reminder changed. '+link,
-                        plan=dict(step='wait',notify=True),evidence='Verified announcement '+link)
+                        plan=dict(step='wait',notify=not previous_notice(c,row,p,link)),evidence='Verified announcement '+link)
                     return
         result.update(state='blocked',temporary=True,signal='needs-review',
                       summary=receipt['summary'],_gap=receipt['reason'],plan=dict(step='wait',notify=False))
@@ -488,3 +491,23 @@ def reschedule(w,owner,mid,text,received):
         return 'I couldn’t verify that change. Please check the reminder in Upcoming.'
     return 'Moved “'+r['title'].rstrip('.')+'” to '+datetime.fromtimestamp(
         w.timestamp(result['due']),zone('Asia/Kolkata')).strftime('%d %b at %I:%M %p IST')+'.'
+
+
+def notice_key(plan,body):
+    """One pinned source, one post. Multi-source reports need separate review."""
+    source=re.fullmatch(r'https://(?:www\.)?(?:x|twitter)\.com/(\w{1,15})/?',plan.get('source_url') or '',re.I)
+    if not source or body.count('https://')!=1:
+        return
+    link=re.search(r'https://(?:www\.)?(?:x|twitter)\.com/(\w{1,15})/status/(\d{10,22})(?=$|[\s.,?!])',body,re.I)
+    if link and link[1].casefold()==source[1].casefold():
+        return link[2]
+
+
+def previous_notice(c,row,plan,summary):
+    post=notice_key(plan,summary)
+    if not post:return False
+    for body, in c.execute("""SELECT body FROM deliveries WHERE task=? AND revision=? AND target=?
+             AND channel='telegram' AND slot>0 AND status IN ('queued','sending','accepted')
+             ORDER BY slot DESC LIMIT 128""",(row['id'],row['revision'],row['chat'])):
+        if notice_key(plan,body)==post:return True
+    return False
