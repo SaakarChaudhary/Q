@@ -498,7 +498,7 @@ def notice_key(plan,body):
     source=re.fullmatch(r'https://(?:www\.)?(?:x|twitter)\.com/(\w{1,15})/?',plan.get('source_url') or '',re.I)
     if not source or body.count('https://')!=1:
         return
-    link=re.search(r'https://(?:www\.)?(?:x|twitter)\.com/(\w{1,15})/status/(\d{10,22})(?=$|[\s.,?!])',body,re.I)
+    link=re.search(r'https://(?:www\.)?(?:x|twitter)\.com/(\w{1,15})/status/(\d{10,22})(?=$|[\s.,?!)>\]])',body,re.I)
     if link and link[1].casefold()==source[1].casefold():
         return link[2]
 

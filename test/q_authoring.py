@@ -174,7 +174,7 @@ class TestPlans(unittest.TestCase):
             self.clock.return_value=self.get(task)['due']
             repeat=report()
             del repeat['observation']
-            repeat.update(announcement_only=True,signal='changed '+post,summary='Different wording https://twitter.com/example_lab/status/'+post)
+            repeat.update(announcement_only=True,signal='changed '+post,summary='Different wording [original](https://twitter.com/example_lab/status/'+post+').')
             with patch.object(self.runner,'examine',return_value=repeat),patch.object(self.runner,'review',return_value={'pass':True,'checks':['source']}):
                 self.runner.run(task)
             with self.w.db() as c:

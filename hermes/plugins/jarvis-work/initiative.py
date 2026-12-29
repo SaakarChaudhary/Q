@@ -84,12 +84,16 @@ def priorities(w,chat,now):
                 JOIN opportunity o ON p.ref=o.fingerprint WHERE o.expires>? AND p.updated>?
                 ORDER BY p.position LIMIT 12""",(now,now-86400)):
             if summary and not w.SECRET.search(summary):rows.append((when or now+86400,1+rank/100,summary[:320]))
-        gap=c.execute("""SELECT w.title,h.attempts FROM work w JOIN watch_health h
+        gap=c.execute("""SELECT w.title,h.attempts,w.due,w.id,w.revision FROM work w JOIN watch_health h
             ON w.id=h.task AND w.revision=h.rev WHERE w.chat=? AND w.origin='q'
             AND w.status='waiting' AND (w.expires IS NULL OR w.expires>?)
             AND h.attempts>=4 ORDER BY h.attempts DESC LIMIT 1""",(chat,now)).fetchone()
         if gap and not w.SECRET.search(gap[0]):
-            rows.append((now+86400,3,f"Check the source for {gap[0][:75]}. Coverage was incomplete for {gap[1]} checks."))
+            plan=w.authoring.load(c,gap[3],gap[4]) or {}
+            source=plan.get('source_url','')
+            link=' '+source if re.fullmatch(r'https://(?:www\.)?(?:x|twitter)\.com/\w{1,15}/?',source) else ''
+            retry=' My next check is '+stamp(gap[2])+'.' if gap[2] and gap[2]>now else ''
+            rows.append((now+86400,3,f"{gap[0][:75]} needs attention. {gap[1]} checks had incomplete coverage."+retry+link))
     unique=list(dict.fromkeys(r[2] for r in sorted(rows)))
     if unique:return '\n'.join(unique[:3])
     return 'I found no open decisions or ranked alerts in Q, and no reminders due in the next 24 hours.'
@@ -204,7 +208,7 @@ def problems(w,chat,now):
             AND (w.expires IS NULL OR w.expires>?) AND h.attempts>=4
             ORDER BY h.attempts DESC LIMIT 3""",(chat,now)).fetchall()
         held=c.execute("""SELECT title,expires FROM work WHERE chat=? AND origin='q'
-            AND status='blocked' ORDER BY changed DESC""",(chat,)).fetchall()
+            AND status='blocked' AND worker='q' ORDER BY changed DESC""",(chat,)).fetchall()
     def safe(title):
         return 'Private task' if w.SECRET.search(title) else ' '.join(title.split())[:75]
     return [(safe(t),n,due) for t,n,due in watches],[(safe(t),end) for t,end in held]
@@ -219,7 +223,7 @@ def health(w,chat):
         lines.append(f'{title} had {n} incomplete checks. I can’t rule out missed updates.'+next_check)
     if held:
         expired=sum(bool(end and end<=now) for _,end in held)
-        lines.append(f'{len(held)} blocked tasks on file, {expired} past deadline. '+', '.join(t for t,_ in held[:2])+'.')
+        lines.append(f'{len(held)} blocked Q tasks on file, {expired} past deadline. '+', '.join(t for t,_ in held[:2])+'.')
         lines.append('I’ll check for receipts before any retry. I haven’t restarted expired work.')
     if not lines:
         lines.append('I found no blocked tasks or persistent gaps in your watches.')
