@@ -73,5 +73,15 @@ with tempfile.TemporaryDirectory() as tmp,patch.object(Path,'home',return_value=
     path,signal=h.paths(w,key)
     signal.write_text(json.dumps(dict(id=key,requested=int(time.time()))))
     assert not h.sweep(w,True) and not path.exists()
+    assert 'private form button' in h.interactive(w,'open my private form at https://portal.example/application on my Mac')
+    with w.db() as c:
+        ref=c.execute('SELECT id FROM q_handoff_pages WHERE mode="form"').fetchone()[0]
+    _,signal=h.paths(w,ref)
+    signal.write_text(json.dumps(dict(id=ref,requested=int(time.time()))))
+    message=h.sweep(w,True)
+    assert message['path']=='/application' and message['mode']=='form'
+    assert h.sweep(w,True) is None
+    assert 'sign-in button' in h.interactive(w,'let me sign in to https://sample.example/login')
+    assert 'Cancelled' in h.interactive(w,'cancel the login request for sample.example')
     w.close_db()
     print('PASS private handoff, scope, consent, expiry, restart, replay and one-time resume')

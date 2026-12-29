@@ -59,7 +59,15 @@ def check(root,docker):
         r=browser.Reader(w,transport)
         restored=do('resume')
         assert restored['restored'] and restored['untrusted_page']['text']=='Blue'
+        key=result['learned_route']
+        assert do('routes')['untrusted_routes'][0]['route']==key
+        denied(lambda:do('repeat',route=key))
+        assert r.execute('777',dict(action='repeat',route=key),'reopen my saved route')['restored']
+        assert do('routes')['untrusted_routes'][0]['visits']==2
         bodies[url]=bodies[url].replace('Shelf one','Changed')
+        denied(lambda:r.execute('777',dict(action='repeat',route=key),'repeat that route'))
+        assert r.execute('777',dict(action='forget',route=key),'forget this route')['forgotten']
+        assert not do('routes')['untrusted_routes']
         before=len(calls)
         denied(lambda:do('resume'))
         assert calls[before:]==[url]
