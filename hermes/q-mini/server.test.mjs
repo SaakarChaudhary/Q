@@ -5,7 +5,7 @@ import { existsSync, statSync, readdirSync, mkdtempSync, mkdirSync, readFileSync
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { once } from 'node:events';
-import { miniServer } from './server.mjs';
+import { miniServer, consumeRenewal } from './server.mjs';
 
 const { privateKey, publicKey } = generateKeyPairSync('ed25519');
 const bot = '123456789';
@@ -359,4 +359,31 @@ test('Upcoming admits only scoped, supported revision-bound controls and persist
   snapshot.ownerHash = 'bad';
   save();
   assert.equal((await post('reminders',token)).status,403);
+});
+
+test('renewals respect the same revision as interactive edits and never replace manual data', async t => {
+  const {appDir,stateDir,login,save,post,publish} = await fixture(t);
+  const token=await login();
+  const html='<p>Subscriptions</p>';
+  publish(a,{title:'Subscriptions',html});
+  const manual={name:'Manual'};
+  const original={subscriptions:[manual],extra:true};
+  const {revision}=await (await save(token,a,null,original)).json();
+  const row={name:'Storage',date:'2030-02-28',amount:'25',cycle:'monthly',currency:'INR',renewalSeries:'a'.repeat(64)};
+  const value={...original,subscriptions:[manual,row],renewalNoticesV1:{[row.renewalSeries]:{}}};
+  const write=(patch={})=>{
+    writeFileSync(join(stateDir,'.renewals.pending'), JSON.stringify({
+      space:a,version:createHash('sha256').update(html).digest('hex'),until:Math.floor(Date.now()/1000)+15,
+      revision,value,...patch}));
+    return consumeRenewal(appDir,stateDir,a);
+  };
+  assert.equal(write({space:b}),false);
+  assert.equal(write({version:'wrong'}),false);
+  assert.equal(write({until:1}),false);
+  assert.equal(write({value:{...value,subscriptions:[row]}}),false);
+  assert.equal(write({revision:null}),false);
+  assert.equal(write(),true);
+  assert.equal(write(),false);
+  assert.equal((await save(token,a,revision,original)).status,409);
+  assert.deepEqual((await (await post('open/'+a,token)).json()).value,value);
 });

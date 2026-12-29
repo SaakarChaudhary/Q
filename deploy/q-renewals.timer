@@ -1,0 +1,8 @@
+[Unit]
+Description=Keep the Subscriptions Space current
+[Timer]
+OnCalendar=*-*-* *:00,15,30,45:00
+Persistent=yes
+AccuracySec=10s
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,11 @@
+[Unit]
+Description=Verified upcoming renewals for the owner Subscriptions Space
+After=q-spaces.service network-online.target
+[Service]
+Type=oneshot
+EnvironmentFile=%h/.local/share/q-renewals/config
+ExecStart=/usr/bin/python3 -IB %h/.local/share/q-renewals/deploy/q_renewals.py --apply
+ExecStartPost=/usr/bin/env ${Q_RENEWAL_PYTHON} -IB %h/.local/share/q-renewals/deploy/q_renewal_note.py
+NoNewPrivileges=yes
+TimeoutStartSec=120
+UMask=0077

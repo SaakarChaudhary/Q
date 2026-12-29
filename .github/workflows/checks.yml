@@ -33,3 +33,4 @@ jobs:
           .venv/bin/python -B test/q_brain_eval.py
           .venv/bin/python -B test/q_document_events.py
           .venv/bin/python -B test/q_receipt_feed.py
+          .venv/bin/python -B test/q_renewals.py

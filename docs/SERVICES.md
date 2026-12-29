@@ -157,3 +157,29 @@ Each work-source session now releases its optional Node bridge immediately after
 tool discovery, reopens it only for a remote read and closes it after 45 seconds
 of inactivity. Local reads do not launch a container. No tool results or credentials
 are shared across sessions. The first remote read after idle pays the startup cost.
+
+### Upcoming renewal notices
+
+The owner-enabled q-renewals.timer runs every 15 minutes. It checks the bound Google
+account for Apple iCloud+ renewal notices from the past 12 days, verifies direct
+delivery and aligned DKIM and DMARC, and converts the explicit source time into
+the local renewal day. It never marks a bill paid. The independently configured
+receipt importer remains separate. Unsupported merchants require their own
+authenticated adapter. A cancellation or refund cannot be inferred from silence.
+
+The service uses a private config at ~/.local/share/q-renewals/config. Set
+Q_SUBSCRIPTION_SPACE to the exact existing Subscriptions ID in both the service
+and the Spaces server. Q_RENEWAL_ACCOUNT is q_renewals.key(connection_id).
+Q_RENEWAL_JOB identifies the hourly screening job. Q_RENEWAL_PYTHON points
+to the Hermes interpreter. Install the deploy scripts and the Google Super
+and subscription_sync modules under the same relative paths as the checkout.
+Run q_renewals.py without --apply first. Enable only for a verified owner
+mailbox, and add q_renewal_routing.md to the hourly screening prompt.
+
+The writer consumes a short-lived local request in the same event loop as user
+edits. It checks the current app, HTML digest, revision and row ownership.
+Stale writes retry from current state. Edited or deleted rows are left alone.
+A readback goes to the inbox job’s private notepad, without mail contents,
+message IDs or addresses. Check the timer and journal for rejected notices.
+Stopping the timer leaves existing entries visible. Updating the display
+does not change any subscription or authorize a payment.

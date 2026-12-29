@@ -2,7 +2,7 @@ import { gzip, gzipSync } from 'node:zlib';
 import { createServer } from 'node:http';
 import { createHash, createPublicKey, randomBytes, verify } from 'node:crypto';
 import {
-  closeSync, constants, fstatSync, linkSync, mkdirSync, openSync, readFileSync, readdirSync,
+  closeSync, constants, existsSync, fstatSync, linkSync, mkdirSync, openSync, readFileSync, readdirSync,
   realpathSync, renameSync, unlinkSync, writeFileSync
 } from 'node:fs';
 import { join } from 'node:path';
@@ -366,10 +366,56 @@ export function miniServer({ bot, owner, appDir, stateDir, key = telegramKey }) 
   });
 }
 
+// Private, opt-in handoff. Only the existing single writer may update Space state.
+// No network route or owner session is created for background writes.
+export function consumeRenewal(appDir, stateDir, id) {
+  if (!/^[a-f0-9]{32}$/.test(id) || id === reminderId) return false;
+  const file = join(stateDir, '.renewals.pending');
+  if (!existsSync(file)) return false;
+  try {
+    const input = readJSON(file, maxState + 512);
+    const app = readApp(appDir, id);
+    const value = input.value;
+    if (!app || app.title !== 'Subscriptions' || input.space !== id ||
+        input.version !== digest(app.html) || !Number.isSafeInteger(input.until) ||
+        input.until < seconds() || input.until > seconds() + 30 ||
+        !object(value) || !Array.isArray(value.subscriptions) ||
+        !object(value.renewalNoticesV1) || Buffer.byteLength(JSON.stringify(value)) > maxState) return false;
+    const path = join(stateDir, id + '.json');
+    const state = readState(path);
+    if (input.revision !== state.revision) return false;
+    const prior = state.value || {};
+    const rows = prior.subscriptions || [];
+    const next = value.subscriptions;
+    if (!Array.isArray(rows) || next.length < rows.length) return false;
+    const same = (a,b) => JSON.stringify(a) === JSON.stringify(b);
+    for (const k of new Set([...Object.keys(prior), ...Object.keys(value)])) {
+      if (k !== 'subscriptions' && k !== 'renewalNoticesV1' && !same(prior[k], value[k])) return false;
+    }
+    for (const [i,row] of next.entries()) {
+      if (i < rows.length && same(rows[i],row)) continue;
+      if (!object(row) || !/^[a-f0-9]{64}$/.test(row.renewalSeries) ||
+          !object(value.renewalNoticesV1[row.renewalSeries]) ||
+          (i < rows.length && rows[i].renewalSeries !== row.renewalSeries) ||
+          !['monthly','annual'].includes(row.cycle) || !/^[A-Z]{3}$/.test(row.currency) ||
+          !/^\d{1,12}(?:\.\d{1,3})?$/.test(row.amount) || !(Number(row.amount)>0) ||
+          !/^20\d\d-\d\d-\d\d$/.test(row.date) || typeof row.name !== 'string' ||
+          !row.name.trim() || row.name.length>140) return false;
+    }
+    replaceState(path,value);
+    return true;
+  } catch { return false; }
+  finally { try { unlinkSync(file); } catch {} }
+}
+
 if (import.meta.main) {
   const { Q_BOT_ID: bot, Q_OWNER_ID: owner, Q_APP_DIR: appDir, Q_STATE_DIR: stateDir } = process.env;
   const server = miniServer({ bot, owner, appDir, stateDir });
-  if (!process.argv.includes('--check-storage')) server.listen(18786, '127.0.0.1');
+  if (!process.argv.includes('--check-storage')) {
+    server.listen(18786, '127.0.0.1');
+    const space = process.env.Q_SUBSCRIPTION_SPACE;
+    if (space) setInterval(() => consumeRenewal(appDir,stateDir,space), 1000).unref();
+  }
 }
 
 const css = `
