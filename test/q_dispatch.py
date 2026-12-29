@@ -54,6 +54,22 @@ class Gateway(unittest.IsolatedAsyncioTestCase):
     async def ask(self,*a,**k):
         return await self.plugin.dispatch_turn(self.event(*a,**k),self.gateway)
 
+    async def test_gateway_samples_and_quoted_receipts(self):
+        await self.ask(91, "how fast are you running?")
+        self.assertIn("Gateway RAM", self.answers[-1][1])
+        await self.ask(93, "60 calls a day, 22 days, 3 mins each at ₹3.68 per min, what should i charge for a 35% margin?")
+        quote = self.answers[-1][1]
+        follow = self.event(95, "how much is left after call costs on that quote?", 94)
+        follow.reply_to_text = quote
+        with patch.object(self.plugin,"sent",return_value={"777:94":{"t":quote}}):
+            await self.plugin.dispatch_turn(follow,self.gateway)
+            self.assertIn("₹7,846.90", self.answers[-1][1])
+            follow.message_id = "97"
+            follow.reply_to_text = quote[:-3]
+            self.assertFalse((self.plugin.incoming(follow,self.gateway) or {}).get("quoted"))
+        with self.work.db() as c:
+            self.assertEqual(3,c.execute("select count(*) from conversation_turns join conversation_outputs using(chat,anchor) where partial=0").fetchone()[0])
+
     async def test_direct_controls(self):
         browser=Obj(execute=lambda chat,args:dict(untrusted_routes=[]))
         self.plugin._browser=Obj(reader=browser)

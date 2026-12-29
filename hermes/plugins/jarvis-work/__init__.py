@@ -1079,8 +1079,6 @@ def incoming(event,gateway,**kwargs):
             if correction:
                 return dict(_quick='space_correction',request=correction)
             if not event.reply_to_message_id:
-                if performance.QUERY.fullmatch(event.text.strip()):
-                    return dict(_quick="status",text=performance.report())
                 direct=_owner_lookup(owner,event.message_id,event.text)
                 if direct:return direct
             if not reply and work.initiative.REPEATS.fullmatch(event.text):
@@ -1205,7 +1203,8 @@ def _route_commands(event,gateway,src,owner,origin,reply,raw,plain,kwargs):
         try:
             answer=work.continuity.clock_reply(event.text) or work.continuity.work_reply(work,owner,event.text)
             if not answer and origin=="q" and not getattr(raw,"quote",None) and not work.SECRET.search(event.text or ""):
-                answer=quick_math.answer(event.text or "")
+                answer=(performance.report() if performance.QUERY.fullmatch((event.text or "").strip())
+                        else quick_math.answer(event.text or ""))
                 if answer:
                     with work.db() as c:
                         work.conversation.observe(c,owner,event.message_id,None,event.text,remember_words=False)
