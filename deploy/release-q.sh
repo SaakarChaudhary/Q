@@ -51,6 +51,6 @@ trap 'rm -rf -- \"\$stage\"' EXIT
 cd \"\$stage\"
 tar -xf -
 test -f deploy/telegram_gate.py
-if [ '$flag' = '--apply' ]; then python3 -B test/q_access.py --docker; fi
+if [ '$flag' = '--apply' ]; then python3 -B test/q_access.py --docker; python3 -B test/q_session.py --docker; fi
 python3 -B deploy/activate_q.py $revision $flag
 $pending"

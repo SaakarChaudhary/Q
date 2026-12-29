@@ -653,9 +653,9 @@ def read_info(page,site,visited):
     return info,any(f["busy"] for f in frames),any(f["scripted"] for f in frames)
 
 
-def inspect_read(page,site,url,visited,strict):
+def inspect_read(page,site,url,visited,strict,*,navigate=True):
     """Wait for hydration and a stable view, including late controls in existing forms."""
-    page.goto(url,wait_until="domcontentloaded",timeout=16000)
+    if navigate:page.goto(url,wait_until="domcontentloaded",timeout=16000)
     started=since=time.monotonic()
     previous=None
     while True:
@@ -742,6 +742,11 @@ def account_screen(page,site,url):
 
 def main(spec):
     follow=read_path(spec)
+    tour=spec.get('tour') is True
+    if tour:
+        if set(spec)!={'tour','origin','state','public','url'} or not spec['public'] or spec['state']!={'cookies':[],'origins':[]}:
+            raise Pause('manual')
+        follow=True
     site=spec["origin"]
     destination=None
     with sync_playwright() as pw:
@@ -787,6 +792,38 @@ def main(spec):
                 return
             r.fulfill(status=response["status"],headers=response["headers"],body=base64.b64decode(response["body"]))
         ctx.route("**/*",route)
+        if tour:
+            target=spec['url']
+            previous=None
+            query=None
+            for _ in range(32):
+                if not read_url(site,target):raise Pause("manual")
+                if previous is not None and page.url!=previous['url']:raise Pause("manual")
+                navigating=previous is None or target!=previous['url']
+                if previous and navigating:
+                    current,busy,_=read_info(page,site,[page.url])
+                    if (busy or not previous['settled'] or target not in dict(previous['navigation']['links'])
+                        or dict(previous['navigation']['links'])[target]!=dict(current['navigation']['links']).get(target)):
+                        raise Pause("manual")
+                destination=target if navigating else None
+                previous=inspect_read(page,site,target,[],True,navigate=navigating)
+                if query:
+                    full=check_page(page,site)
+                    if full[:4200]!=previous['text']:raise Pause("manual")
+                    hit=re.search(re.escape(query),full,re.I)
+                    previous.update(found=bool(hit),truncated=False,
+                        text=full[max(0,hit.start()-180):hit.end()+320] if hit else "")
+                if page.url!=target:raise Pause("manual")
+                print(json.dumps({"result":previous}),flush=True)
+                line=sys.stdin.readline()
+                if not line:return
+                command=json.loads(line)
+                if command=={'close':True}:return
+                query=command.pop('query',None)
+                if query is not None and (not isinstance(query,str) or not 1<=len(query)<=100):raise Pause('manual')
+                if set(command)!={'url'}:raise Pause("manual")
+                target=command['url']
+            return
         inline=bool(spec.get("application") and spec.get("inline"))
         history=None
         if spec.get("receipt_only"):

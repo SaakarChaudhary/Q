@@ -575,6 +575,14 @@ def _session(root,site,spec):
         yield (0,{"cookies":[],"origins":[]}) if spec.get("public") else read_state(root,site)
 
 
+def browser_command():
+    return ["docker","run","--rm","-i","--network=none","--read-only","--cap-drop=ALL",
+        "--security-opt=no-new-privileges","--memory=768m","--cpus=1","--pids-limit=180",
+        "--shm-size=128m","--tmpfs=/tmp:rw,nosuid,nodev,size=192m",
+        "--entrypoint","python","q-private-web:1","-B","-c",
+        Path(__file__).with_name("page_worker.py").read_text()]
+
+
 def run(root,spec,transport=None,*,before_post=None,resolve_fields=None):
     # Only the campaign host can supply a resolver. A page never chooses values.
     if type(spec.get("public",False)) is not bool:
@@ -603,11 +611,7 @@ def run(root,spec,transport=None,*,before_post=None,resolve_fields=None):
     spec=dict(spec,dynamic=resolve_fields is not None)
     if not urlsplit(spec["url"]).path:
         spec["url"]=site+"/"+spec["url"][len(site):]
-    command=["docker","run","--rm","-i","--network=none","--read-only","--cap-drop=ALL",
-        "--security-opt=no-new-privileges","--memory=768m","--cpus=1","--pids-limit=180",
-        "--shm-size=128m","--tmpfs=/tmp:rw,nosuid,nodev,size=192m",
-        "--entrypoint","python","q-private-web:1","-B","-c",
-        Path(__file__).with_name("page_worker.py").read_text()]
+    command=browser_command()
     with _session(root,site,spec) as (expires,state):
         vault_binding=state.pop("vault_binding",None)
         budget=_Budget(transport)
