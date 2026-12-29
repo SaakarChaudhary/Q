@@ -18,7 +18,7 @@ with TemporaryDirectory() as tmp, patch.object(Path,'home',return_value=Path(tmp
     spaces=w.component('spaces')
     tool=w.space_entries
     def publish(title):
-        app.write_text(json.dumps(dict(title=title,html='subscriptions',expires=4102444800)))
+        app.write_text(json.dumps(dict(id=key,title=title,html='subscriptions',expires=4102444800,updated=100,version='1'*64)))
     def call(action,**args):
         return json.loads(spaces.handle(w,lambda:('q','777','1'),dict(id=key,action=action,**args)))
     def broker(delay):
@@ -70,6 +70,18 @@ with TemporaryDirectory() as tmp, patch.object(Path,'home',return_value=Path(tmp
         assert tool.continuation('777','4','make it annual') is None
         assert tool.matches_notice('Music USD 9 monthly next renewal 2027-04-04',data)
         assert not tool.matches_notice('Music USD 8 monthly next renewal 2027-04-04',data)
+        assert tool.matches_notice('Music is USD 9 monthly, renews on 4 April 2027. whats that over a year?',data)
+        assert not tool.matches_notice('Music is USD 9 monthly or annual, renews on 4 April 2027',data)
+        assert not tool.matches_notice('Music is USD 9 yearly, renews on 4 April 2027. whats that per month?',data)
+        tool.remember('777','5','Audio Club is USD 9 monthly, renews on 4 April 2027. whats that over a year?')
+        tool.begin('777','5')
+        msg='add this to my subscriptions space'
+        tool.remember('777','6',msg)
+        tool.continuation('777','6',msg)
+        row=tool.stated_plan('777','6')
+        assert row==dict(data,name='Audio Club')
+        assert 'Added' in tool.save_stated(w,'777','6',row)
+        assert 'Already saved' in tool.save_stated(w,'777','6',row)
         publish('Packing')
         state.write_text(json.dumps(dict(revision='e'*32,value=dict(trip=dict(items=['Hat'])))))
         assert call('entry_add',fields='{"value":"Boots"}',**turn('add boots to packing'))['verified']

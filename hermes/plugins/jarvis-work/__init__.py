@@ -582,13 +582,15 @@ async def _dispatch_turn(event,gateway,**kwargs):
             and not work.voice._QUIET.search(event.text or '')):
         adapter=gateway._delivery_adapter_for(event.source)
         start_reaction(adapter,str(event.source.chat_id),str(event.message_id),working_emoji(event.text))
-    if decision and decision.get("_quick") in ("space_correction","health","duplicates"):
+    if decision and decision.get("_quick") in ("space_correction","health","duplicates","stated"):
         try:
             args=(work,str(event.source.chat_id))
             with work.db() as c:
                 work.conversation.observe(c,str(event.source.chat_id),event.message_id,event.reply_to_message_id,
                                            event.text or "",remember_words=False)
-            if decision["_quick"]=="duplicates":
+            if decision["_quick"]=="stated":
+                answer=await asyncio.to_thread(_thread_call,work.space_entries.save_stated,*args,event.message_id,decision['row'])
+            elif decision["_quick"]=="duplicates":
                 answer=await asyncio.to_thread(_thread_call,work.initiative.duplicates,*args)
             elif decision["_quick"]=="health":
                 answer=await asyncio.to_thread(_thread_call,work.initiative.health,*args)
@@ -1030,6 +1032,9 @@ def incoming(event,gateway,**kwargs):
                 body=sent('q').get(f'{owner}:{reply}',{}).get('t')
                 if isinstance(body,str) and len(body)<=600 and not work.SECRET.search(body):
                     work.space_entries.bind_source(owner,event.message_id,body)
+            stated=work.space_entries.stated_plan(owner,event.message_id) if not reply else None
+            if stated:
+                return dict(_quick='stated',row=stated)
             if correction:
                 return dict(_quick='space_correction',request=correction)
             if not reply and work.initiative.REPEATS.fullmatch(event.text):

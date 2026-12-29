@@ -342,6 +342,49 @@ def matches_notice(source,row):
     if len(amounts)!=1:return False
     unit,value=amounts[0]
     if {'₹':'INR','€':'EUR','£':'GBP'}.get(unit,unit.upper())!=row['currency'] or value!=row['amount']:return False
+    # A comparison horizon is not a payment cadence. Bind units to the price
+    # or an explicit billing word, and reject contradictory plan frequencies.
+    terms=re.split(r"[.!?]\s+(?:what|how|can|could|would)\b",text,1)[0]
+    terms=re.sub(r"\b(?:over|across|for|in) (?:a|one|the|an entire|the whole) (?:year|month)\b","",terms)
     cycles={'monthly' if x in ('monthly','month') else 'annual' for x in
-            re.findall(r'\b(monthly|month|annual|annually|yearly|year)\b',text)}
+            re.findall(r'\b(monthly|month|annual|annually|yearly|year)\b',terms)}
     return cycles=={row['cycle']}
+
+
+def stated_plan(chat,anchor):
+    """Extract a single fully specified charge from an adjacent owner turn."""
+    turn=_turns.get((chat,str(anchor)))
+    if not turn or not re.fullmatch(r'(?i)(?:add|save|track|put) (?:this|it|that) (?:to|in|into) (?:my |the )?subscriptions(?: space)?[.!? ]*',turn[1].strip()):
+        return
+    body=turn[2].get('source','')
+    m=re.fullmatch(r"(?i)([\w][\w +&.-]{0,60}?) (?:is|costs) (₹|INR|GBP|USD|EUR|€|£)\s*(\d+(?:\.\d{1,2})?) (monthly|yearly|annual|annually|a month|a year),? (?:renews|next renewal)(?: on)? (\d{1,2} [a-z]+ 20\d\d|20\d\d-\d\d-\d\d)(?:[.?!]|[.?!] (?:how|what)[^.!?]*\?)?",body.strip())
+    if not m:return
+    name,unit,amount,period,date=m.groups()
+    if re.search(r"(?i)\b(?:if|maybe|assume|suppose|example|say|imagine|what|think|guess|was|fake|trial)\b",name):return
+    for fmt in ('%Y-%m-%d','%d %B %Y','%d %b %Y'):
+        try:
+            day=datetime.datetime.strptime(date,fmt).date()
+            break
+        except ValueError:pass
+    else:return
+    row=dict(name=name.strip(),amount=amount,currency={'₹':'INR','€':'EUR','£':'GBP'}.get(unit,unit.upper()),
+             cycle='monthly' if period.lower() in ('monthly','a month') else 'annual',date=day.isoformat())
+    if matches_notice(body,row):return row
+
+
+def save_stated(w,chat,anchor,row):
+    ident=lambda:('q',chat,str(anchor))
+    spaces=w.component('spaces')
+    def call(action,**args):
+        return spaces.dispatch(w,ident,dict(action=action,**args))
+    options=[a['id'] for a in call('list') if a['title'].strip().casefold()=='subscriptions']
+    if len(options)!=1:return 'Which Space should I use? I couldn’t identify a single Subscriptions Space.'
+    key=options[0]
+    page=call('entries',id=key,collection='subscriptions')
+    if page.get('total',31)>30:return 'I couldn’t check every saved subscription. I left the list unchanged.'
+    hits=[e['fields'] for e in page['entries'] if label(e['fields'])==label(row)]
+    if hits and hits!=[row]:
+        return f"{row['name']} is already saved with different details. Should I update that entry?"
+    if not hits:
+        call('entry_add',id=key,revision=page['revision'],collection='subscriptions',fields=json.dumps(row))
+    return (('Already saved ' if hits else 'Added ')+row['name']+f" in Subscriptions at {row['currency']} {row['amount']} {row['cycle']}. Next renewal {row['date']}.")
