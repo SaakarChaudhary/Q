@@ -27,6 +27,8 @@ class Live(unittest.TestCase):
         index=Keywords(rows)
         self.addCleanup(index.db.close)
         self.assertEqual(index.find('release','app'),['a'])
+        self.assertEqual(index.relevance('app',['deployed'])('a'),(1.,1))
+        self.assertEqual(index.relevance('app',['unrelated'])('a'),(0.,0))
         with tempfile.TemporaryDirectory() as td:
             root=Path(td)
             raw=json.dumps(rows).encode()

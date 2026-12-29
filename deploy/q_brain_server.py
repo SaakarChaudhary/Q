@@ -77,13 +77,15 @@ def serve(index=Path('/index'),ipc=Path('/ipc'),hybrid=False,backend=None,embedd
             try:hits=future.result(timeout=.025)
             except SearchTimeout:pass
         scores={}
+        relevance=backend.relevance(project,terms) if backend else None
         for i,sim in enumerate(matrix @ query):
             k=keys[i]
             r=records[k]
             if r['project']!=project or (r['expires'] and r['expires']<=time.time()):continue
             overlap=len(memberships[i].intersection(terms))/len(terms)
-            if sim<.42 and overlap<.5:continue
-            scores[k]=float(sim)+.32*overlap+.15*(k in hits)+.04*(r.get('kind')=='correction')
+            strength,count=relevance(k) if relevance else (0,0)
+            if sim<.42 and overlap<.5 and not (count>=2 and strength>=.42):continue
+            scores[k]=float(sim)+.86*strength+.32*overlap+(.06 if backend else .15)*(k in hits)+.04*(r.get('kind')=='correction')
         if not scores:return []
         related=records[max(scores,key=scores.get)].get('related',{})
         return sorted(scores,key=lambda k:scores[k]+.06*(k in related),reverse=True)

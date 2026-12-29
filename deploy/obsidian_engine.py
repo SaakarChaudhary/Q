@@ -1,4 +1,6 @@
 """Offline, rebuildable keyword + semantic index for Q's Obsidian notes."""
+import collections
+import math
 import json
 import os
 from pathlib import Path
@@ -7,13 +9,57 @@ import sqlite3
 import sys
 import time
 
+# Normalize common changes of tense and vocabulary without changing the
+# literal matches or exposing any stored document outside its project.
+_CONCEPTS={word:group[0] for group in (
+    ('restore','restored','restoring','restoration','recover','recovery','resume','resuming'),
+    ('collect','capture','ingest','ingestion','import','importing','collection'),
+    ('release','deployment','deployed','deploy','rollout'),
+    ('browser','browsing','chromium','playwright'),
+    ('website','webpage','site'),
+    ('server','host','vps'),
+    ('fault','failure','failed','error','errors'),
+    ('store','stored','save','saved','persist','persistent','persistence'),
+    ('approval','permission','consent','authorization'),
+    ('price','pricing','cost','costs'),
+    ('removed','remove','deleted','deletion','delete'),
+    ('export','exported','exporting','exports'),
+    ('download','downloaded','downloads'),
+    ('upload','uploaded','uploads'),
+    ('investigation','investigated','audit','audited'),
+    ('report','recap','summary','summaries'),
+    ('correct','correction','corrected','fix','fixed'),
+) for word in group}
+
+
+def concept(word):
+    word=word.lower()
+    if word in _CONCEPTS:return _CONCEPTS[word]
+    if word.endswith('s') and len(word)>4 and not word.endswith(('ss','us','is')):word=word[:-1]
+    return _CONCEPTS.get(word,word)
+
+
 class Keywords:
     def __init__(self,rows):
+        self.vocab={key:{concept(w) for w in re.findall(r'[\w-]{2,48}',r['text'].casefold())} for key,r in rows.items()}
+        counts=collections.Counter(r['project'] for r in rows.values())
+        df=collections.Counter((rows[key]['project'],term) for key,words in self.vocab.items() for term in words)
+        self.weights={pair:1+math.log((1+counts[pair[0]])/(1+n)) for pair,n in df.items()}
         self.db=sqlite3.connect(':memory:',check_same_thread=False)
         self.db.execute("CREATE VIRTUAL TABLE notes USING fts5(slug UNINDEXED, project UNINDEXED, body)")
         self.db.executemany("INSERT INTO notes VALUES (?,?,?)",
                             ((k,r['project'],r['text']) for k,r in rows.items()))
         self.db.commit()
+
+    def relevance(self,project,terms):
+        terms={concept(w) for w in terms if w not in {'find','latest','recent','last','size','did','decisions','decision'}}
+        weights={w:self.weights.get((project,w),1.) for w in terms}
+        total=sum(weights.values()) or 1.
+        def measure(key):
+            matches=self.vocab[key].intersection(weights)
+            score=sum(weights[w] for w in matches)/total
+            return score,len(matches)
+        return measure
 
     def find(self,query,project=None):
         words=re.findall(r'[\w-]{2,48}',query.casefold())[:10]
