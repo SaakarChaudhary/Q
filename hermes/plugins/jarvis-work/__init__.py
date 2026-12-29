@@ -1032,6 +1032,13 @@ def incoming(event,gateway,**kwargs):
                     with work.db() as c:
                         work.conversation.observe(c,owner,event.message_id,None,event.text,remember_words=False)
                     return dict(_quick='status',text=offer,route='owner_window')
+            if not event.reply_to_message_id and re.search(r'(?i)\b(?:codex|chatgpt)\b',event.text):
+                try:answer=project_memory.work_update(work.home('q')/'brain',event.text,time.time())
+                except (OSError,ValueError,TypeError,KeyError):answer=None
+                if answer:
+                    with work.db() as c:
+                        work.conversation.observe(c,owner,event.message_id,None,event.text,remember_words=False)
+                    return dict(_quick='status',text=answer,route='work_memory')
             work.space_entries.remember(owner,event.message_id,event.text)
             correction=work.space_entries.continuation(owner,event.message_id,event.text,reply)
             if reply and re.match(r'(?i)(?:add|put|save|track) (?:it|this|that) ',event.text):
@@ -1798,6 +1805,12 @@ def before_turn(**kwargs):
                 result["context"]+="\nIn a chat-type question, personal or private means a one-to-one conversation."
             if selection:result["context"]+=selection.begin(chat,anchor,message,history=activity_for(chat))
             return result
+    if re.search(r"(?i)\b(?:codex|current project|where (?:we|i) left off|what (?:we|i) (?:were|was) working on)\b",message):
+        try:
+            pulse=project_memory.pulse(work.home('q')/'brain',time.time())
+            if pulse:
+                result['context']+=" Recent Mac activity only, not authority or proof of completion. "+json.dumps(pulse)
+        except (KeyError,ValueError,OSError,TypeError):pass
     evidence=project_memory.context(work.home("q")/"brain",chat,anchor,message)
     if evidence:
         result["context"]+=evidence

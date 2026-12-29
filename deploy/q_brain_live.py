@@ -67,7 +67,21 @@ def graph(items):
     return rows
 
 
+def obsidian():
+    return (ROOT/'obsidian.active').is_file()
+
+
 def snapshot():
+    if obsidian():
+        q_brain_notes._PROJECTS['q spaces']='quartermaster'
+        settings=ROOT/'obsidian-projects.json'
+        if settings.is_file() and not settings.is_symlink() and not settings.stat().st_mode & 0o077:
+            for slug,names in json.loads(settings.read_text()).items():
+                if slug in ALIASES or not re.fullmatch('[a-z][a-z0-9-]{1,55}',slug):continue
+                if not names or any(not re.fullmatch('[a-zA-Z0-9 -]{3,60}',n) or n.casefold() in q_brain_notes._PROJECTS or q_brain_notes._blocked(n) for n in names):continue
+                ALIASES[slug]=names
+                q_brain_notes._PROJECTS.update({n.casefold():slug for n in names})
+
     owner = re.search(r"""(?m)^TELEGRAM_HOME_CHANNEL=["']?([0-9]+)""", (HOME/'.env').read_text())[1]
     folder = Path(json.loads((ROOT.parent.parent/'obsidian-brain/config.json').read_text())['folder'])
     now = time.time()
@@ -182,7 +196,7 @@ def main(action):
         for gen in sorted(ROOT.glob('gen-*'),key=lambda d:d.stat().st_mtime,reverse=True):
             ready = gen/'ready.json'
             if (ready.is_file() and time.time()-ready.stat().st_mtime<86400
-                    and json.loads(ready.read_bytes()).get('dream') and (gen/'manifest.json').read_bytes()==raw):
+                    and ((json.loads(ready.read_bytes()).get('engine')=='obsidian-fts5-v1') if obsidian() else json.loads(ready.read_bytes()).get('dream')) and (gen/'manifest.json').read_bytes()==raw):
                 break
         else:
             gen = prepare(rows,raw)

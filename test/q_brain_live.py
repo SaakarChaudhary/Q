@@ -20,6 +20,30 @@ import project_memory as memory
 
 
 class Live(unittest.TestCase):
+    def test_obsidian(self):
+        from obsidian_engine import Keywords
+        rows={'a':dict(project='app',text='verified release',id='a',expires=None,source='codex',revision=1700000000000000),
+              'b':dict(project='other',text='verified release',id='b',expires=None,source='chatgpt',revision=1700000000000001)}
+        index=Keywords(rows)
+        self.addCleanup(index.db.close)
+        self.assertEqual(index.find('release','app'),['a'])
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td)
+            raw=json.dumps(rows).encode()
+            (root/'manifest.json').write_bytes(raw)
+            (root/'config.json').write_text(json.dumps(dict(mode='live',index=hashlib.sha256(raw).hexdigest(),
+                valid_until=time.time()+500,owner_enabled=True,projects={'app':['Example'],'other':['Other']})))
+            (root/'config.json').chmod(0o600)
+            now=int(time.time())
+            p=root/'activity.json'
+            p.write_text(json.dumps(dict(state='working',project='app',checked=now,seen=now)))
+            p.chmod(0o600)
+            self.assertIn('Example', memory.work_update(root,'what is codex doing?',now))
+            self.assertIn('no fresh',memory.work_update(root,'what is codex doing?',now+110))
+            self.assertIn('verified release',memory.work_update(root,'whats the latest codex note for Example?',now))
+            self.assertNotIn('verified release',memory.work_update(root,'what is the latest chatgpt note for Example?',now))
+            self.assertIn('verified release',memory.work_update(root,'what is the latest chatgpt note for Other?',now))
+
     def test_skipped_maintenance_is_not_ready(self):
         from types import SimpleNamespace
         def invoke(cmd, **kwargs):

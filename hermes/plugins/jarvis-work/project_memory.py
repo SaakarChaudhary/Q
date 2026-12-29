@@ -184,3 +184,48 @@ def context(root,chat,mid,text):
                     "claiming a task or payment completed.\n"+json.dumps(evidence,ensure_ascii=False))
     except (OSError,TypeError,ValueError,KeyError):pass
     return ''
+
+
+def pulse(root,now):
+    """A short-lived status only. Never expose prompt text, filenames or tool arguments."""
+    path=root/'activity.json'
+    if path.is_symlink() or not path.is_file() or path.stat().st_size>1500 or path.stat().st_mode&0o077:return
+    data=json.loads(path.read_bytes())
+    if not 0<=now-data['checked']<=95:return
+    if not 0<=now-data['seen']<=900:return
+    state={'working':'was working','interrupted':'was interrupted','finished':'finished a turn',
+           'started':'started a turn'}.get(data['state'])
+    cfg=config(root)
+    names=cfg.get('projects',{}).get(data['project'])
+    if not names or not state:return
+    category=data.get('topic')
+    if category not in ('shared memory','browser automation','design','deployment','testing','research','implementation','planning'):category=None
+    return dict(project=names[0],state=state,age=int(now-data['seen']),seen=data['seen'],topic=category)
+
+
+def work_update(root,text,now):
+    """Private Telegram only. Show source freshness without sending a transcript to the model."""
+    if not isinstance(text,str) or len(text)>180:return
+    text=' '.join(text.lower().replace('’',"'").split()).rstrip(' ?!.')
+    live=re.fullmatch(r"(?:what(?:'s|s| is) (?:happening|going on) (?:in|on) codex|what(?:'s|s| is) codex (?:doing|working on)|what (?:am i|was i) (?:doing|working on) (?:on|in) codex)(?: right now| now| lately| today)?",text)
+    recent=re.fullmatch(r"(?:what(?:'s|s| is) (?:the |my )?(?:last|latest|most recent) (codex|chatgpt) (?:update|note|handoff|decision)(?: for| on| about)?|what did (codex|chatgpt) last (?:say|do|change)(?: for| on| about)?) ?(.*)",text)
+    if not (live or recent):return
+    cfg=config(root)
+    if cfg.get('mode')!='live':return 'Project memory is unavailable. I can’t verify recent activity.'
+    if live:
+        item=pulse(root,now)
+        if not item:return 'I have no fresh Codex activity from the Mac. That doesn’t establish whether work finished.'
+        topic=' on '+item['topic'] if item['topic'] else ''
+        return f"Codex {item['state']}{topic} in {item['project']} {item['age']} seconds ago. I haven’t verified the outcome."
+    source=recent[1] or recent[2]
+    query=recent[3]
+    selected=scope(cfg,query)
+    if not selected:
+        return 'Which project should I check? I can only see selected ChatGPT handoffs.' if source=='chatgpt' else 'Which project should I check?'
+    rows=[r for r in _records(root,selected).values() if r.get('source')==source]
+    if not rows:
+        return 'No matching ChatGPT handoff in Obsidian. I can’t see your full ChatGPT history.' if source=='chatgpt' else 'No matching Codex note in the current Obsidian index.'
+    row=max(rows,key=lambda r:r['revision'])
+    day=time.strftime('%d %b %Y',time.gmtime(row['revision']/1e6))
+    label='ChatGPT handoff' if source=='chatgpt' else 'Codex note'
+    return f"{label} · {selected['aliases'][0]} · {day}\n{row['text'][:400]}"

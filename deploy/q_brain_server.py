@@ -42,13 +42,13 @@ class Brain:
         return list(dict.fromkeys(r['slug'] for r in rows if r.get('source_id')=='default'))
 
 
-def serve(index=Path('/index'),ipc=Path('/ipc'),hybrid=False):
+def serve(index=Path('/index'),ipc=Path('/ipc'),hybrid=False,backend=None,embeddings=None):
     os.umask(0o077)
     raw=(index/'manifest.json').read_bytes()
     digest=hashlib.sha256(raw).hexdigest()
     records=json.loads(raw)
     if not hybrid and len({x['project'] for x in records.values()})!=1:raise ValueError('One project per index')
-    brain=Brain()
+    brain=backend or Brain()
     signal.alarm(45)
     brain.find('readiness')
     signal.alarm(0)
@@ -59,7 +59,7 @@ def serve(index=Path('/index'),ipc=Path('/ipc'),hybrid=False):
         executor=ThreadPoolExecutor(max_workers=1)
         pending=None
         keys=list(records)
-        matrix=np.array(q_brain_vectors.encode([records[k]['text'] for k in keys]),dtype=np.float32)
+        matrix=embeddings if embeddings is not None else np.array(q_brain_vectors.encode([records[k]['text'] for k in keys]),dtype=np.float32)
         memberships=[set(re.findall(r'[\w-]{2,48}',records[k]['text'].casefold())) for k in keys]
 
     def rank(project,terms):
@@ -68,7 +68,7 @@ def serve(index=Path('/index'),ipc=Path('/ipc'),hybrid=False):
         # slow database never queues a backlog of private search requests.
         future=None
         if pending is None or pending.done():
-            pending=future=executor.submit(brain.find,' '.join(terms))
+            pending=future=executor.submit(brain.find,' '.join(terms),*([project] if backend else []))
         hits=[]
         terms=[t for t in terms if t not in {'decide','decided','handle','handled','history','suggest','discuss','happened','project','plan','ideas','previously','changed','recommend'}] or terms
 
@@ -104,7 +104,7 @@ def serve(index=Path('/index'),ipc=Path('/ipc'),hybrid=False):
                 if hybrid:active=rank(data['project'],terms)
                 self.wfile.write(json.dumps(active[:3]).encode()+b'\n')
             except (OSError,ValueError,KeyError,TypeError):
-                if brain.proc.poll() is not None:os._exit(1)
+                if not backend and brain.proc.poll() is not None:os._exit(1)
             finally:signal.alarm(0)
 
     path=ipc/'brain.sock'

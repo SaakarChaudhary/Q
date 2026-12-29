@@ -29,7 +29,7 @@ _KINDS = {"decision": "Decisions", "outcome": "Outcomes",
           "correction": "Corrections", "finding": "Findings"}
 _DETAILS = {"What changed": "changes", "Why": "reason", "Verification": "verification",
             "Open questions and next steps": "remaining", "Files and deliverables": "artifacts"}
-_NAME = re.compile(r"(\d{4}-\d\d-\d\d \d{6}) (Codex|Hermes) ([a-f0-9]{16})\.md")
+_NAME = re.compile(r"(\d{4}-\d\d-\d\d \d{6}) (Codex|Hermes|ChatGPT) ([a-f0-9]{16})\.md")
 _FIELDS = {"source", "created", "project", "kind", "topics", "tags"}
 # Backstop for accidental disclosure, including normalized forms of pasted text.
 _BLOCK = re.compile(
