@@ -24,3 +24,12 @@ assert "₹7,846.90" in q["remainder"](text, body)
 for modified in (body[:-1],body.replace("₹", "$",1),body+" revised",body.replace("22,419.7","2")):
     assert not q["remainder"](text, modified)
 assert not q["remainder"](text+" and send it", body)
+
+from unittest.mock import patch
+with patch("time.time", side_effect=[100.25,100.5]):
+    for kind, turn in [("reasoning","a"), ("text","a"), ("text","a"), ("text","b")]:
+        p["stream"](turn_id=turn, iteration=1, kind=kind, delta="private")
+for turn in ("b","a"):
+    p["provider"](turn_id=turn, api_call_count=1, started_at=100, api_duration=1)
+assert "First text (2) 0.375s / 0.500s" in p["report"]()
+assert not p["_first"]

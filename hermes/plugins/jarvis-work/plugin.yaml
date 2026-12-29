@@ -10,3 +10,4 @@ provides_hooks:
   - post_api_request
   - api_request_error
   - post_tool_call
+  - on_stream_delta
