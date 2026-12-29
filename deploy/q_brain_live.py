@@ -49,21 +49,40 @@ def graph(items):
     for item in items:
         key = hashlib.sha256((item['project']+'/'+item['id']).encode()).hexdigest()[:32]
         rows['notes/'+key] = item
-    tags = {k: TOPICS.intersection(re.findall('[a-z]+', r['text'].lower())) for k,r in rows.items()}
-    # Use corroborating uncommon terms for subjects beyond the fixed
-    # taxonomy. Only the relationship type leaves the matching step.
-    words = {k:set(re.findall(r'[a-z]{5,}',r['text'].lower())) for k,r in rows.items()}
-    freq = collections.Counter((rows[k]['project'],w) for k,v in words.items() for w in v)
+    # Notes with identical topic sets have the same topic-only ranking.
+    # Keep four candidates so removing the query note still leaves three.
+    groups=collections.defaultdict(list)
+    postings=collections.defaultdict(list)
+    terms={}
+    tags={}
     for k,r in rows.items():
-        edges = [(len(tags[k]&tags[j]),j) for j,t in rows.items()
-                 if k!=j and t['project']==r['project'] and tags[k]&tags[j]]
-        for j,t in rows.items():
-            if k==j or t['project']!=r['project'] or tags[k]&tags[j]:continue
-            common = {w for w in words[k]&words[j] if freq[r['project'],w]<=8}
-            if len(common)>=3 and len(common)>=.15*min(len(words[k]),len(words[j])):
-                edges.append((len(common)/2,j))
-        r['related'] = {j:sorted(tags[k]&tags[j]) or ['shared terminology']
-                        for _,j in sorted(edges,reverse=True)[:3]}
+        project=r['project']
+        words=set(re.findall('[a-z]+',r['text'].lower()))
+        tags[k]=frozenset(TOPICS & words)
+        groups[project,tags[k]].append(k)
+        terms[k]={w for w in words if len(w)>=5}
+        for word in terms[k]:
+            postings[project,word].append(k)
+    buckets=collections.defaultdict(list)
+    for (project,topics),members in groups.items():
+        if topics:
+            buckets[project].append((topics,sorted(members,reverse=True)[:4]))
+    for (project,topics),members in groups.items():
+        common=sorted(((len(topics & other),j)
+                       for other,peers in buckets[project] if topics & other
+                       for j in peers),reverse=True)[:4] if topics else []
+        for k in members:
+            edges=[e for e in common if e[1]!=k]
+            # Count only words shared by at most eight records in this project.
+            overlap=collections.Counter()
+            for w in terms[k]:
+                peers=postings[project,w]
+                if 1<len(peers)<=8:overlap.update(peers)
+            for j,count in overlap.items():
+                if j!=k and count>=3 and not topics & tags[j] and count>=.15*min(len(terms[k]),len(terms[j])):
+                    edges.append((count/2,j))
+            rows[k]['related']={j:sorted(topics & tags[j]) or ['shared terminology']
+                               for _,j in sorted(edges,reverse=True)[:3]}
     return rows
 
 
@@ -145,11 +164,17 @@ def publish(gen, raw, rows, old):
         cfg = dict(index=digest, projects=ALIASES, mode='live', owner_enabled=True,
                    since=old.get('since',int(time.time())), suppressed=old.get('suppressed',[]),
                    valid_until=int(time.time())+3600)
-        link = PROFILE/'new.sock'
-        link.unlink(missing_ok=True)
-        link.symlink_to(gen/'ipc/brain.sock')
-        link.replace(PROFILE/'brain.sock')
-        write(PROFILE/'manifest.json',raw)
+        target = gen/'ipc/brain.sock'
+        socket_path = PROFILE/'brain.sock'
+        if not socket_path.is_symlink() or os.readlink(socket_path)!=str(target):
+            link = PROFILE/'new.sock'
+            link.unlink(missing_ok=True)
+            link.symlink_to(target)
+            link.replace(socket_path)
+        # A heartbeat refreshes the config lease, not an unchanged data file.
+        manifest=PROFILE/'manifest.json'
+        if manifest.is_symlink() or not manifest.is_file() or manifest.read_bytes()!=raw:
+            write(manifest,raw)
         write(path,json.dumps(cfg).encode())
     except Exception:
         if previous and previous != gen.name.encode():

@@ -271,4 +271,23 @@ def register(w,identity,goals,private_read=None):
             return json.dumps(dict(error='Rate limited. Do not retry now.'))
         except Exception as exc:
             return json.dumps(dict(error=str(exc) if type(exc) is ValueError else 'Read unavailable. No action was submitted.'))
+    handle.reader=reader
     return handle
+
+
+_CONTROL=re.compile(r"(?i)(?:ok(?:ay)?[, ]+|please |can you |could you )?(?:(?P<close>close (?:your |the )?(?:public )?browser(?: session)?(?: for now| and clear (?:the |that )?session)?)|(?P<routes>(?:show(?: me)?|list) (?:my |the )?(?:saved|learned) browser routes)|(?P<title>(?:what(?:'s| is|s) (?:the )?(?:current )?(?:browser )?page title in (?:your |the )?browser|what page (?:is open|are you on) in (?:your |the )?browser)))")
+
+
+def direct(reader,owner,action):
+    if action=='close':
+        if reader.execute(owner,dict(action='close')).get('closed'):
+            return 'Closed the public browser and cleared the session.'
+    elif action=='routes':
+        routes=reader.execute(owner,dict(action='routes'))['untrusted_routes']
+        if not routes:return 'No saved browser routes.'
+        return 'Saved browser routes\n'+'\n'.join(r['untrusted_title'][:110]+' · '+r['host'] for r in routes)
+    elif action=='title':
+        result=reader.execute(owner,dict(action='inspect'))
+        page=result['untrusted_page']
+        return (page['title'] or 'Untitled page')+'\n'+page['url']
+    raise ValueError('No browser receipt.')

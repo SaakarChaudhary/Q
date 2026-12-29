@@ -1,6 +1,9 @@
 """Exercise only the selected release code, never real owner state or transports."""
 from pathlib import Path
+from concurrent.futures import ThreadPoolExecutor
 import argparse
+import os
+import py_compile
 import shutil
 import subprocess
 import sys
@@ -42,8 +45,18 @@ def exercise(installed):
         tests.mkdir()
         for name in (*fixtures,"jarvis_work_audit"):
             shutil.copyfile(base/"test"/(name+".py"),tests/(name+".py"))
-        for name in fixtures:
+        # Compile the verified staging copy once. Checked hashes invalidate
+        # bytecode even if a fixture replaces a source with a same-size file.
+        for source in staging.glob("*.py"):
+            py_compile.compile(str(source),doraise=True,
+                               invalidation_mode=py_compile.PycInvalidationMode.CHECKED_HASH)
+        def run_fixture(name):
             subprocess.run([sys.executable,"-B",str(tests/(name+".py"))],cwd=tmp,check=True,timeout=120)
+        # Each suite still gets its own Python process and temporary owner.
+        workers=min(2,os.cpu_count() or 1)
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            for _ in pool.map(run_fixture,fixtures):
+                pass
 
 
 if __name__=="__main__":

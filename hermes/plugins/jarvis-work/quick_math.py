@@ -1,5 +1,5 @@
 """Stateless private calculations. Empty string delegates the entire turn."""
-from decimal import Decimal, ROUND_HALF_UP, localcontext
+from decimal import Decimal, ROUND_HALF_UP, ROUND_CEILING, localcontext
 import re
 
 NUM = r"(?:0|[1-9][0-9]{0,8})(?:\.[0-9]{1,4})?"
@@ -158,10 +158,11 @@ def _amount(name):
     return rf"(?P<{name}_unit>{CURRENCY})? ?(?P<{name}>{AMOUNT})"
 
 
-def _money(t):
+def _price_patterns():
     price, budget = _amount("price"), _amount("budget")
     calls = (rf"(?P<count>{COUNT}) calls(?: per day| a day| daily|/day)"
              rf"(?: for | [x×] )(?P<days>{COUNT}) days")
+    volume = rf"(?P<count>{COUNT}) calls(?: per day| a day| daily|/day)(?: for |, ?| [x×] )(?P<days>{COUNT}) days(?: a month| per month)?"
     length = rf"(?P<length>{NUM}) ?{MIN}(?: each| per call|/call)"
     rate = rf"{price}(?: per |/| a ){MIN}"
     cost = r"(?:total cost|cost|how much(?: does it cost)?|what(?:'s| is) the (?:total )?cost)"
@@ -169,7 +170,7 @@ def _money(t):
     daily = rf"(?:my )?budget(?: is| of)? {budget} (?:for|over|across) (?P<days>{COUNT}) days"
     spent = rf"(?:my )?budget(?: is| of)? {budget}{SEP}(?:i )?(?:spent|used) {_amount('spent')}"
     remaining = r"(?:how much (?:is )?left|what(?:'s| is) left|balance|remaining)"
-    for pattern in (
+    return tuple(re.compile(pattern) for pattern in (
         rf"{split}(?:{SEP}(?:how much (?:per (?:person|head)|each)|per (?:head|person)|each))?",
         rf"{daily}{SEP}(?:how much (?:per|a) day|daily budget)",
         rf"{spent}(?:{SEP}{remaining})?",
@@ -177,8 +178,16 @@ def _money(t):
         rf"(?:{cost} (?:of |for )?)?(?P<length>{NUM}) ?{MIN} (?:at|@|[x×]) {rate}(?:{SEP}{cost})?",
         rf"(?:{cost} (?:of |for )?)?(?P<count>{COUNT}) (?:items|tickets|people|guests|units) (?:at|@) {price} each(?:{SEP}{cost})?",
         rf"cost(?: is)? {price}{SEP}(?P<margin>{NUM})% (?:gross )?margin{SEP}(?:selling price|what (?:price|should i charge))",
-    ):
-        m = re.fullmatch(pattern, t)
+        rf"{volume}{SEP}{length}{SEP}(?:at |@ )?{rate}{SEP}(?:what (?:should (?:i|we) (?:quote|charge)|do (?:i|we) quote) (?:for|at) (?:a )?)?(?P<margin>{NUM})% (?:gross )?margin",
+    ))
+
+
+_PRICES = _price_patterns()
+
+
+def _money(t):
+    for pattern in _PRICES:
+        m = pattern.fullmatch(t)
         if not m:
             continue
         fields = m.groupdict()
@@ -188,7 +197,7 @@ def _money(t):
             return ""
         symbol = next(iter(units), "")
 
-        def number(key):
+        def number(key,fields=fields):
             return Decimal(fields.get(key, "1").replace(",", ""))
 
         if "spent" in fields:
@@ -203,6 +212,13 @@ def _money(t):
             margin = number("margin")
             if margin >= 100 or not number("price"):
                 return ""
+            if "days" in fields:
+                minutes = number("days") * number("count") * number("length")
+                if not minutes:return ""
+                cost = minutes * number("price")
+                quote = (cost * 100 / (100 - margin)).quantize(Decimal("0.01"), rounding=ROUND_CEILING)
+                return (f"{_format(minutes)} minutes cost {symbol}{_format(cost)}. "
+                        f"Quote at least {symbol}{_format(quote)} for a {_format(margin)}% gross margin on call costs, before overhead.")
             return f"Selling price ≈ {symbol}{_format(number('price') * 100 / (100 - margin))}."
         quantity = number("count") * number("days") * number("length")
         usage = f"{_format(quantity)} minutes. " if "days" in fields else ""
@@ -212,7 +228,7 @@ def _money(t):
 
 def answer(text):
     """Return a local answer only when one grammar accounts for the full input."""
-    if not isinstance(text, str) or not text or len(text) > 280 or not text.isprintable():
+    if not isinstance(text, str) or not text or len(text) > 280 or not text.isprintable() or not re.search("[0-9]|noon|midnight",text,re.I):
         return ""
     t = re.sub(" +", " ", text.strip().lower().replace("’", "'"))
     t = re.sub(r"[?.]$", "", t)

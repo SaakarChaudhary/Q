@@ -36,6 +36,12 @@ with TemporaryDirectory() as tmp, patch.object(Path,'home',return_value=Path(tmp
                   renewalNoticesV1={'private':123})
     state.write_text(json.dumps(dict(revision='a'*32,value=original)))
     data=dict(name='Music',amount='9',currency='USD',cycle='monthly',date='2027-04-04')
+    assert tool.lookup("show my subscriptions and add Prime") is None
+    assert tool.lookup("when does my plan renew and cancel it") is None
+    ask=tool.lookup("what does my subscriptions space show for Original now?")
+    view=tool.subscription_view(w,'777','19',ask)
+    assert 'Original' in view and 'internal' not in view and 'private' not in view
+    assert not tool.subscription_view(w,'777','19',('item','orig'))
     with patch.object(tool.time,'sleep',broker):
         def turn(text):
             tool.remember('777','1',text)

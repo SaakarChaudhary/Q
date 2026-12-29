@@ -1,6 +1,7 @@
 """Optional project evidence. The private owner controls source files and rollout."""
 import asyncio
 from collections import OrderedDict
+from functools import lru_cache
 import hashlib
 import json
 import logging
@@ -53,18 +54,46 @@ def eligible(root,text):
     except (OSError,ValueError,TypeError,KeyError):pass
 
 
-def _records(root,cfg):
-    path=root/'manifest.json'
-    if path.is_symlink() or path.stat().st_size>4_000_000:return {}
+@lru_cache(maxsize=1)
+def _projection(path,digest,version):
+    """Cache immutable-by-convention rows, never a policy decision or query."""
     raw=path.read_bytes()
-    if hashlib.sha256(raw).hexdigest()!=cfg['index']:return {}
-    rows=json.loads(raw)
-    if cfg.get('mode')=='live' and isinstance(rows,dict):
-        rows={k:r for k,r in rows.items() if isinstance(r,dict) and r.get('project')==cfg['project']}
-    if not isinstance(rows,dict) or any(not isinstance(r,dict) or r.get('project')!=cfg['project'] for r in rows.values()):return {}
+    if hashlib.sha256(raw).hexdigest()!=digest or _version(path)!=version:
+        return {}
+    data=json.loads(raw)
+    groups={}
+    if not isinstance(data,dict):return {}
+    for key,row in data.items():
+        if not isinstance(row,dict) or not isinstance(row.get('project'),str):return {}
+        groups.setdefault(row['project'],{})[key]=row
+    return groups
+
+
+def _version(path):
+    st=path.stat()
+    return st.st_dev,st.st_ino,st.st_size,st.st_mtime_ns,st.st_ctime_ns
+
+
+def _groups(root,cfg):
+    path=root/'manifest.json'
+    if path.is_symlink():return {}
+    version=_version(path)
+    if version[2]>4_000_000:return {}
+    groups=_projection(path,cfg['index'],version)
+    if cfg.get('mode')!='live' and len(groups)>1:return {}
+    return groups
+
+
+def visible(rows,cfg):
+    # Reapply withdrawal and expiry on every access, even on a cache hit.
     blocked=set(cfg.get('suppressed',[]))
+    now=time.time()
     return {slug:r for slug,r in rows.items() if r['id'] not in blocked and
-            (r['expires'] is None or r['expires']>time.time())}
+            (r['expires'] is None or r['expires']>now)}
+
+
+def _records(root,cfg):
+    return visible(_groups(root,cfg).get(cfg['project'],{}),cfg)
 
 
 def terms(text,rows,aliases=()):

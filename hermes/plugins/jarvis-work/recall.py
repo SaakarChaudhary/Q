@@ -396,7 +396,7 @@ def archive(w,chat,anchor,turns,ids=None):
     # Gateway-delivered updates and short direct replies can bypass the agent transcript.
     index=w.home('q')/'state/rich_sent_index.json'
     try:
-        recent=json.loads(index.read_text())
+        recent=w.sent_index(index)
         seen={d[2].split(' / Q: ')[-1] for d in docs}
         deliveries={}
         for key,entry in list(recent.items())[-300:]:
@@ -472,8 +472,7 @@ def signature(w):
     folder=w.home('q')
     def version(p):
         try:
-            st=p.stat()
-            return st.st_dev,st.st_ino,st.st_size,st.st_mtime_ns,st.st_ctime_ns
+            return w.file_version(p)
         except OSError:return None
     return tuple(version(folder/f) for f in ('state.db','state.db-wal','state/rich_sent_index.json'))
 

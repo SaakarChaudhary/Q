@@ -5,7 +5,7 @@ import { existsSync, statSync, readdirSync, mkdtempSync, mkdirSync, readFileSync
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { once } from 'node:events';
-import { miniServer, consumeRenewal, consumeEntry } from './server.mjs';
+import { miniServer, consumeRenewal, consumeEntry, watchHandoffs } from './server.mjs';
 
 const { privateKey, publicKey } = generateKeyPairSync('ed25519');
 const bot = '123456789';
@@ -531,4 +531,23 @@ test('retrying receipt publication preserves the committed revision', async t =>
   assert.equal(existsSync(pending), false);
   assert.deepEqual(JSON.parse(readFileSync(result)).value, { nonce, status: 'saved', revision });
   assert.equal(JSON.parse(readFileSync(path)).revision, revision);
+});
+
+test('pending entries are drained at startup and after publication', async t => {
+  const local = await fixture(t);
+  const { stage, pending, result } = entryBroker(local);
+  const a1 = stage({ value: { items: ['A'] } });
+  const stop = watchHandoffs(local.appDir, local.stateDir);
+  t.after(stop);
+  const first = JSON.parse(readFileSync(result)).value;
+  assert.equal(first.nonce, a1.nonce);
+  assert.equal(first.status, 'saved');
+  const a2 = stage({ revision: first.revision, value: { items: ['B'] } });
+  for (let n = 0; n < 100 && existsSync(pending); n++) {
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+  const second = JSON.parse(readFileSync(result)).value;
+  assert.equal(second.nonce, a2.nonce);
+  assert.equal(second.status, 'saved');
+  assert.notEqual(second.revision, first.revision);
 });

@@ -14,14 +14,15 @@ import importlib.util
 from functools import lru_cache
 
 def component(name):
-    # These helpers contain code and immutable definitions, never live user state.
+    # Share only within one plugin generation. Helpers with per-call mutable state stay isolated.
     # The cache belongs to this particular work module and plugin generation.
-    if name in ("computer","space_design","next_step","widgets","spaces"):
+    if name in ("computer","space_design","next_step","widgets","spaces","handoff",
+                "watch_events","flight_follow","verified_outcomes"):
         return _shared_helper(name)
     return _load_component(name)
 
 
-@lru_cache(maxsize=5)
+@lru_cache(maxsize=9)
 def _shared_helper(name):
     return _load_component(name)
 
@@ -31,6 +32,28 @@ def _load_component(name):
     mod=importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
+
+def file_version(path):
+    st=path.stat()
+    return st.st_dev,st.st_ino,st.st_size,st.st_mtime_ns,st.st_ctime_ns
+
+
+@lru_cache(maxsize=1)
+def _sent_snapshot(path,version):
+    data=json.loads(path.read_bytes())
+    if version!=file_version(path) or not isinstance(data,dict):
+        raise ValueError("Delivery index changed during read")
+    return data
+
+
+def sent_index(path):
+    """Read-only owner receipt snapshot, invalidated by in-place edits and atomic replacement."""
+    try:
+        if path.is_symlink():return {}
+        return _sent_snapshot(path,file_version(path))
+    except (ValueError,OSError):
+        return {}
+
 
 space_entries=component("space_entries")
 authoring=component("authoring")

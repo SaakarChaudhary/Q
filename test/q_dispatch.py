@@ -54,6 +54,17 @@ class Gateway(unittest.IsolatedAsyncioTestCase):
     async def ask(self,*a,**k):
         return await self.plugin.dispatch_turn(self.event(*a,**k),self.gateway)
 
+    async def test_direct_controls(self):
+        browser=Obj(execute=lambda chat,args:dict(untrusted_routes=[]))
+        self.plugin._browser=Obj(reader=browser)
+        await self.ask(91,'show my saved browser routes')
+        self.assertIn('No saved browser routes',self.answers[-1][1])
+        await self.ask(93,'60 calls a day, 22 days, 3 mins each at ₹3.68 per min, what should i charge for a 35% margin?')
+        self.assertIn('22,419.7',self.answers[-1][1])
+        self.assertIsNone(self.plugin._owner_lookup('777','95','close the browser and then email me'))
+        with self.work.db(readonly=True) as c:
+            self.assertEqual(2,c.execute('select count(*) from conversation_turns join conversation_outputs using(chat,anchor) where partial=0').fetchone()[0])
+
     async def test_owner_diagnostic_receipts(self):
         with patch.object(self.work.component("computer"),"execute",return_value=dict(exit=0,output="55",truncated=False)):
             await self.ask(71,"whats stuck right now?")

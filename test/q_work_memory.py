@@ -30,4 +30,31 @@ with tempfile.TemporaryDirectory() as d:
     cfg['suppressed']=['b']
     (p/'config.json').write_text(json.dumps(cfg))
     assert not get('Compare Alpha and Beta')
-print('PASS cross-project comparison, single-project preparation, sensitive and ambiguous requests')
+    print('PASS cross-project comparison, single-project preparation, sensitive and ambiguous requests')
+
+    # A warm read must still see policy, digest, expiry and replacement changes.
+    cfg.pop('suppressed')
+    selected=pm.scope(cfg,'Alpha')
+    assert list(pm._records(p,selected))==['a']
+    assert not pm._records(p,dict(selected,suppressed=['a']))
+    (p/'manifest.json').write_bytes(raw.replace(b'Prepared',b'Tampered'))
+    assert not pm._records(p,selected)
+    (p/'manifest.json').write_bytes(raw)
+    assert list(pm._records(p,selected))==['a']
+    rows['a']['expires']=time.time()-1
+    replaced=json.dumps(rows).encode()
+    (p/'next').write_bytes(replaced)
+    (p/'next').replace(p/'manifest.json')
+    assert not pm._records(p,dict(selected,index=hashlib.sha256(replaced).hexdigest()))
+    work=load('work_cached',PLUGIN/'work.py')
+    path=p/'sent.json'
+    path.write_text('{"a":1}')
+    assert work.sent_index(path)=={'a':1}
+    (p/'next').write_text('{"a":2}')
+    (p/'next').replace(path)
+    assert work.sent_index(path)=={'a':2}
+    path.write_text('{')
+    assert work.sent_index(path)=={}
+    path.unlink()
+    assert work.sent_index(path)=={}
+    print('PASS invalidation for permissions, malformed files, withdrawals, atomic replacement and expiry')

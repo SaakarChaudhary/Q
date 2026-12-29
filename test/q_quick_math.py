@@ -6,6 +6,9 @@ answer = run_path(str(Path(__file__).resolve().parents[1] /
                       "hermes/plugins/jarvis-work/quick_math.py"))["answer"]
 
 for prompt, expected in [
+    ("60 calls a day, 22 days, 3 mins each at ₹3.68 per min, what should i charge for a 35% margin?", ("3,960","₹14,572.8","₹22,419.7")),
+    ("51 calls a day, 24 days, 2.7 mins each at ₹3.68 per min, what should we quote for a 35% margin?", ("3,304.8", "₹12,161.66", "₹18,710.26")),
+    ("40 calls per day for 20 days, 3 minutes per call at $2/min, 20% gross margin", ("$4,800","$6,000")),
     ("Budget €180 for 6 days, how much per day?", ("€30 per day",)),
     ("I land at 11:40 pm, next flight departs at 12:35 am. Boarding closes 20 minutes early, 12-minute walk. Buffer?", ("23 minutes left",)),
     ("If I leave at 8am and ride 7 km at 18 km/h, when will I reach?", ("8:24 am",)),
@@ -32,6 +35,8 @@ for prompt, expected in [
     assert all(part in result for part in expected), (prompt, result)
 
 for prompt in (
+    "20 calls a day, 5 days, 3 mins each at ₹2 per min, 100% margin",
+    "20 calls a day, 5 days, 3 mins each at ₹2 per min, 30% margin and send the quote",
     "Boarding closes 20 minutes early, 12-minute walk. Buffer?",
     None, "", 1, "8" * 500, "Make that 4 minutes", "Same but at 20 km/h",
     "Actually 5 more guests", "What if we halve the calls?", "How much left?",

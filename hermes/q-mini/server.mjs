@@ -3,7 +3,7 @@ import { createServer } from 'node:http';
 import { createHash, createPublicKey, randomBytes, verify } from 'node:crypto';
 import {
   closeSync, constants, existsSync, fstatSync, linkSync, mkdirSync, openSync, readFileSync, readdirSync,
-  realpathSync, renameSync, unlinkSync, writeFileSync
+  realpathSync, renameSync, unlinkSync, watch, writeFileSync
 } from 'node:fs';
 import { join } from 'node:path';
 
@@ -477,14 +477,34 @@ export function consumeRenewal(appDir, stateDir, id) {
   finally { try { unlinkSync(file); } catch {} }
 }
 
+// Both producers publish complete files by atomic rename. Treat notifications as
+// hints only. A single timer covers startup races, missed notifications and errors.
+export function watchHandoffs(appDir, stateDir, space) {
+  const handlers = new Map([['.entry.pending', () => consumeEntry(appDir, stateDir)]]);
+  if (space) handlers.set('.renewals.pending', () => consumeRenewal(appDir, stateDir, space));
+  function drain(name) {
+    for (const [file, consume] of handlers) {
+      if ((!name || name === file) && existsSync(join(stateDir, file))) consume();
+    }
+  }
+  let watcher;
+  try {
+    watcher = watch(stateDir, { persistent: false }, (event, name) => {
+      if (event === 'rename' && (!name || handlers.has(name))) drain(name);
+    });
+    watcher.on('error', () => watcher.close());
+  } catch { /* Filesystems without notifications use the fallback. */ }
+  const timer = setInterval(drain, 1000).unref();
+  drain();
+  return () => { clearInterval(timer); watcher?.close(); };
+}
+
 if (import.meta.main) {
   const { Q_BOT_ID: bot, Q_OWNER_ID: owner, Q_APP_DIR: appDir, Q_STATE_DIR: stateDir } = process.env;
   const server = miniServer({ bot, owner, appDir, stateDir });
   if (!process.argv.includes('--check-storage')) {
     server.listen(18786, '127.0.0.1');
-    setInterval(() => consumeEntry(appDir, stateDir), 500).unref();
-    const space = process.env.Q_SUBSCRIPTION_SPACE;
-    if (space) setInterval(() => consumeRenewal(appDir,stateDir,space), 1000).unref();
+    server.once('close', watchHandoffs(appDir, stateDir, process.env.Q_SUBSCRIPTION_SPACE));
   }
 }
 

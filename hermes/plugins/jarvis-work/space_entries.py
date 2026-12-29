@@ -64,8 +64,8 @@ def commit(path, version, revision, value):
         with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
             tmp.write(encode(request))
         os.replace(tmp.name, pending)
-        for _ in range(60):
-            time.sleep(.15)
+        for delay in (.01,.02,.04,.08)+(.15,)*59:
+            time.sleep(delay)
             if pending.exists() or not result.exists():
                 continue
             reply = load(result)['value']
@@ -147,8 +147,9 @@ def dispatch(w, chat, anchor, app, a):
         items = []
         offset = a.get('offset',0)
         require(type(offset) is int and offset>=0)
+        query=a.get('query','').casefold()
         for i,row in enumerate(visible):
-            if not row or a.get('query','').casefold() not in encode(row).decode().casefold():
+            if not row or (query and query not in encode(row).decode().casefold()):
                 continue
             if offset:
                 offset -= 1
@@ -388,3 +389,44 @@ def save_stated(w,chat,anchor,row):
     if not hits:
         call('entry_add',id=key,revision=page['revision'],collection='subscriptions',fields=json.dumps(row))
     return (('Already saved ' if hits else 'Added ')+row['name']+f" in Subscriptions at {row['currency']} {row['amount']} {row['cycle']}. Next renewal {row['date']}.")
+
+
+# Read-only shortcuts use the same private entry checks as model-assisted turns.
+_LIST=re.compile(r"(?i)(?:please )?(?:list|show(?: me)?|what(?:'s|s| is) in|what(?: are|'re)) (?:my |the )?subscriptions(?: space| list)?")
+_ITEM=re.compile(r"(?i)(?:what does (?:my |the )?subscriptions(?: space)? (?:show|say) for|show (?:me )?(?:my )?subscription for) (.{1,85}?)(?: now)?")
+_RENEW=re.compile(r"(?i)when does (?:my )?(.{1,85}?) (?:subscription|plan) renew")
+
+
+def lookup(text):
+    text=text.strip().replace('’',"'").rstrip('?.! ')
+    if _LIST.fullmatch(text):return 'list',''
+    match=_ITEM.fullmatch(text) or _RENEW.fullmatch(text)
+    if match and re.fullmatch(r"[\w .+'-]+",match[1]) and not re.search(r'(?i)\b(?:and|then|or|instead|also|but)\b',match[1]):
+        return 'item',match[1].strip().casefold()
+
+
+def subscription_view(w,chat,anchor,request):
+    identity=lambda:('q',chat,str(anchor))
+    spaces=w.component('spaces')
+    apps=[item for item in spaces.dispatch(w,identity,dict(action='list'))
+          if item['title'].strip().casefold()=='subscriptions']
+    if len(apps)!=1:return None
+    action,query=request
+    page=spaces.dispatch(w,identity,dict(action='entries',id=apps[0]['id'],collection='subscriptions'))
+    items=page.get('entries',[])
+    if page.get('total')!=len(items):return None
+    rows=[item['fields'] for item in items]
+    if action=='item':
+        rows=[r for r in rows if label(r)==query]
+        if len(rows)!=1:return None
+    if not rows:return 'Your Subscriptions Space is empty.'
+    lines=[]
+    for row in rows:
+        if set(row)!=FIELDS or any(type(v)!=str or not v.isprintable() for v in row.values()):return None
+        if row['cycle'] not in ('monthly','annual') or not re.fullmatch(r'[A-Z]{3}',row['currency']):return None
+        if not re.fullmatch(r'[0-9]+(?:\.[0-9]+)?',row['amount']):return None
+        date=datetime.date.fromisoformat(row['date']).strftime('%d %b %Y')
+        unit='₹' if row['currency']=='INR' else row['currency']+' '
+        lines.append(f"{row['name']} · {unit}{row['amount']} {row['cycle']} · {date}")
+    answer="Saved in Subscriptions\n"+'\n'.join(lines)
+    if len(answer)<=3000 and not w.SECRET.search(answer):return answer

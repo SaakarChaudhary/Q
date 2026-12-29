@@ -31,6 +31,8 @@ memory=work.component("recall")
 phone=work.component("phone")
 project_memory=work.component("project_memory")
 work_memory=work.component("work_memory")
+sessions=work.component("browser_session")
+_browser=None
 memory.LOG=memory.logging.getLogger(__name__)
 
 
@@ -51,10 +53,7 @@ def identity():
 
 
 def sent(origin):
-    try:
-        return json.loads((work.home(origin)/"state/rich_sent_index.json").read_text())
-    except (ValueError,OSError):
-        return {}
+    return work.sent_index(work.home(origin)/"state/rich_sent_index.json")
 
 
 def install_busy_reactions(gateway,owner):
@@ -583,6 +582,15 @@ async def _dispatch_turn(event,gateway,**kwargs):
             and not work.voice._QUIET.search(event.text or '')):
         adapter=gateway._delivery_adapter_for(event.source)
         start_reaction(adapter,str(event.source.chat_id),str(event.message_id),working_emoji(event.text))
+    if decision and decision.get("_quick")=="browser_control":
+        chat=str(event.source.chat_id)
+        with work.db() as c:
+            work.conversation.observe(c,chat,event.message_id,None,event.text,remember_words=False)
+        try:
+            answer=await asyncio.to_thread(sessions.direct,_browser.reader,chat,decision["action_name"])
+        except Exception:
+            answer='I couldn’t verify the public browser state.'
+        decision=dict(_quick='status',text=answer)
     if decision and decision.get("_quick") in ("space_correction","health","duplicates","stated"):
         try:
             args=(work,str(event.source.chat_id))
@@ -1000,6 +1008,37 @@ def delivery_reference(chat,mid,text):
     return matches[0] if len(matches)==1 else None
 
 
+def _owner_lookup(owner,mid,text):
+    """Only called after authorization, media, forwarding and secret checks."""
+    if '\n' in text:return
+    if _browser:
+        match=sessions._CONTROL.fullmatch(text.strip().replace('’',"'").rstrip("?.! "))
+        if match:return dict(_quick='browser_control',action_name=match.lastgroup)
+    root=work.home('q')/'brain'
+    answer=None
+    route='project_decision'
+    try:
+        if re.search(r'(?i)https://|handoff|request for',text):
+            route='owner_window'
+            answer=work.component('handoff').interactive(work,text)
+        if not answer:
+            route='project_decision'
+            answer=work_memory.direct(work,project_memory,root,text)
+        if not answer and re.search(r'(?i)\b(?:codex|chatgpt)\b',text):
+            route='work_memory'
+            answer=project_memory.work_update(root,text,time.time())
+        if not answer and (query:=work.space_entries.lookup(text)):
+            route='subscription_lookup'
+            answer=work.space_entries.subscription_view(work,owner,mid,query)
+    except (OSError,TypeError,ValueError,KeyError,ImportError):
+        if route=='owner_window':answer='I couldn’t verify a sign-in request.'
+        elif work_memory.WRITE.fullmatch(text):answer='I couldn’t verify that project memory. Check the vault before retrying.'
+    if answer:
+        with work.db() as c:
+            work.conversation.observe(c,owner,mid,None,text,remember_words=False)
+        return dict(_quick='status',text=answer,route=route)
+
+
 def incoming(event,gateway,**kwargs):
     src=event.source
     platform=getattr(src.platform,"value",None)
@@ -1027,27 +1066,6 @@ def incoming(event,gateway,**kwargs):
     plain=not getattr(event,"media_urls",None) and not getattr(event,"media_types",None)
     if origin=='q':
         if plain and not getattr(raw,'quote',None) and (not event.reply_to_message_id or reply) and 0<len(event.text or '')<=4000 and not work.SECRET.search(event.text):
-            if not event.reply_to_message_id and re.search(r'(?i)https://|handoff|request for',event.text):
-                offer=work.component('handoff').interactive(work,event.text)
-                if offer:
-                    with work.db() as c:
-                        work.conversation.observe(c,owner,event.message_id,None,event.text,remember_words=False)
-                    return dict(_quick='status',text=offer,route='owner_window')
-            if not event.reply_to_message_id and '\n' not in event.text:
-                try:answer=work_memory.direct(work,project_memory,work.home('q')/'brain',event.text)
-                except (OSError,TypeError,ValueError,KeyError,ImportError):
-                    answer='I couldn’t verify that project memory. Check the vault before retrying.' if work_memory.WRITE.fullmatch(event.text) else None
-                if answer:
-                    with work.db() as c:
-                        work.conversation.observe(c,owner,event.message_id,None,event.text,remember_words=False)
-                    return dict(_quick='status',text=answer,route='project_decision')
-            if not event.reply_to_message_id and re.search(r'(?i)\b(?:codex|chatgpt)\b',event.text):
-                try:answer=project_memory.work_update(work.home('q')/'brain',event.text,time.time())
-                except (OSError,ValueError,TypeError,KeyError):answer=None
-                if answer:
-                    with work.db() as c:
-                        work.conversation.observe(c,owner,event.message_id,None,event.text,remember_words=False)
-                    return dict(_quick='status',text=answer,route='work_memory')
             work.space_entries.remember(owner,event.message_id,event.text)
             correction=work.space_entries.continuation(owner,event.message_id,event.text,reply)
             if reply and re.match(r'(?i)(?:add|put|save|track) (?:it|this|that) ',event.text):
@@ -1059,6 +1077,9 @@ def incoming(event,gateway,**kwargs):
                 return dict(_quick='stated',row=stated)
             if correction:
                 return dict(_quick='space_correction',request=correction)
+            if not event.reply_to_message_id:
+                direct=_owner_lookup(owner,event.message_id,event.text)
+                if direct:return direct
             if not reply and work.initiative.REPEATS.fullmatch(event.text):
                 return dict(_quick='duplicates')
             if not reply and work.initiative.HEALTH.fullmatch(event.text):
@@ -1178,6 +1199,9 @@ def incoming(event,gateway,**kwargs):
             answer=work.continuity.clock_reply(event.text) or work.continuity.work_reply(work,owner,event.text)
             if not answer and origin=="q" and not getattr(raw,"quote",None) and not work.SECRET.search(event.text or ""):
                 answer=quick_math.answer(event.text or "")
+                if answer:
+                    with work.db() as c:
+                        work.conversation.observe(c,owner,event.message_id,None,event.text,remember_words=False)
             request=agenda_request(event.text) if not answer else None
             if request and kwargs.get("_timing") and not getattr(raw,"quote",None):
                 query,force=request
@@ -1986,7 +2010,7 @@ def recovery_hint(*,tool_name,args,result,status="",**kwargs):
         return
 
 
-reporting=work.component("reporting")
+reporting=work.reporting
 
 
 def reply_voice(*,response_text,platform="",**kwargs):
@@ -2091,8 +2115,9 @@ def register(ctx):
     ctx.register_tool("q_widget","jarvis-work",widgets.SCHEMA,
                       lambda args,**kwargs:widgets.handle(work,identity,args))
     computer=work.component("computer")
-    sessions=work.component("browser_session")
-    ctx.register_tool("q_browse","jarvis-work",sessions.SCHEMA,sessions.register(work,identity,_read_goals,private_read))
+    global _browser
+    _browser=sessions.register(work,identity,_read_goals,private_read)
+    ctx.register_tool("q_browse","jarvis-work",sessions.SCHEMA,_browser)
     desktop=work.component("desktop")
     def desk(args,**kwargs):
         _,owner,anchor=identity()
