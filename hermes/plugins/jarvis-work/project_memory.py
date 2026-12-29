@@ -15,7 +15,7 @@ LOG=logging.getLogger("q.project_memory")
 _pending=OrderedDict()
 _lock=threading.Lock()
 _tasks=set()
-_history=re.compile(r"(?i)\b(decid\w*|decision\w*|recap|history|latest|last|recent|previous\w*|chose|changed|status|last time|left off|where were we|agreed|progress|why did|what did|remember when|how did|what happened|which version)\b")
+_history=re.compile(r"(?i)\b(decid\w*|decision\w*|recap|history|latest|last|recent|previous\w*|chose|changed|status|last time|left off|where were we|agreed|progress|why did|what did|remember when|how (?:many|much|long) .{0,70}did|how did|what happened|which version)\b")
 _skip=re.compile(r"(?i)\b(approv\w*|send\w*|delet\w*|pay\w*|passwords?|logins?|credentials?|otps?|forward\w*|vault|bank\w*|tokens?|secrets?|remind\w*|schedul\w*|cancel\w*|forget|corrections?|incorrect|retract|health|medical|invoices?)\b")
 _stop=set("the what how did where which who why are for was were you this that from tell about our with does can have and when last time remember whom about could would tell please our their first now has have had earlier know tell explain remind why how it me we is to an of and with in on do there before was again project".split())
 

@@ -86,6 +86,7 @@ def serve(index=Path('/index'),ipc=Path('/ipc'),hybrid=False,backend=None,embedd
             strength,count=relevance(k) if relevance else (0,0)
             if sim<.42 and overlap<.5 and not (count>=2 and strength>=.42):continue
             scores[k]=float(sim)+.86*strength+.32*overlap+(.06 if backend else .15)*(k in hits)+.04*(r.get('kind')=='correction')
+        if backend:scores=backend.narrow(project,terms,scores)
         if not scores:return []
         related=records[max(scores,key=scores.get)].get('related',{})
         return sorted(scores,key=lambda k:scores[k]+.06*(k in related),reverse=True)

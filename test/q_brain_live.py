@@ -46,6 +46,17 @@ class Live(unittest.TestCase):
             self.assertNotIn('verified release',memory.work_update(root,'what is the latest chatgpt note for Example?',now))
             self.assertIn('verified release',memory.work_update(root,'what is the latest chatgpt note for Other?',now))
 
+    def test_qualified_near_matches(self):
+        from obsidian_engine import Keywords
+        rows={'a':dict(project='app',text='The Cedar west team chose green for design'),
+              'b':dict(project='app',text='The Cedar east team chose blue for design')}
+        index=Keywords(rows)
+        self.addCleanup(index.db.close)
+        scores={'a':1.,'b':1.}
+        self.assertEqual(set(index.narrow('app',['cedar','west','team'],scores)),{'a'})
+        self.assertFalse(index.narrow('app',['cedar','south','team'],scores))
+        self.assertEqual(index.relevance('app',['chose','team'])('b')[1],2)
+
     def test_skipped_maintenance_is_not_ready(self):
         from types import SimpleNamespace
         def invoke(cmd, **kwargs):

@@ -23,6 +23,9 @@ _CONCEPTS={word:group[0] for group in (
     ('approval','permission','consent','authorization'),
     ('price','pricing','cost','costs'),
     ('removed','remove','deleted','deletion','delete'),
+    ('choose','chosen','chose','select','selected','pick','picked'),
+    ('original','first','initial'),
+    ('event','exhibition','show'),
     ('export','exported','exporting','exports'),
     ('download','downloaded','downloads'),
     ('upload','uploaded','uploads'),
@@ -35,13 +38,16 @@ _CONCEPTS={word:group[0] for group in (
 def concept(word):
     word=word.lower()
     if word in _CONCEPTS:return _CONCEPTS[word]
-    if word.endswith('s') and len(word)>4 and not word.endswith(('ss','us','is')):word=word[:-1]
+    if word.endswith('ies') and len(word)>4:word=word[:-3]+'y'
+    elif word.endswith('ed') and len(word)>4:word=word[:-2]
+    elif word.endswith('s') and len(word)>4 and not word.endswith(('ss','us','is')):word=word[:-1]
+    if len(word)>5 and word.endswith('e'):word=word[:-1]
     return _CONCEPTS.get(word,word)
 
 
 class Keywords:
     def __init__(self,rows):
-        self.vocab={key:{concept(w) for w in re.findall(r'[\w-]{2,48}',r['text'].casefold())} for key,r in rows.items()}
+        self.vocab={key:{concept(w) for w in re.findall(r'[\w-]{2,48}',r['text'].casefold())+re.findall(r'\w{2,48}',r['text'].casefold())} for key,r in rows.items()}
         counts=collections.Counter(r['project'] for r in rows.values())
         df=collections.Counter((rows[key]['project'],term) for key,words in self.vocab.items() for term in words)
         self.weights={pair:1+math.log((1+counts[pair[0]])/(1+n)) for pair,n in df.items()}
@@ -52,7 +58,7 @@ class Keywords:
         self.db.commit()
 
     def relevance(self,project,terms):
-        terms={concept(w) for w in terms if w not in {'find','latest','recent','last','size','did','decisions','decision'}}
+        terms={concept(w) for w in terms if w not in {'find','latest','recent','last','size','did','many','much','long','decisions','decision'}}
         weights={w:self.weights.get((project,w),1.) for w in terms}
         total=sum(weights.values()) or 1.
         def measure(key):
@@ -60,6 +66,27 @@ class Keywords:
             score=sum(weights[w] for w in matches)/total
             return score,len(matches)
         return measure
+
+    def narrow(self,project,terms,scores):
+        # Prefer evidence containing every qualifier to a semantic near match.
+        # If an unknown qualifier separates otherwise indistinguishable records,
+        # keep the ambiguity out of the prompt rather than guessing a subject.
+        wanted={concept(w) for w in terms if w not in {'find','latest','recent','last','did','many','much','long','which','was','our','me','remind','decision','asked','size'}}
+        if not wanted:return scores
+        exact={k:s for k,s in scores.items() if wanted<=self.vocab[k]}
+        if exact:
+            # Exclude a near-identical alternative that omits a named qualifier.
+            # Different supporting evidence can still be useful.
+            def collision(candidate):
+                a=self.vocab[candidate]
+                return any(len(a & self.vocab[j]) >= .6*max(len(a),len(self.vocab[j])) for j in exact)
+            return {k:s+(.15 if k in exact else 0) for k,s in scores.items()
+                    if k in exact or not collision(k)}
+        missing={w for w in wanted if (project,w) not in self.weights}
+        known=wanted-missing
+        if missing and len(known)>=2 and len(wanted)<=4 and sum(known<=self.vocab[k] for k in scores)>=2:
+            return {}
+        return scores
 
     def find(self,query,project=None):
         words=re.findall(r'[\w-]{2,48}',query.casefold())[:10]
