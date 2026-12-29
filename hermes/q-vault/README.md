@@ -34,6 +34,8 @@ Only ordinary same-origin HTTPS sign-in forms with one recognizable code field c
 
 ## Maintenance
 
+From a full checkout the build copies the shared Google adapter from jarvis-work into the standalone Vault service. Rebuild before packaging the broker. The build checks the Telegram SDK digest whether supplied via Q_TELEGRAM_SDK, placed in telegram-web-app.js or fetched with curl. Review upstream changes before updating the digest.
+
 Run npm ci, npm run build, npm test and the browser tests check_ui.py, test_login.py and test_factors.py using Playwright, PyKeePass, PyNaCl and PyOTP. The tests use synthetic launches and randomly generated fixtures. Release server.mjs, public/, q-vault.service, deploy.py, broker.py, login_worker.py, factors.py, the dereferenced google_super.py module and the q-signin service/socket files. The service requires the prebuilt private browser image. Retain the host sign-in key and corresponding public key across upgrades. Never deploy the test fixture. Browser code is bundled locally. The Telegram SDK snapshot is bundled with console calls removed.
 
 The deployment installs a versioned client and an isolated loopback service. The system service is q-vault.service. The Caddy route is /q-vault/ under the configured hostname. Its private owner menu is set through the Telegram Bot API after the public route and negative authorization tests pass. A menu change or application update must preserve the persistent database in the systemd state directory. Do not remove or initialize that directory during a rollback.

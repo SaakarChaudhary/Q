@@ -34,6 +34,7 @@ node_modules/
 .DS_Store
 hermes/q-vault/public/
 hermes/q-vault/telegram-web-app.js
+hermes/q-vault/google_super.py
 .q-host.json
 .q-production*
 phone.json

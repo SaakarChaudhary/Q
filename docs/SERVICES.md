@@ -22,7 +22,7 @@ On a dedicated x86-64 Linux Docker host, run `sh hermes/q-vm/start.sh`. The cont
 
 ## Vault
 
-[Vault](../hermes/q-vault/README.md) is a separate service. Its entry in Spaces requires a working Vault deployment on the same origin. For an offline build, place a reviewed copy of the [Telegram Web App SDK](https://telegram.org/js/telegram-web-app.js) at `hermes/q-vault/telegram-web-app.js`. Run `npm ci`, `npm run build` and `npm test` in that directory. The SDK and generated bundles stay out of git.
+[Vault](../hermes/q-vault/README.md) is a separate service. Its entry in Spaces requires a working Vault deployment on the same origin. The build downloads the pinned SDK via curl when missing and rejects any digest change. For an offline build, place a reviewed copy of the [Telegram Web App SDK](https://telegram.org/js/telegram-web-app.js) at `hermes/q-vault/telegram-web-app.js`. Run `npm ci`, `npm run build` and `npm test` in that directory. The SDK and generated bundles stay out of git.
 
 Review the systemd units before provisioning the isolated service accounts, socket, state directory and sign-in key pair. Provide Q_PUBLIC_ORIGIN, Q_BOT and Q_OWNER to the service and proxy /q-vault/ to loopback port 18785. The source distribution does not provision these secrets or enable sign-in.
 

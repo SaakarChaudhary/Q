@@ -236,3 +236,25 @@ def answer(text):
     with localcontext() as ctx:
         ctx.prec = 48
         return _times(t) or _travel(t) or _money(t)
+
+
+FOLLOWUP = re.compile(r"(?i)(?:how much is left|what['’]s left|how much do (?:i|we) keep) after call costs(?: on (?:that|this) quote)?[?.]?")
+_AMOUNT = r"(?:0|[1-9][0-9]{0,2}(?:,[0-9]{3}){0,5})(?:\.[0-9]{1,2})?"
+_QUOTE = re.compile(
+    rf"{_AMOUNT} minutes cost ([₹$€£])({_AMOUNT})\. Quote at least \1({_AMOUNT}) "
+    rf"for a {_AMOUNT}% gross margin on call costs, before overhead\."
+)
+
+
+def remainder(text, body):
+    """Only subtract the amounts printed in a complete, verified local quote."""
+    if not FOLLOWUP.fullmatch(text.strip()):
+        return ""
+    match = _QUOTE.fullmatch(body)
+    if not match:
+        return ""
+    symbol, cost, price = match.groups()
+    left = Decimal(price.replace(",", "")) - Decimal(cost.replace(",", ""))
+    if left < 0:
+        return ""
+    return f"About {symbol}{left:,.2f} left after call costs, before overhead."

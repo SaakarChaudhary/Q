@@ -25,6 +25,8 @@ import sys
 sys.path.insert(0,str(HERE))
 import factors
 import intake
+if not (HERE / "google_super.py").is_file():
+    sys.path.insert(0,str(HERE.parent / "plugins" / "jarvis-work"))
 from google_super import GoogleSuper
 CHANNEL="/run/q-vault/grant.sock"
 

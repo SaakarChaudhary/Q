@@ -23,6 +23,7 @@ work=module(BASE/"jarvis-work/work.py")
 adaptive=work.adaptive
 turn_guard=work.component("turn_guard")
 audience=work.component("audience")
+performance=work.component("performance")
 quick_math=work.component("quick_math")
 _audience_hints={}
 
@@ -1078,6 +1079,8 @@ def incoming(event,gateway,**kwargs):
             if correction:
                 return dict(_quick='space_correction',request=correction)
             if not event.reply_to_message_id:
+                if performance.QUERY.fullmatch(event.text.strip()):
+                    return dict(_quick="status",text=performance.report())
                 direct=_owner_lookup(owner,event.message_id,event.text)
                 if direct:return direct
             if not reply and work.initiative.REPEATS.fullmatch(event.text):
@@ -1086,6 +1089,10 @@ def incoming(event,gateway,**kwargs):
                 return dict(_quick='health')
         else:
             work.space_entries.begin(owner,event.message_id)
+    return _route_commands(event,gateway,src,owner,origin,reply,raw,plain,kwargs)
+
+
+def _route_commands(event,gateway,src,owner,origin,reply,raw,plain,kwargs):
     grant=re.fullmatch(r"/?watch ([a-f0-9]{12})",(event.text or "").strip())
     if grant and plain and not getattr(raw,"quote",None) and origin=="q":
         try:answer=work.authoring.activate(work,owner,grant[1])
@@ -1221,6 +1228,10 @@ def incoming(event,gateway,**kwargs):
                 return {"action":"skip","reason":"Already scheduled"}
             when=work.continuity.datetime.fromtimestamp(absolute[0],work.continuity.ZONE).strftime('%d %b at %H:%M')
             return dict(_quick='status',plans=[absolute],text=f"I’ll remind you on {when} to {absolute[1].rstrip('.')}.")
+    return _route_replies(event,src,owner,origin,reply,raw,plain)
+
+
+def _route_replies(event,src,owner,origin,reply,raw,plain):
     parts=work.continuity.clauses(event.text) if plain and not event.reply_to_message_id else []
     if (not parts and plain and not event.reply_to_message_id and str(event.message_id).isdigit()
             and work.continuity.REMIND.fullmatch((event.text or "").strip())):
@@ -1289,6 +1300,10 @@ def incoming(event,gateway,**kwargs):
         result=work.campaign.from_display(work,str(src.chat_id),str(event.message_id),reply,event.text,sent(origin))
         if result:
             return {"action":"rewrite","text":result}
+    return _route_saved_turn(event,src,owner,origin,reply,raw,plain,parts,exact_reply)
+
+
+def _route_saved_turn(event,src,owner,origin,reply,raw,plain,parts,exact_reply):
     with work.db() as c:
         c.execute("DELETE FROM anchors WHERE stamp<?",(time.time()-86400,))
         c.execute("INSERT OR IGNORE INTO anchors VALUES (?,?,?,?)",(origin,str(event.message_id),reply,int(time.time())))
@@ -1323,7 +1338,7 @@ def incoming(event,gateway,**kwargs):
                 work.campaign.deactivate(c)
                 return {"action":"rewrite","text":"Saved job searches paused. Acknowledge briefly. No new dispatches."}
         if (origin=="q" and plain and event.reply_to_message_id and not getattr(raw,"quote",None)
-                and memory.can_answer(work,event.text)):
+                and (memory.can_answer(work,event.text) or quick_math.FOLLOWUP.fullmatch((event.text or "").strip()))):
             # A missing own-message flag is common for Telegram replies. Require
             # an exact private sent record and keep task-bound decisions separate.
             mid=str(event.reply_to_message_id)
@@ -1336,7 +1351,9 @@ def incoming(event,gateway,**kwargs):
                     # The full agent and the next follow-up get the same scoped evidence
                     # even when no short answer can be extracted from this message.
                     memory.remember(owner,event.message_id,event.text,[dict(source="previous Telegram reply",text=body)])
-                    fact=memory.quoted_fact(work,event.text,body)
+                    fact=quick_math.remainder(event.text,body)
+                    if not fact and memory.can_answer(work,event.text):
+                        fact=memory.quoted_fact(work,event.text,body)
                     if fact:
                         return {"_quick":"status","text":fact,"quoted":True}
                 return  # Never substitute a different topic for an unresolved native reply.
@@ -2133,6 +2150,9 @@ def register(ctx):
         "description":("Private Telegram work. Use edit_reminder with id, revision and at or title for a correction; stop with id and revision for cancellation. pause/resume_watch apply to watches. Read back get after changes. For ongoing public event reminders supply effect=reminder, objective, trigger, timezone, source_url, until_stopped=true and minutes. Supply windows for timed intervals. Echo show_exactly with approval if returned. For one-off reminders call set_reminders once with all reminders (title, at ISO with offset). These also appear in Spaces. start_goal creates a durable outcome across turns with title, instructions and criteria. goal_status with id checks actual progress, evidence and next step. Native research, monitoring, reporting, scheduling and outreach use the same goal flow. job_renew reissues an expired job profile for fresh approval only. overview for current status, receipts, decisions and progress across tasks. timeline with id for an event history. Use source for a public vacancy URL when staging an application. google_accounts checks all live Google Super identities directly without browsing mail. agenda brings together open decisions, due tasks and pending approvals. job_access with url and account checks an exact Workday employer against prior candidate notices and Vault before registration. It never logs in or resets a password. job_discover with terms (roles, locations) and optional public board url ranks recent employer listings. Verify pay and eligibility independently. job_status distinguishes uploaded_cv and vault_cv. Only use resume=vault for an owner-selected active Vault PDF. Never substitute a chat upload for a Vault request. public_page with url reads public form fields and HTTP status without signing in. job_profile with task binds an open displayed shortlist only. job_profile previews saved settings (account,name,resume uploaded, vault or HTTPS link,phone,linkedin,message,roles,locations,min_lpa,max_lpa,required literal terms,exclude,skills,work_mode,instructions for review criteria,domains,target,daily,start_now,published,forms,register,verification_senders,discover_employers,signup_email). Echo show_exactly. job_start takes target from a direct apply request only. job_pause revokes saved runs. job_answers lists blockers. For browser work use create with links [{kind:site,id:exact approved HTTPS URL}]. Site verification pauses and resumes on reconnection. site_read automatically uses a matching Q Vault login without a separate approval before reading. Use the exact hostname, never pass credentials. web_form needs url/post/verify_url/expected plus fields as JSON text, never credentials. create supports criteria, format, expected_rows and ordered steps (subset of allow_proposals), one approval per write. outcome with task reads evidence. deliverable with file creates and reopens xlsx/pptx/pdf/docx. lesson/priority value with family, optional expires, lessons/priorities/remove_lesson/remove_priority. opportunities and screening_status (last collection, coverage and schedule). report resolves a quoted result or recent reports. For numerical goals create with target, unit, metric (applications requires employer receipt, research requires sources, sent requires verified sent items), and optional expires in IST. Edit target by id and revision. Never mark progress from prose. create: title, stable source_id, instructions, optional family, at ISO with offset. Bounded watches require minutes, stop and expires ISO. For ongoing read-only checks use minutes and until_stopped=true. Use mode change for alerts or each for scheduled reports. No external action by workers. list/get. edit/stop require id & revision. export CSV with headers and rows. Q only: group by group_name, stage a send with exact chat_id, group_name and message on explicit owner request. receipt with chat_id + operation_id. share a recurring public watch using id, revision, group_name, chat_id and scope, echo show_exactly for approval. unshare by id & revision. create supports allow_proposals for explicitly requested drafts of sensitive actions. Never grants authority. A task without a fixed cadence can choose wake times. Provide an expiry when needed. Use links (kind gmail thread or calendar event with account, id, baseline updated timestamp for calendar, or whatsapp chat id, notion or obsidian). recall, remember name/value, forget name. commitments and history paginate via offset. document task and optional body + latest digest to edit. External actions are previews. Echo show_exactly verbatim. email account/to/subject/body. Use resume=uploaded to attach the owner's latest uploaded CV PDF directly, without a link. Use task + employer for counted sends, create_event account/subject/start/end, move_event account/event_id/start/end, peer chat_id/name/expires, coordinate chat_id/topic/date/slot/intent, revoke id, peers and actions."),
         "parameters":{"type":"object","required":["action"],"properties":props,"additionalProperties":False}},handle)
     ctx.register_hook("transform_llm_output",reply_voice)
+    ctx.register_hook("post_api_request",performance.provider)
+    ctx.register_hook("api_request_error",performance.error)
+    ctx.register_hook("post_tool_call",performance.tool)
     ctx.register_hook("pre_llm_call",before_turn)
     ctx.register_hook("transform_tool_result",recovery_hint)
     ctx.register_middleware("llm_request",route_request)

@@ -114,6 +114,177 @@ def packet(a):
     return "Jarvis plan / {intent} / {topic} / {date} / {slot} IST".format(**a)
 
 
+def _manage(w,c,kind,a,now):
+    if kind=="peers":
+        return [dict(x) for x in c.execute("SELECT jid,label,expires FROM peers WHERE expires>?",(now,))]
+    if kind=="actions":
+        return [dict(r) for r in c.execute("""SELECT id,origin,task,state,changed,receipt FROM approvals
+            ORDER BY changed DESC LIMIT 30 OFFSET ?""",(max(int(a.get("offset",0)),0),))]
+    if kind=="revoke":
+        if a.get("chat_id"):
+            c.execute("DELETE FROM peers WHERE jid=?",(a["chat_id"],))
+            c.execute("UPDATE approvals SET state='cancelled' WHERE state IN ('pending','ready') AND json_extract(payload,'$.chat_id')=?",(a["chat_id"],))
+            return {"trusted":False}
+        count=c.execute("UPDATE approvals SET state='cancelled' WHERE id=? AND state IN ('ready','pending','share')",(a["id"],)).rowcount
+        if not count and c.execute("SELECT 1 FROM work WHERE id=? AND origin='q' AND kind='reminder' AND chat=?",(a['id'],w.owner())).fetchone():
+            raise ValueError("That is a reminder. Use get then stop with its id and current revision. No action was taken.")
+        return {"cancelled":bool(count)}
+
+
+def _validated_payload(w,c,origin,kind,a,job,now,current):
+    site=None
+    payload={k:a[k] for k in FIELDS[kind].split()}
+    for k,v in payload.items():
+        payload[k]=w.clean(v,1150)
+        if re.search(r"[\x00-\x09\x0b-\x1f\u202a-\u202e\u2066-\u2069]",v) or ("\n" in v and k not in ("message","body")):
+                raise ValueError("Remove hidden formatting")
+    if "account" in payload:
+        require(r"[\w.+-]+@[\w.-]+\.\w+",payload["account"])
+    if kind in ("send","coordinate","peer"):
+        if origin!="q":
+            raise ValueError("WhatsApp actions are handled by Q")
+        jid=payload["chat_id"]
+        if jid.endswith("@g.us"):
+            if kind!="send":
+                raise ValueError("Trusted peers require a direct conversation")
+            payload["group_name"]=w.clean(a["group_name"],120)
+        else:
+            require(r"\d{5,24}@(s\.whatsapp\.net|lid)",jid)
+        if kind=="peer":
+            if not now<w.timestamp(a["expires"])<=now+90*86400:
+                raise ValueError("Trust for up to 90 days")
+        elif kind=="coordinate":
+            peer(c,jid)
+            packet(payload)
+    elif kind=="email":
+        require(r"[\w.+-]+@[\w.-]+\.\w+",payload["to"])
+        if "resume" in a:
+            if a["resume"] not in ("uploaded","vault"):
+                raise ValueError("Use resume=uploaded for the CV from this chat.")
+            payload["cv_pdf"]=w.campaign.approved_cv(w,a["resume"])
+    elif kind=="web_form":
+        spec=w.site.validate(payload)
+        site=w.site.origin(payload["url"])
+        if a.get("resume") is not None or a.get("pdf_field") is not None:
+            if not job or a.get("resume") not in ("uploaded","vault") or not w.goals.get(c,job["id"]):
+                raise ValueError("Choose an application from the current list.")
+            field=require(r"[A-Za-z][A-Za-z0-9_.\[\]-]{0,79}",a.get("pdf_field"))
+            if not w.campaign.resume_field([{"name":field,"multiple":False}]) or field in spec["values"]:
+                raise ValueError("Verify the exact résumé upload field.")
+            title=w.clean(a.get("title"),140)
+            accounts=[v for k,v in spec["values"].items() if w.campaign.field_name(k) in ("email","emailaddress")]
+            if len(accounts)!=1 or not re.fullmatch(r"[\w.+-]+@[\w.-]+\.[a-zA-Z]+",accounts[0]):
+                raise ValueError("Use the applicant email field exactly once.")
+            if (payload["expected"]!="Application received — "+title or
+                    not re.search(r"(?i)/(?:apply|applications?|submit-application)(?:/|$)",payload["post"])):
+                raise ValueError("Check the employer application and exact confirmation.")
+            ref=w.campaign.approved_cv(w,a["resume"])
+            w.campaign.check_requested_document(job["goal"],ref)
+            payload.update(cv_pdf=ref,pdf_field=field,title=title,account=accounts[0])
+        else:
+            try:
+                w.site.read_state(w.ROOT,site)
+            except w.site.HumanStep:
+                if not w.site.connect(w.ROOT,site):
+                    raise
+    elif kind=="create_event":
+        if w.timestamp(payload["start"])>=w.timestamp(payload["end"]):
+            raise ValueError("Check event times")
+    elif kind=="move_event":
+        require("[a-zA-Z0-9_]{4,180}",payload["event_id"])
+        payload["version"]=current["updated"]
+        payload["event"]=w.clean(current.get("summary") or "Untitled",150)
+        if w.timestamp(a["start"])>=w.timestamp(a["end"]):
+            raise ValueError("Check event times")
+    return payload,site
+
+
+def _bind_task(w,c,kind,a,job,now,site,payload):
+    task=a.get("task")
+    revision=None
+    if task:
+        if not job and w.outcomes.contract(c,task).get("steps"):
+            raise ValueError("Use this workflow's staged preview. Do not dispatch a separate copy.")
+        row=c.execute("SELECT revision FROM work WHERE id=? AND chat=? AND status!='cancelled'",(task,w.owner())).fetchone()
+        if not row:
+            raise ValueError("Choose a current task")
+        g=w.goals.get(c,task)
+        revision=row["revision"]
+        if job:
+            live=c.execute("""SELECT actions FROM autonomy JOIN work ON id=task
+              WHERE task=? AND status='running' AND revision=? AND claim=? AND expires>?""",
+              (task,job["revision"],job["claim"],time.time())).fetchone()
+            if not live or kind not in json.loads(live["actions"]):
+                raise ValueError("Stale or unrequested proposal")
+            steps=w.outcomes.contract(c,task).get("steps",[])
+            prior=w.outcomes.receipts(c,task,revision)
+            index=w.outcomes.progress(steps,prior)
+            if steps:
+                if index!=len(prior) or index>=len(steps) or not w.execution.accepts(steps[index],kind):
+                    raise ValueError("Only the next authorized step can be proposed.")
+            elif prior and not g:
+                raise ValueError("Review the existing action before another proposal")
+            if not g and any(x["state"] in ("pending","ready","sending","uncertain") for x in prior):
+                raise ValueError("Check the prior outcome first")
+        if g:
+            entity=w.goals.identity(w.clean(a.get("employer"),120))
+            item=c.execute("SELECT label,stage,source FROM goal_items WHERE task=? AND identity=?",(task,entity)).fetchone()
+            if g["metric"]=="research" or not item or item["stage"]!="candidate":
+                raise ValueError("Choose an unattempted candidate for this goal.")
+            if kind=="web_form" and job and g["metric"]=="applications" and payload.get("cv_pdf"):
+                if (w.site.origin(item["source"])!=site or a.get("source",item["source"])!=item["source"]
+                        or w.continuity.seen(c,item["source"])
+                        or c.execute("SELECT 1 FROM job_runs WHERE task=?",(task,)).fetchone()):
+                    raise ValueError("Use one unattempted employer on its original site.")
+                payload["source"]=item["source"]
+                if c.execute("""SELECT 1 FROM journal WHERE task=? AND revision=?
+                        AND event='portal_reconnected' AND marker=?""",
+                        (task,revision,w.key(item["source"],site))).fetchone():
+                    # Bind the newly reviewed form to a live session for this exact site.
+                    try:w.site.read_state(w.ROOT,site)
+                    except w.site.HumanStep as exc:
+                        raise ValueError("The site needs a fresh private session.") from exc
+                    payload["connected"]=True
+            elif kind!="email":
+                raise ValueError("Choose an email or verified application form.")
+            if job:
+                pending=c.execute("""SELECT json_extract(payload,'$.employer') FROM approvals
+                    WHERE task=? AND state IN ('pending','ready') AND expires>?""",(task,now)).fetchall()
+                used=w.goals.committed(c,task)
+                if used+len(pending)>=g["target"] or any(w.goals.identity(x[0] or "")==entity for x in pending):
+                    raise ValueError("Wait for the existing proposal or choose an available item.")
+            payload["employer"]=item["label"]
+    return task,revision
+
+
+def _preview(w,c,kind,payload,ref,task,now):
+    values="\n".join(k.replace("_"," ").title()+" · "+str(v) for k,v in payload.items() if k not in ("action","cv_pdf"))
+    if "cv_pdf" in payload:
+        attachment=("Q Vault · " if payload["cv_pdf"].get("source")=="vault" else "")+w.cv_facts.email_name(payload["cv_pdf"])
+        values+="\nAttached CV · "+attachment
+    label={"web_form":"Submit the exact fields below to this site and check the receipt page?","create_event":"Add this event to your primary calendar without inviting anyone?","peer":"Allow scheduling proposals only. No automatic replies.",
+           "move_event":"Move this calendar event and notify attendees."}.get(kind,"Send this "+kind+"?")
+    expires=now+900
+    if kind=="email":
+        deadline=c.execute("SELECT expires FROM work WHERE id=?",(task,)).fetchone() if task else None
+        expires=(deadline[0] if deadline else None) or OPEN_DRAFT
+        if expires<=now:
+            raise ValueError("The task deadline has passed.")
+        value=f"From {payload['account']}\nTo {payload['to']}\nSubject: {payload['subject']}\n\n{payload['body']}"
+        if payload.get("track_reply"):
+            value+="\nTrack replies for 30 days."
+        if payload.get("source"):
+            value+="\nSource: "+payload["source"]
+        if payload.get("cv_pdf"):
+            value+="\n\nAttached: "+attachment
+        preview=w.clean(f"{value}\n\nReady to send?",1800)
+        if c.execute("SELECT 1 FROM approvals WHERE preview=?",(preview,)).fetchone():
+            preview=w.clean(f"{value}\n\nDraft {ref[:8]} · Ready to send?",1800)
+    else:
+        preview=w.clean(f"{label}\n{values}\nReference {ref[:12]}\nReply directly with approve or cancel within 15 minutes.",1800)
+    return preview,expires
+
+
 def stage(w,origin,a,*,job=None):
     kind=a["action"]
     if origin!="q":
@@ -123,142 +294,16 @@ def stage(w,origin,a,*,job=None):
     if kind in ("email","create_event","move_event") and a.get("account"):
         a=dict(a,account=w.connected.preview_address(a["account"]))
     now=int(time.time())
+    current=None
     if kind=="move_event":
         current=w.connected.google_calendar(a["account"],a["event_id"])
         if current["id"]!=a["event_id"] or current.get("status")=="cancelled":
             raise ValueError("Calendar event changed")
     with w.db() as c:
-        if kind=="peers":
-            return [dict(x) for x in c.execute("SELECT jid,label,expires FROM peers WHERE expires>?",(now,))]
-        if kind=="actions":
-            return [dict(r) for r in c.execute("""SELECT id,origin,task,state,changed,receipt FROM approvals
-                ORDER BY changed DESC LIMIT 30 OFFSET ?""",(max(int(a.get("offset",0)),0),))]
-        if kind=="revoke":
-            if a.get("chat_id"):
-                c.execute("DELETE FROM peers WHERE jid=?",(a["chat_id"],))
-                c.execute("UPDATE approvals SET state='cancelled' WHERE state IN ('pending','ready') AND json_extract(payload,'$.chat_id')=?",(a["chat_id"],))
-                return {"trusted":False}
-            count=c.execute("UPDATE approvals SET state='cancelled' WHERE id=? AND state IN ('ready','pending','share')",(a["id"],)).rowcount
-            if not count and c.execute("SELECT 1 FROM work WHERE id=? AND origin='q' AND kind='reminder' AND chat=?",(a['id'],w.owner())).fetchone():
-                raise ValueError("That is a reminder. Use get then stop with its id and current revision. No action was taken.")
-            return {"cancelled":bool(count)}
-        payload={k:a[k] for k in FIELDS[kind].split()}
-        for k,v in payload.items():
-            payload[k]=w.clean(v,1150)
-            if re.search(r"[\x00-\x09\x0b-\x1f\u202a-\u202e\u2066-\u2069]",v) or ("\n" in v and k not in ("message","body")):
-                    raise ValueError("Remove hidden formatting")
-        if "account" in payload:
-            require(r"[\w.+-]+@[\w.-]+\.\w+",payload["account"])
-        if kind in ("send","coordinate","peer"):
-            if origin!="q":
-                raise ValueError("WhatsApp actions are handled by Q")
-            jid=payload["chat_id"]
-            if jid.endswith("@g.us"):
-                if kind!="send":
-                    raise ValueError("Trusted peers require a direct conversation")
-                payload["group_name"]=w.clean(a["group_name"],120)
-            else:
-                require(r"\d{5,24}@(s\.whatsapp\.net|lid)",jid)
-            if kind=="peer":
-                if not now<w.timestamp(a["expires"])<=now+90*86400:
-                    raise ValueError("Trust for up to 90 days")
-            elif kind=="coordinate":
-                peer(c,jid)
-                packet(payload)
-        elif kind=="email":
-            require(r"[\w.+-]+@[\w.-]+\.\w+",payload["to"])
-            if "resume" in a:
-                if a["resume"] not in ("uploaded","vault"):
-                    raise ValueError("Use resume=uploaded for the CV from this chat.")
-                payload["cv_pdf"]=w.campaign.approved_cv(w,a["resume"])
-        elif kind=="web_form":
-            spec=w.site.validate(payload)
-            site=w.site.origin(payload["url"])
-            if a.get("resume") is not None or a.get("pdf_field") is not None:
-                if not job or a.get("resume") not in ("uploaded","vault") or not w.goals.get(c,job["id"]):
-                    raise ValueError("Choose an application from the current list.")
-                field=require(r"[A-Za-z][A-Za-z0-9_.\[\]-]{0,79}",a.get("pdf_field"))
-                if not w.campaign.resume_field([{"name":field,"multiple":False}]) or field in spec["values"]:
-                    raise ValueError("Verify the exact résumé upload field.")
-                title=w.clean(a.get("title"),140)
-                accounts=[v for k,v in spec["values"].items() if w.campaign.field_name(k) in ("email","emailaddress")]
-                if len(accounts)!=1 or not re.fullmatch(r"[\w.+-]+@[\w.-]+\.[a-zA-Z]+",accounts[0]):
-                    raise ValueError("Use the applicant email field exactly once.")
-                if (payload["expected"]!="Application received — "+title or
-                        not re.search(r"(?i)/(?:apply|applications?|submit-application)(?:/|$)",payload["post"])):
-                    raise ValueError("Check the employer application and exact confirmation.")
-                ref=w.campaign.approved_cv(w,a["resume"])
-                w.campaign.check_requested_document(job["goal"],ref)
-                payload.update(cv_pdf=ref,pdf_field=field,title=title,account=accounts[0])
-            else:
-                try:
-                    w.site.read_state(w.ROOT,site)
-                except w.site.HumanStep:
-                    if not w.site.connect(w.ROOT,site):
-                        raise
-        elif kind=="create_event":
-            if w.timestamp(payload["start"])>=w.timestamp(payload["end"]):
-                raise ValueError("Check event times")
-        elif kind=="move_event":
-            require("[a-zA-Z0-9_]{4,180}",payload["event_id"])
-            payload["version"]=current["updated"]
-            payload["event"]=w.clean(current.get("summary") or "Untitled",150)
-            if w.timestamp(a["start"])>=w.timestamp(a["end"]):
-                raise ValueError("Check event times")
-        task=a.get("task")
-        revision=None
-        if task:
-            if not job and w.outcomes.contract(c,task).get("steps"):
-                raise ValueError("Use this workflow's staged preview. Do not dispatch a separate copy.")
-            row=c.execute("SELECT revision FROM work WHERE id=? AND chat=? AND status!='cancelled'",(task,w.owner())).fetchone()
-            if not row:
-                raise ValueError("Choose a current task")
-            revision=row["revision"]
-            if job:
-                live=c.execute("""SELECT actions FROM autonomy JOIN work ON id=task
-                  WHERE task=? AND status='running' AND revision=? AND claim=? AND expires>?""",
-                  (task,job["revision"],job["claim"],time.time())).fetchone()
-                if not live or kind not in json.loads(live["actions"]):
-                    raise ValueError("Stale or unrequested proposal")
-                steps=w.outcomes.contract(c,task).get("steps",[])
-                prior=w.outcomes.receipts(c,task,revision)
-                index=w.outcomes.progress(steps,prior)
-                if steps:
-                    if index!=len(prior) or index>=len(steps) or not w.execution.accepts(steps[index],kind):
-                        raise ValueError("Only the next authorized step can be proposed.")
-                elif prior and not w.goals.get(c,task):
-                    raise ValueError("Review the existing action before another proposal")
-                if not w.goals.get(c,task) and any(x["state"] in ("pending","ready","sending","uncertain") for x in prior):
-                    raise ValueError("Check the prior outcome first")
-            g=w.goals.get(c,task)
-            if g:
-                entity=w.goals.identity(w.clean(a.get("employer"),120))
-                item=c.execute("SELECT label,stage,source FROM goal_items WHERE task=? AND identity=?",(task,entity)).fetchone()
-                if g["metric"]=="research" or not item or item["stage"]!="candidate":
-                    raise ValueError("Choose an unattempted candidate for this goal.")
-                if kind=="web_form" and job and g["metric"]=="applications" and payload.get("cv_pdf"):
-                    if (w.site.origin(item["source"])!=site or a.get("source",item["source"])!=item["source"]
-                            or w.continuity.seen(c,item["source"])
-                            or c.execute("SELECT 1 FROM job_runs WHERE task=?",(task,)).fetchone()):
-                        raise ValueError("Use one unattempted employer on its original site.")
-                    payload["source"]=item["source"]
-                    if c.execute("""SELECT 1 FROM journal WHERE task=? AND revision=?
-                            AND event='portal_reconnected' AND marker=?""",
-                            (task,revision,w.key(item["source"],site))).fetchone():
-                        # Bind the newly reviewed form to a live session for this exact site.
-                        try:w.site.read_state(w.ROOT,site)
-                        except w.site.HumanStep as exc:
-                            raise ValueError("The site needs a fresh private session.") from exc
-                        payload["connected"]=True
-                elif kind!="email":
-                    raise ValueError("Choose an email or verified application form.")
-                if job:
-                    pending=c.execute("""SELECT json_extract(payload,'$.employer') FROM approvals
-                        WHERE task=? AND state IN ('pending','ready') AND expires>?""",(task,now)).fetchall()
-                    used=w.goals.committed(c,task)
-                    if used+len(pending)>=g["target"] or any(w.goals.identity(x[0] or "")==entity for x in pending):
-                        raise ValueError("Wait for the existing proposal or choose an available item.")
-                payload["employer"]=item["label"]
+        if kind in ("peers","actions","revoke"):
+            return _manage(w,c,kind,a,now)
+        payload,site=_validated_payload(w,c,origin,kind,a,job,now,current)
+        task,revision=_bind_task(w,c,kind,a,job,now,site,payload)
         if kind=="email" and a.get("track_reply") is True:
             payload["track_reply"]=True
         if kind in ("email","web_form") and a.get("source"):
@@ -277,30 +322,7 @@ def stage(w,origin,a,*,job=None):
         if prior:
             return dict(id=prior[0],state=prior[1],duplicate=True)
         ref=uuid.uuid4().hex
-        values="\n".join(k.replace("_"," ").title()+" · "+str(v) for k,v in payload.items() if k not in ("action","cv_pdf"))
-        if "cv_pdf" in payload:
-            attachment=("Q Vault · " if payload["cv_pdf"].get("source")=="vault" else "")+w.cv_facts.email_name(payload["cv_pdf"])
-            values+="\nAttached CV · "+attachment
-        label={"web_form":"Submit the exact fields below to this site and check the receipt page?","create_event":"Add this event to your primary calendar without inviting anyone?","peer":"Allow scheduling proposals only. No automatic replies.",
-               "move_event":"Move this calendar event and notify attendees."}.get(kind,"Send this "+kind+"?")
-        expires=now+900
-        if kind=="email":
-            deadline=c.execute("SELECT expires FROM work WHERE id=?",(task,)).fetchone() if task else None
-            expires=(deadline[0] if deadline else None) or OPEN_DRAFT
-            if expires<=now:
-                raise ValueError("The task deadline has passed.")
-            value=f"From {payload['account']}\nTo {payload['to']}\nSubject: {payload['subject']}\n\n{payload['body']}"
-            if payload.get("track_reply"):
-                value+="\nTrack replies for 30 days."
-            if payload.get("source"):
-                value+="\nSource: "+payload["source"]
-            if payload.get("cv_pdf"):
-                value+="\n\nAttached: "+attachment
-            preview=w.clean(f"{value}\n\nReady to send?",1800)
-            if c.execute("SELECT 1 FROM approvals WHERE preview=?",(preview,)).fetchone():
-                preview=w.clean(f"{value}\n\nDraft {ref[:8]} · Ready to send?",1800)
-        else:
-            preview=w.clean(f"{label}\n{values}\nReference {ref[:12]}\nReply directly with approve or cancel within 15 minutes.",1800)
+        preview,expires=_preview(w,c,kind,payload,ref,task,now)
         if not task and kind in ("email","create_event","move_event","send","web_form"):
             task=w.continuity.direct_goal(w,c,ref,payload,now,expires)
             revision=1

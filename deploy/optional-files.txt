@@ -27,7 +27,6 @@ hermes/q-vault/build.mjs
 hermes/q-vault/check_ui.py
 hermes/q-vault/factors.py
 hermes/q-vault/fixture.mjs
-hermes/q-vault/google_super.py
 hermes/q-vault/index.html
 hermes/q-vault/intake.py
 hermes/q-vault/login_worker.py

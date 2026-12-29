@@ -15,4 +15,4 @@ Telegram, Composio, Google and model providers are external services. Their acco
 
 Optional local semantic search uses [ONNX Runtime](https://github.com/microsoft/onnxruntime), [Hugging Face Tokenizers](https://github.com/huggingface/tokenizers), [NumPy](https://numpy.org/) and [all-MiniLM-L6-v2](https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2). Install these separately.
 
-Optional Vault dependencies and their versions are listed in [package-lock.json](hermes/q-vault/package-lock.json). Supply Telegram’s Web App SDK separately for the Vault build. The optional VM builds Alpine Linux and runs QEMU. The Composio catalog contains toolkit and action identifiers only.
+Optional Vault dependencies and their versions are listed in [package-lock.json](hermes/q-vault/package-lock.json). Vault verifies the Telegram Web App SDK against a pinned SHA-256 digest before bundling it locally. The optional VM builds Alpine Linux and runs QEMU. The Composio catalog contains toolkit and action identifiers only.
