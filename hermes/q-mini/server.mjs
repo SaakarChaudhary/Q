@@ -110,12 +110,14 @@ function requestConnect(path, id) {
   } finally { unlinkSync(temp); }
 }
 
-function readApp(dir, id, cache) {
+function readApp(dir, id, cache, forEntry = false) {
   try {
     const app = readJSON(join(dir, id + '.json'), 2 * 1024 * 1024, cache, record => {
       if (!object(record) || (record.id !== undefined && record.id !== id) ||
           !Number.isSafeInteger(record.expires) || typeof record.title !== 'string' ||
           !record.title.trim() || typeof record.html !== 'string') return;
+      if (forEntry && (record.native || record.version?.startsWith('native-') ||
+          record.title.trim().toLowerCase() === 'vault' || !record.html.trim())) return;
       const updated = record.updated ?? 0;
       if (!Number.isSafeInteger(updated) || updated < 0 || updated > 8640000000000) return;
       return { title: record.title, updated, expires: record.expires, html: cache ? undefined : record.html };
@@ -366,6 +368,73 @@ export function miniServer({ bot, owner, appDir, stateDir, key = telegramKey }) 
   });
 }
 
+const entryHex = value => typeof value === 'string' && /^[a-f0-9]{32}$/.test(value);
+
+function safeEntryValue(value) {
+  if (!object(value) || Buffer.byteLength(JSON.stringify(value)) > maxState) return false;
+  const stack = [value];
+  while (stack.length) {
+    for (const [key, item] of Object.entries(stack.pop())) {
+      if (key === '__proto__' || key === 'constructor' || key === 'prototype') return false;
+      if (typeof item === 'number' && !Number.isFinite(item)) return false;
+      if (item !== null && typeof item === 'object') stack.push(item);
+    }
+  }
+  return true;
+}
+
+// Keep the compare and replace synchronous on the same event loop as web and renewal saves.
+function applyEntry(appDir, stateDir, input, result) {
+  const { id, version, revision, until, value } = input;
+  const now = seconds();
+  if (Object.keys(input).length !== 6 || !entryHex(id) || id === reminderId ||
+      !(revision === null || entryHex(revision)) || !Number.isSafeInteger(until) ||
+      until <= now || until > now + 30 || !safeEntryValue(value) ||
+      readConnect(appDir, id) !== undefined) return;
+  const app = readApp(appDir, id, undefined, true);
+  if (!app || version !== digest(app.html)) return;
+  const path = join(stateDir, id + '.json');
+  if (readState(path).revision !== revision) {
+    result.status = 'conflict';
+    return;
+  }
+  result.revision = replaceState(path, value);
+  result.status = 'saved';
+}
+
+// A transient receipt failure must not turn an already committed save into a
+// conflict on the next poll. The single pending slot is identified by its nonce.
+let unpublishedEntry;
+
+export function consumeEntry(appDir, stateDir) {
+  const file = join(stateDir, '.entry.pending');
+  let result = { nonce: null, status: 'invalid', revision: null };
+  let input;
+  try {
+    input = readJSON(file, maxState + 512);
+  } catch (error) {
+    if (error.code === 'ENOENT') return false;
+  }
+  if (object(input) && entryHex(input.nonce)) {
+    if (unpublishedEntry?.file === file && unpublishedEntry.result.nonce === input.nonce) {
+      result = unpublishedEntry.result;
+    } else {
+      result.nonce = input.nonce;
+      try { applyEntry(appDir, stateDir, input, result); }
+      catch { /* Malformed or unreadable state must never be reset. */ }
+    }
+  }
+  try {
+    replaceState(join(stateDir, '.entry.result'), result);
+    unlinkSync(file);
+    unpublishedEntry = undefined;
+    return result.status === 'saved';
+  } catch {
+    unpublishedEntry = { file, result };
+    return false;
+  }
+}
+
 // Private, opt-in handoff. Only the existing single writer may update Space state.
 // No network route or owner session is created for background writes.
 export function consumeRenewal(appDir, stateDir, id) {
@@ -413,6 +482,7 @@ if (import.meta.main) {
   const server = miniServer({ bot, owner, appDir, stateDir });
   if (!process.argv.includes('--check-storage')) {
     server.listen(18786, '127.0.0.1');
+    setInterval(() => consumeEntry(appDir, stateDir), 500).unref();
     const space = process.env.Q_SUBSCRIPTION_SPACE;
     if (space) setInterval(() => consumeRenewal(appDir,stateDir,space), 1000).unref();
   }

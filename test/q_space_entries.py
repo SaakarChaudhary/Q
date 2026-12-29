@@ -1,0 +1,62 @@
+"""Private saved data operations with an isolated server receipt."""
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+from jarvis_work_audit import PLUGIN, load
+
+
+with TemporaryDirectory() as tmp, patch.object(Path,'home',return_value=Path(tmp)):
+    w=load('fixture',PLUGIN/'work.py')
+    h=w.home('q')
+    (h/'spaces').mkdir(parents=True)
+    (h/'space-state').mkdir()
+    (w.ROOT/'.env').write_text('TELEGRAM_HOME_CHANNEL=777\n')
+    key='b'*32
+    app=h/'spaces'/(key+'.json')
+    state=h/'space-state'/(key+'.json')
+    spaces=w.component('spaces')
+    tool=w.space_entries
+    def publish(title):
+        app.write_text(json.dumps(dict(title=title,html='subscriptions',expires=4102444800)))
+    def call(action,**args):
+        return json.loads(spaces.handle(w,lambda:('q','777','1'),dict(id=key,action=action,**args)))
+    def broker(delay):
+        pending=state.parent/'.entry.pending'
+        request=json.loads(pending.read_text())
+        assert request['revision']==tool.snapshot(state)[0]
+        revision='c'*32 if request['revision']!='c'*32 else 'd'*32
+        state.write_text(json.dumps(dict(revision=revision,value=request['value'])))
+        (state.parent/'.entry.result').write_text(json.dumps(dict(value=dict(
+            nonce=request['nonce'],status='saved',revision=revision))))
+        pending.unlink()
+    publish('Subscriptions')
+    original=dict(subscriptions=[dict(name='Original',amount='5',currency='USD',cycle='monthly',
+                                       date='2027-03-04',receiptSeries='internal')],
+                  renewalNoticesV1={'private':123})
+    state.write_text(json.dumps(dict(revision='a'*32,value=original)))
+    data=dict(name='Music',amount='9',currency='USD',cycle='monthly',date='2027-04-04')
+    with patch.object(tool.time,'sleep',broker):
+        def turn(text):
+            tool.remember('777','1',text)
+            page=call('entries')
+            assert 'internal' not in str(page) and 'private' not in str(page)
+            return dict(revision=page['revision'],entry=page['entries'][-1]['entry'])
+        a=turn('can you add Music to my subscriptions space')
+        assert 'error' in call('entry_add',fields=json.dumps(dict(data,date='invalid')),**a)
+        assert call('entry_add',fields=json.dumps(data),**a)['verified']
+        assert 'error' in call('entry_add',fields=json.dumps(data),**turn('add Music to subscriptions'))
+        a=turn('change Music in subscriptions to 10')
+        assert 'error' in call('entry_update',fields='{"amount":"10"}',entry=a['entry'],revision='a'*32)
+        assert call('entry_update',fields='{"amount":"10"}',**a)['verified']
+        assert 'error' in call('entry_delete',**turn('do not remove Music from subscriptions'))
+        assert 'error' in call('entry_delete',**turn('delete Original from subscriptions'))
+        assert call('entry_delete',**turn('remove Music from my subscriptions space'))['verified']
+        assert tool.snapshot(state)[1]==original
+        publish('Packing')
+        state.write_text(json.dumps(dict(revision='e'*32,value=dict(trip=dict(items=['Hat'])))))
+        assert call('entry_add',fields='{"value":"Boots"}',**turn('add boots to packing'))['verified']
+        assert tool.snapshot(state)[1]['trip']['items']==['Hat','Boots']
+        publish('Vault')
+        assert 'error' in call('entries')
+print('Saved Space rows, scoped authority, stale reads and metadata preservation passed')

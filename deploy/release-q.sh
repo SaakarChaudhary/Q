@@ -5,8 +5,8 @@ cd "$(dirname "$0")/.."
 case "${1:---check}" in
   --local) exec python3 -B deploy/publish_q.py --local ;;
   --snapshot) exec python3 -B deploy/publish_q.py --push ;;
-  --apply|--check) mode="${1:---check}" ;;
-  *) echo "Choose --local, --snapshot, --check or --apply" >&2; exit 2 ;;
+  --apply|--check|--verify-live) mode="${1:---check}" ;;
+  *) echo "Choose --local, --snapshot, --check, --apply or --verify-live" >&2; exit 2 ;;
 esac
 : "${Q_SSH_HOST:?Set the SSH host for your Q installation}"
 [[ "$Q_SSH_HOST" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.@-]*$ ]]
@@ -22,11 +22,31 @@ else
   flag=
 fi
 [[ "$revision" =~ ^[0-9a-f]{40}$ ]]
+if [[ "$mode" == --verify-live ]]; then
+  # Keep the JSON off the command line. read consumes the cleanup flag and JSON
+  # before Python reads the gate source from the same SSH stream.
+  pairs=$(python3 -B deploy/telegram_gate.py --request)
+  source_code=$(git show "$revision:deploy/telegram_gate.py")
+  printf '%s\n' "$Q_LIVE_CLEANUP" "$pairs" "$source_code" |
+    /usr/bin/ssh "${ssh_args[@]}" "set -eu
+umask 077
+IFS= read -r Q_LIVE_CLEANUP
+IFS= read -r Q_LIVE_PAIRS
+export Q_LIVE_PAIRS Q_LIVE_CLEANUP
+python3 -B - --verify-live $revision"
+  exit
+fi
 echo "Q release $revision"
+pending=
+if [[ "$mode" == --apply ]]; then
+  pending="python3 -B deploy/telegram_gate.py --pending $revision"
+fi
 git archive "$revision" | /usr/bin/ssh "${ssh_args[@]}" "set -eu
 umask 077
 stage=\$(mktemp -d)
 trap 'rm -rf -- \"\$stage\"' EXIT
 cd \"\$stage\"
 tar -xf -
-python3 -B deploy/activate_q.py $revision $flag"
+test -f deploy/telegram_gate.py
+python3 -B deploy/activate_q.py $revision $flag
+$pending"

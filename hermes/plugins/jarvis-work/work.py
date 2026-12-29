@@ -32,6 +32,7 @@ def _load_component(name):
     spec.loader.exec_module(mod)
     return mod
 
+space_entries=component("space_entries")
 authoring=component("authoring")
 adaptive=component("adaptive")
 access=component("access")

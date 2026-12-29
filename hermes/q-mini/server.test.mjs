@@ -5,7 +5,7 @@ import { existsSync, statSync, readdirSync, mkdtempSync, mkdirSync, readFileSync
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { once } from 'node:events';
-import { miniServer, consumeRenewal } from './server.mjs';
+import { miniServer, consumeRenewal, consumeEntry } from './server.mjs';
 
 const { privateKey, publicKey } = generateKeyPairSync('ed25519');
 const bot = '123456789';
@@ -386,4 +386,149 @@ test('renewals respect the same revision as interactive edits and never replace 
   assert.equal(write(),false);
   assert.equal((await save(token,a,revision,original)).status,409);
   assert.deepEqual((await (await post('open/'+a,token)).json()).value,value);
+});
+
+function entryBroker({ appDir, stateDir }, html = '<p>Private body</p>') {
+  const pending = join(stateDir, '.entry.pending');
+  const result = join(stateDir, '.entry.result');
+  const version = createHash('sha256').update(html).digest('hex');
+  const stage = (patch = {}) => {
+    const input = { id: a, version, revision: null, until: Math.floor(Date.now()/1000) + 15,
+      value: {}, nonce: (++sequence).toString(16).padStart(32, '0'), ...patch };
+    writeFileSync(pending, JSON.stringify(input), { mode: 0o600 });
+    return input;
+  };
+  const submit = (patch = {}) => {
+    const input = stage(patch);
+    const saved = consumeEntry(appDir, stateDir);
+    assert.equal(existsSync(pending), false);
+    assert.equal(statSync(result).mode & 0o777, 0o600);
+    const wrapper = JSON.parse(readFileSync(result));
+    assert.match(wrapper.revision, /^[a-f0-9]{32}$/);
+    assert.equal(saved, wrapper.value.status === 'saved');
+    assert.deepEqual(wrapper.value, {
+      nonce: typeof input.nonce === 'string' && /^[a-f0-9]{32}$/.test(input.nonce) ? input.nonce : null,
+      status: wrapper.value.status, revision: saved ? wrapper.value.revision : null
+    });
+    if (saved) assert.match(wrapper.value.revision, /^[a-f0-9]{32}$/);
+    return wrapper.value;
+  };
+  return { stage, submit, pending, result };
+}
+
+test('local entries share web revisions and grant no HTTP access', async t => {
+  const local = await fixture(t);
+  const { appDir, stateDir, post, login, get, save } = local;
+  const { submit, result } = entryBroker(local);
+  assert.equal(consumeEntry(appDir, stateDir), false);
+  assert.equal(existsSync(result), false);
+  const value = { list: [null, 42, { done: false }] };
+  const first = submit({ value });
+  assert.equal(first.status, 'saved');
+  assert.equal(statSync(join(stateDir, a + '.json')).mode & 0o777, 0o600);
+  assert.equal((await post('open/' + a, null)).status, 403);
+  assert.equal((await save(null, a, first.revision, {})).status, 403);
+  const token = await login();
+  for (const path of ['.entry.pending', '.entry.result', 'entry']) {
+    assert.equal((await get(path)).status, 404);
+    assert.equal((await post(path, token)).status, 404);
+  }
+  const open = async () => (await post('open/' + a, token)).json();
+  assert.deepEqual((await open()).value, value);
+  assert.equal((await save(token, a, null, {})).status, 409);
+  const web = await (await save(token, a, first.revision, { web: true })).json();
+  assert.equal(submit({ revision: first.revision }).status, 'conflict');
+  assert.equal(submit().status, 'conflict');
+  assert.deepEqual((await open()).value, { web: true });
+  const last = submit({ revision: web.revision, value: { x: 'é'.repeat(32764) } });
+  assert.equal(last.status, 'saved');
+  assert.equal((await open()).revision, last.revision);
+  assert.equal((await save(token, a, web.revision, {})).status, 409);
+});
+
+test('entries and renewals cannot overwrite one another with stale revisions', async t => {
+  const local = await fixture(t);
+  const { publish, appDir, stateDir } = local;
+  const html = 'Subscriptions';
+  publish(a, { title: html, html });
+  const { submit } = entryBroker(local, html);
+  const value = { subscriptions: [], renewalNoticesV1: {} };
+  const renew = revision => {
+    writeFileSync(join(stateDir, '.renewals.pending'), JSON.stringify({
+      space: a, version: createHash('sha256').update(html).digest('hex'),
+      until: now + 15, revision, value
+    }));
+    return consumeRenewal(appDir, stateDir, a);
+  };
+  const entry = submit({ value: { subscriptions: [] } });
+  assert.equal(entry.status, 'saved');
+  assert.equal(renew(null), false);
+  assert.equal(renew(entry.revision), true);
+  assert.equal(submit({ revision: entry.revision }).status, 'conflict');
+  assert.deepEqual(JSON.parse(readFileSync(join(stateDir, a + '.json'))).value, value);
+});
+
+test('entries reject unsafe payloads, expired requests and protected or changed apps', async t => {
+  const local = await fixture(t);
+  const { publish, appDir, stateDir } = local;
+  const { submit } = entryBroker(local);
+  const native = '0'.repeat(31) + '1';
+  publish(native);
+  for (const patch of [
+    { id: native }, { id: '../' + a }, { id: [a] }, { id: b }, { id: a.toUpperCase() },
+    { revision: 'bad' }, { revision: undefined }, { nonce: [a] }, { nonce: 'bad' },
+    { until: now - 1 }, { until: now + 60 }, { until: now + 1.5 }, { version: '0'.repeat(64) },
+    { extra: true }, { value: [] }, { value: null }, { value: { x: 'é'.repeat(32765) } },
+    ...['__proto__', 'constructor', 'prototype'].map(key => ({ value: { rows: [{ [key]: 1 }] } }))
+  ]) assert.equal(submit(patch).status, 'invalid');
+  for (const changes of [
+    { native: 'reminders' }, { version: 'native-reminders-v1' }, { title: ' VaULT ' },
+    { expires: now }, { id: b }, { html: 'edited' }
+  ]) {
+    publish(a, changes);
+    assert.equal(submit().status, 'invalid');
+  }
+  publish(a);
+  const marker = join(appDir, '.connect-' + a);
+  writeFileSync(marker, JSON.stringify({ id: a, kind: 'mac', expires: now + 120, host: 'example.org' }));
+  assert.equal(submit().status, 'invalid');
+  writeFileSync(marker, '{');
+  assert.equal(submit().status, 'invalid');
+  assert.deepEqual(readdirSync(stateDir), ['.entry.result']);
+});
+
+test('entry handoff rejects symlinks and corrupt state, retaining pending until result publication', async t => {
+  const local = await fixture(t);
+  const { appDir, stateDir } = local;
+  const { pending, result, submit } = entryBroker(local);
+  const path = join(stateDir, a + '.json');
+  writeFileSync(path, '{');
+  assert.equal(submit().status, 'invalid');
+  assert.equal(readFileSync(path, 'utf8'), '{');
+  rmSync(result);
+  mkdirSync(result);
+  symlinkSync(path, pending);
+  assert.equal(consumeEntry(appDir, stateDir), false);
+  assert.equal(existsSync(pending), true);
+  rmSync(result, { recursive: true });
+  assert.equal(consumeEntry(appDir, stateDir), false);
+  assert.equal(existsSync(pending), false);
+  assert.deepEqual(JSON.parse(readFileSync(result)).value, { nonce: null, status: 'invalid', revision: null });
+});
+
+test('retrying receipt publication preserves the committed revision', async t => {
+  const local = await fixture(t);
+  const { appDir, stateDir } = local;
+  const { stage, pending, result } = entryBroker(local);
+  mkdirSync(result);
+  const { nonce } = stage();
+  assert.equal(consumeEntry(appDir, stateDir), false);
+  assert.equal(existsSync(pending), true);
+  const path = join(stateDir, a + '.json');
+  const { revision } = JSON.parse(readFileSync(path));
+  rmSync(result, { recursive: true });
+  assert.equal(consumeEntry(appDir, stateDir), true);
+  assert.equal(existsSync(pending), false);
+  assert.deepEqual(JSON.parse(readFileSync(result)).value, { nonce, status: 'saved', revision });
+  assert.equal(JSON.parse(readFileSync(path)).revision, revision);
 });

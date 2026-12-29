@@ -23,7 +23,7 @@ def validate(name, data):
     path = Path(name)
     if (path.is_absolute() or ".." in path.parts or path.parts[0] not in
             {"design-system", "hermes", "deploy", "test", "docs", "examples", "README.md", "THIRD_PARTY.md",
-             "SECURITY.md", "CONTRIBUTING.md", "requirements.txt", "requirements-browser.txt",
+             "AGENTS.md", "SECURITY.md", "CONTRIBUTING.md", "requirements.txt", "requirements-browser.txt",
              ".gitignore", ".gitattributes", ".github", "LICENSE"} or
             any(part.startswith((".env", ".q-host", ".q-production")) or
                 part in {"state","credentials","sessions","backups","node_modules",".hermes"}
@@ -60,7 +60,7 @@ def publish(push):
         for script in ("test/q_runtime_install.py","test/q_vm_jobs.py","test/q_brain_project.py",
                        "test/q_brain_capture.py","test/q_brain_notes.py","test/q_brain_vectors.py",
                        "test/q_brain_live.py","test/q_brain_control.py","test/q_brain_eval.py","test/q_document_events.py",
-                       "test/q_renewals.py","test/q_subscription_sync.py","test/q_receipt_feed.py","test/q_release.py"):
+                       "test/q_telegram_gate.py","test/q_renewals.py","test/q_subscription_sync.py","test/q_receipt_feed.py","test/q_release.py"):
             subprocess.run([sys.executable,"-B",script],cwd=root,check=True,stdout=sys.stderr)
         subprocess.run(["node","--test","hermes/q-mini/server.test.mjs"],cwd=root,check=True,stdout=sys.stderr)
         if not push:return
