@@ -39,10 +39,9 @@ def file_version(path):
 
 
 @lru_cache(maxsize=1)
-def _sent_snapshot(path,version):
-    data=json.loads(path.read_bytes())
-    if version!=file_version(path) or not isinstance(data,dict):
-        raise ValueError("Delivery index changed during read")
+def _sent_snapshot(raw):
+    data=json.loads(raw)
+    if not isinstance(data,dict):raise ValueError("Invalid delivery index")
     return data
 
 
@@ -50,7 +49,7 @@ def sent_index(path):
     """Read-only owner receipt snapshot, invalidated by in-place edits and atomic replacement."""
     try:
         if path.is_symlink():return {}
-        return _sent_snapshot(path,file_version(path))
+        return _sent_snapshot(path.read_bytes())
     except (ValueError,OSError):
         return {}
 

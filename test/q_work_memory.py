@@ -53,6 +53,9 @@ with tempfile.TemporaryDirectory() as d:
     (p/'next').write_text('{"a":2}')
     (p/'next').replace(path)
     assert work.sent_index(path)=={'a':2}
+    for i in range(100):
+        path.write_text(json.dumps(dict(a=i%10)))
+        assert work.sent_index(path)==dict(a=i%10)
     path.write_text('{')
     assert work.sent_index(path)=={}
     path.unlink()

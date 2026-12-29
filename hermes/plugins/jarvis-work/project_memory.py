@@ -55,10 +55,9 @@ def eligible(root,text):
 
 
 @lru_cache(maxsize=1)
-def _projection(path,digest,version):
+def _projection(raw,digest):
     """Cache immutable-by-convention rows, never a policy decision or query."""
-    raw=path.read_bytes()
-    if hashlib.sha256(raw).hexdigest()!=digest or _version(path)!=version:
+    if hashlib.sha256(raw).hexdigest()!=digest:
         return {}
     data=json.loads(raw)
     groups={}
@@ -69,17 +68,12 @@ def _projection(path,digest,version):
     return groups
 
 
-def _version(path):
-    st=path.stat()
-    return st.st_dev,st.st_ino,st.st_size,st.st_mtime_ns,st.st_ctime_ns
-
-
 def _groups(root,cfg):
     path=root/'manifest.json'
-    if path.is_symlink():return {}
-    version=_version(path)
-    if version[2]>4_000_000:return {}
-    groups=_projection(path,cfg['index'],version)
+    if path.is_symlink() or path.stat().st_size>4_000_000:return {}
+    # A metadata-only key can miss same-tick, equal-size rewrites. Bytes are
+    # immutable and the cache confirms exact equality before skipping parsing.
+    groups=_projection(path.read_bytes(),cfg['index'])
     if cfg.get('mode')!='live' and len(groups)>1:return {}
     return groups
 
