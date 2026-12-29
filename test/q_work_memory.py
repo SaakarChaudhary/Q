@@ -1,0 +1,33 @@
+"""Cross-project context must never implicitly authorize a write."""
+import json,hashlib,tempfile,time
+from pathlib import Path
+from jarvis_work_audit import load,PLUGIN
+flow=load('flow',PLUGIN/'work_memory.py')
+pm=load('pm',PLUGIN/'project_memory.py')
+with tempfile.TemporaryDirectory() as d:
+    p=Path(d)
+    rows={k:dict(id=k,revision=1780000000000000,kind='outcome',source='codex',project=k,text=t,expires=None)
+          for k,t in [('a','Prepared analytics'),('b','Launch plan'),('c','Other information')]}
+    raw=json.dumps(rows).encode()
+    cfg=dict(mode='live',owner_enabled=True,valid_until=time.time()+120,projects={'a':['Alpha'],'b':['Beta'],'c':['Gamma']},
+             index=hashlib.sha256(raw).hexdigest())
+    (p/'manifest.json').write_bytes(raw)
+    (p/'config.json').write_text(json.dumps(cfg))
+    (p/'config.json').chmod(0o600)
+    def get(q):return flow.related(pm,p,q)
+    assert 'Prepared analytics' in get('Compare Alpha and Beta')
+    assert 'Launch plan' in get('Compare Alpha and Beta')
+    assert 'Other information' not in get('Compare Alpha and Beta')
+    assert 'Launch plan' not in get('What next for Alpha?')
+    assert not get('Alpha and Beta')
+    assert not get('Compare Alpha Beta and Gamma')
+    assert not get('Compare Alpha and Beta private credentials')
+    assert not get('Send the report about both Alpha and Beta')
+    assert not get('Compare Alpha with Beta, just answer')
+    assert flow.WRITE.fullmatch('From ChatGPT for Alpha, release colour is blue')
+    assert not flow.WRITE.fullmatch('could we remember the launch?')
+    assert flow.READ.fullmatch('What is the history of release colour for Alpha')
+    cfg['suppressed']=['b']
+    (p/'config.json').write_text(json.dumps(cfg))
+    assert not get('Compare Alpha and Beta')
+print('PASS cross-project comparison, single-project preparation, sensitive and ambiguous requests')

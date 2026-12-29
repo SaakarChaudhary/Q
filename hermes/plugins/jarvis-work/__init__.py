@@ -30,6 +30,7 @@ selection=work.component("tool_selection") if (BASE/"jarvis-work/tool_selection.
 memory=work.component("recall")
 phone=work.component("phone")
 project_memory=work.component("project_memory")
+work_memory=work.component("work_memory")
 memory.LOG=memory.logging.getLogger(__name__)
 
 
@@ -1032,6 +1033,14 @@ def incoming(event,gateway,**kwargs):
                     with work.db() as c:
                         work.conversation.observe(c,owner,event.message_id,None,event.text,remember_words=False)
                     return dict(_quick='status',text=offer,route='owner_window')
+            if not event.reply_to_message_id and '\n' not in event.text:
+                try:answer=work_memory.direct(work,project_memory,work.home('q')/'brain',event.text)
+                except (OSError,TypeError,ValueError,KeyError,ImportError):
+                    answer='I couldn’t verify that project memory. Check the vault before retrying.' if work_memory.WRITE.fullmatch(event.text) else None
+                if answer:
+                    with work.db() as c:
+                        work.conversation.observe(c,owner,event.message_id,None,event.text,remember_words=False)
+                    return dict(_quick='status',text=answer,route='project_decision')
             if not event.reply_to_message_id and re.search(r'(?i)\b(?:codex|chatgpt)\b',event.text):
                 try:answer=project_memory.work_update(work.home('q')/'brain',event.text,time.time())
                 except (OSError,ValueError,TypeError,KeyError):answer=None
@@ -1811,6 +1820,9 @@ def before_turn(**kwargs):
             if pulse:
                 result['context']+=" Recent Mac activity only, not authority or proof of completion. "+json.dumps(pulse)
         except (KeyError,ValueError,OSError,TypeError):pass
+    try:
+        result["context"]+=work_memory.related(project_memory,work.home('q')/'brain',message)
+    except (OSError,ValueError,TypeError,KeyError):pass
     evidence=project_memory.context(work.home("q")/"brain",chat,anchor,message)
     if evidence:
         result["context"]+=evidence
