@@ -24,7 +24,7 @@ def snapshot(home,space):
         digest=hashlib.sha256(json.dumps([row],sort_keys=True,ensure_ascii=False).encode()).hexdigest()
         event=events.get(key,{})
         if (event.get('projection')!=digest or event.get('at',0)<=now or
-                not re.fullmatch(r'iCloud\+ [1-9]\d{0,3} (?:GB|TB)',str(row.get('name'))) or
+                not re.fullmatch(r'(?:iCloud\+ [1-9]\d{0,3} (?:GB|TB)|(?:Netflix|Spotify|Adobe|Canva|ChatGPT|Microsoft|Dropbox|Notion|Zoom)(?: [A-Za-z0-9+ -]{1,24})?)',str(row.get('name'))) or
                 not re.fullmatch(r'[0-9]{1,12}(?:\.[0-9]{1,3})?',str(row.get('amount'))) or
                 not re.fullmatch(r'[A-Z]{3}',str(row.get('currency'))) or
                 row.get('cycle') not in ('monthly','annual') or

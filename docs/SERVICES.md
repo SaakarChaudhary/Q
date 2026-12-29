@@ -161,11 +161,14 @@ are shared across sessions. The first remote read after idle pays the startup co
 ### Upcoming renewal notices
 
 The owner-enabled q-renewals.timer runs every 15 minutes. It checks the bound Google
-account for Apple iCloud+ renewal notices from the past 12 days, verifies direct
+account for renewal notices from the past 12 days, verifies direct
 delivery and aligned DKIM and DMARC, and converts the explicit source time into
 the local renewal day. It never marks a bill paid. The independently configured
 receipt importer remains separate. Unsupported merchants require their own
-authenticated adapter. A cancellation or refund cannot be inferred from silence.
+authenticated adapter. Apple iCloud+ has a dedicated parser. The providers in
+q_renewals.PROVIDERS require an authenticated sender, matching product,
+explicit renewal sentence, billing cycle, money and unambiguous date.
+Only Apple has been verified with a live notice. A cancellation or refund cannot be inferred from silence.
 
 The service uses a private config at ~/.local/share/q-renewals/config. Set
 Q_SUBSCRIPTION_SPACE to the exact existing Subscriptions ID in both the service

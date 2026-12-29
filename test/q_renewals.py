@@ -63,6 +63,29 @@ class Renewal(unittest.TestCase):
         manual={'subscriptions':[dict(name='Apple iCloud+ storage')]}
         self.assertEqual(q.merge(manual,[self.item])['subscriptions'],manual['subscriptions'])
 
+    def test_service_format(self):
+        x=message()
+        x['sender']='billing@spotify.com'
+        x['subject']='Your subscription renewal reminder'
+        for h in x['payload']['headers']:
+            h['value']=h['value'].replace(SUBJECT,x['subject']).replace(q.SENDER,x['sender']).replace('email.apple.com','spotify.com')
+        def parse(text):
+            b=text.encode()
+            x['payload']['parts'][0]['body']=dict(size=len(b),data=base64.urlsafe_b64encode(b).decode())
+            return q.notice(x,'sample',ADDRESS,NOW)
+        line='Your Spotify Premium monthly subscription will renew on January 4, 2031 for INR 149.'
+        event=parse(line)
+        self.assertEqual(event['row']['date'],'2031-01-04')
+        self.assertEqual(event['row']['name'],'Spotify Premium')
+        mixed=q.merge(self.state,[event,self.item])
+        self.assertEqual(len(mixed['subscriptions']),3)
+        self.assertEqual(mixed,q.merge(mixed,[event]))
+        for invalid in (line+' Trial expired.',line+' '+line,line.replace('Spotify','Another'),
+                       line.replace('monthly','weekly'),line.replace('INR','$')):
+            with self.assertRaises(ValueError):parse(invalid)
+        x['sender']='billing@spotify.com.example.org'
+        with self.assertRaises(ValueError):parse(line)
+
     def test_page(self):
         client=Mock(accounts=['mine'])
         client.address.return_value=ADDRESS

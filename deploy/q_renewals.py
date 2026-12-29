@@ -2,6 +2,7 @@
 import argparse
 import base64
 from datetime import datetime, timedelta, timezone
+from email.utils import parseaddr
 import fcntl
 import hashlib
 import json
@@ -32,6 +33,54 @@ def key(*parts):
     return hashlib.sha256(json.dumps(parts, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
 
 
+# Restrict generic notices to directly authenticated service domains and
+# explicit upcoming language. No guesses from an amount, receipt or trial alone.
+PROVIDERS={'netflix.com':'Netflix','spotify.com':'Spotify','adobe.com':'Adobe',
+           'canva.com':'Canva','openai.com':'ChatGPT','microsoft.com':'Microsoft',
+           'dropbox.com':'Dropbox','notion.so':'Notion','zoom.us':'Zoom'}
+UPCOMING=re.compile(r"(?i)(?:your )?(?:[a-z0-9+ -]{1,42} )?(?:subscription|membership|plan) "
+                    r"(?:renewal(?: reminder)?|(?:will )?renews?(?: soon)?(?: on [a-z0-9, -]{5,25})?)[.!]?")
+_GENERIC=re.compile(
+    r"(?i)\byour (?P<label>[a-z][a-z0-9+ -]{0,42}?) (?P<cycle>monthly|annual|yearly) "
+    r"(?:plan|subscription|membership) (?:will (?:automatically )?renew|(?:automatically )?renews) "
+    r"on (?P<day>20\d\d-\d\d-\d\d|[a-z]{3,9} \d{1,2}, 20\d\d|\d{1,2} [a-z]{3,9} 20\d\d) "
+    r"for (?P<currency>₹|INR|USD|GBP|EUR|£|€) ?(?P<amount>\d{1,8}(?:\.\d{1,2})?)(?:\.(?: |$)|$)")
+
+
+def provider(sender):
+    host=sender.rpartition('@')[2].lower()
+    return next((name for domain,name in PROVIDERS.items()
+                 if host==domain or host.endswith('.'+domain)),None)
+
+
+def generic(text,merchant,address,ident,sent,now):
+    hits=list(_GENERIC.finditer(text))
+    check(len(hits)==1 and not re.search(
+        r"(?i)\b(?:cancelled|canceled|refunded|trial|expired|failed|will not|won't|do not renew|payment received)\b",text))
+    m=hits[0]
+    label=m['label'].strip()
+    check(re.fullmatch(re.escape(merchant)+r"(?: [a-zA-Z0-9+ -]{1,24})?",label,re.I))
+    currency=SYMBOLS.get(m['currency'],m['currency'].upper())
+    check(currency in CURRENCIES and amount_ok(m['amount'],currency))
+    for fmt in ('%Y-%m-%d','%B %d, %Y','%b %d, %Y','%d %B %Y','%d %b %Y'):
+        try:
+            day=datetime.strptime(m['day'],fmt).date()
+            break
+        except ValueError:continue
+    else:raise ValueError('unknown date')
+    # For a date-only notice, retain the calendar day and expire the
+    # readback at its end. Never represent this as a precise charge time.
+    zone=ZoneInfo('Asia/Kolkata')
+    check(sent.tzinfo and sent<=now+timedelta(minutes=5) and
+          0<=(day-sent.astimezone(zone).date()).days<=60)
+    if day<now.astimezone(zone).date():return
+    until=datetime.combine(day+timedelta(days=1),datetime.min.time(),tzinfo=zone)
+    return dict(series=key('renewal',label.casefold(),address.casefold()),source=key(address,ident),
+                issued=int(sent.timestamp()),at=int(until.timestamp()),family=merchant,
+                row=dict(name=label,currency=currency,amount=m['amount'],
+                         cycle='monthly' if m['cycle'].lower()=='monthly' else 'annual',date=day.isoformat()))
+
+
 def notice(data, ident, address, now):
     check(not any(data.get(k) for k in ('partial','truncated','nextPageToken','next_page_token')))
     rows=data.get('messages',[data])
@@ -41,8 +90,10 @@ def notice(data, ident, address, now):
     check(isinstance(row['labelIds'],list) and not {'SPAM','SENT','DRAFT','TRASH'}.intersection(row['labelIds']))
     payload=row['payload']
     subject=row['subject']
-    check(SUBJECT.fullmatch(subject))
-    authenticate(payload['headers'],dict(mailbox=address,sender=SENDER,subject=subject))
+    sender=parseaddr(row.get('sender',SENDER))[1].lower()
+    merchant=provider(sender)
+    check((sender==SENDER and SUBJECT.fullmatch(subject)) or (merchant and UPCOMING.fullmatch(subject)))
+    authenticate(payload['headers'],dict(mailbox=address,sender=sender,subject=subject))
     parts=payload.get('parts',[]) if payload['mimeType']=='multipart/alternative' else [payload]
     plain=[p for p in parts if p['mimeType']=='text/plain']
     check(len(plain)==1 and not plain[0].get('filename') and not plain[0].get('parts'))
@@ -51,6 +102,8 @@ def notice(data, ident, address, now):
     content=base64.b64decode(body['data']+'='*(-len(body['data'])%4),altchars=b'-_',validate=True)
     check(len(content)==body['size'])
     text=' '.join(content.decode('utf8').split())
+    if merchant:
+        return generic(text,merchant,address,ident,datetime.fromisoformat(row['messageTimestamp'].replace('Z','+00:00')),now)
     matches=list(APPLE.finditer(text))
     check(len(matches)==1 and text.count('automatically renews')==1 and 'The iCloud Team' in text)
     values=matches[0].groupdict()
@@ -79,7 +132,7 @@ def merge(value, notices):
     rows=result['subscriptions']
     check(all(isinstance(r,dict) and isinstance(r.get('name'),str) for r in rows))
     for item in sorted(notices,key=lambda v:v['issued']):
-        ledger=result.setdefault(LEDGER,{})
+        ledger=result.get(LEDGER,{})
         check(isinstance(ledger,dict))
         series=item['series']
         old=ledger.get(series)
@@ -91,11 +144,13 @@ def merge(value, notices):
             i=matches[0]
         else:
             if any(r.get('renewalSeries')==series or
-                   (not r.get('renewalSeries') and re.search(r'(?i)\bicloud\b',r['name'])) for r in rows):
+                   (not r.get('renewalSeries') and (row['name'].casefold()==r['name'].strip().casefold()
+                    or (item['family']=='icloud' and re.search(r'(?i)\bicloud\b',r['name'])))) for r in rows):
                 continue
             i=len(rows)
         entry=dict(row,renewalSeries=series)
         rows[i:i+1]=[entry]
+        result[LEDGER]=ledger
         ledger[series]=dict(source=item['source'],issued=item['issued'],at=item['at'],projection=key(entry))
     check(len(json.dumps(result,ensure_ascii=False,separators=(',',':')).encode())<=LIMIT)
     return result
@@ -149,7 +204,7 @@ def collect(client,now,account_key):
     for account in client.accounts:
         if key(account)!=account_key:continue
         address=client.address(account).casefold()
-        query='from:'+SENDER+' subject:"You will be charged for your iCloud+ plan" newer_than:12d -in:sent -in:drafts -in:spam -in:trash'
+        query='newer_than:12d {subject:"You will be charged for your iCloud+ plan" subject:renews subject:renewal subject:"will renew"} -in:sent -in:drafts -in:spam -in:trash'
         # The live provider returns an empty string for a finished page.
         # Accept that representation only here, after checking completeness.
         response=client.multi('GOOGLESUPER_FETCH_EMAILS',[(account,dict(user_id='me',query=query,
@@ -161,6 +216,10 @@ def collect(client,now,account_key):
         check(not page.get('partial') and not page.get('truncated')
               and all(page.get(k) in (None,'') for k in ('nextPageToken','next_page_token')))
         for candidate in page['messages']:
+            if 'sender' in candidate:
+                sender=parseaddr(candidate['sender'])[1].lower()
+                subject=candidate.get('subject','')
+                if not ((sender==SENDER and SUBJECT.fullmatch(subject)) or (provider(sender) and UPCOMING.fullmatch(subject))):continue
             ident=message_id(candidate)
             data=client.run(account,'FETCH_MESSAGE_BY_MESSAGE_ID',user_id='me',message_id=ident)
             try:item=notice(data,ident,address,now)
