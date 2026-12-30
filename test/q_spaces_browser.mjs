@@ -196,7 +196,7 @@ try {
     const nativeFile=dir+'/'+rid+'.json';
     writeFileSync(nativeFile,JSON.stringify({id:rid,title:'Reminders',html:'',updated:now,expires:4102444800}));
     const snapshot=title=>writeFileSync(dir+'/.reminders',JSON.stringify({asOf:now,
-      items:[{id:'fixture',title,status:'waiting',changed:now,due:now+900}]}));
+      items:[{id:'fixture',revision:1,title,status:'waiting',changed:now,due:now+900}]}));
     snapshot('First reminder');
     await page.locator('#refresh').click();
     await page.getByRole('button',{name:'Open Reminders'}).click();
