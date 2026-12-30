@@ -57,6 +57,7 @@ def sent_index(path):
 personal_tasks=component("personal_tasks")
 rapid=component("rapid")
 quotes=component("quotes")
+quick_reads=component("quick_reads")
 source_checks=component("source_checks")
 draft_consent=component("draft_consent")
 space_entries=component("space_entries")

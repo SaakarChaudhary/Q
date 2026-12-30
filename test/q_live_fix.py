@@ -1,5 +1,7 @@
 """Regression checks through the Telegram plugin with no provider calls."""
 import sys
+import asyncio
+import threading
 from types import SimpleNamespace as Obj
 import unittest
 from unittest.mock import patch, Mock
@@ -19,6 +21,56 @@ class Followups(unittest.IsolatedAsyncioTestCase):
             self.assertIn(word,self.answers[-1][1])
         self.assertNotIn("still processing",self.answers[-1][1])
         self.assertEqual(self.plugin.policy('browser_exec',{'code':'import datetime'})['action'],'block')
+
+    async def test_research_correction_and_prepared_answer(self):
+        read=self.work.quick_reads
+        started=threading.Event()
+        release=threading.Event()
+        self.addCleanup(release.set)
+        def sources(topic):
+            if topic=="north":
+                started.set()
+                release.wait(3)
+            return [("example.org","https://example.org/report","Public report","New trains run to "+topic)]
+        def model(**kw):
+            answer="1 The new trains run to south.\nwhy 1 Commuters now have a new train route."
+            return Obj(choices=[Obj(message=Obj(content=answer),finish_reason="stop")])
+        with patch.object(read,"sources",side_effect=sources) as search, \
+             patch.object(self.plugin.memory,"model_settings",return_value=dict(provider="openai-codex",default="test")), \
+             patch.dict(sys.modules,{"agent.auxiliary_client":Obj(call_llm=model)}):
+            task=asyncio.create_task(self.ask(301,"whats up in north"))
+            self.assertTrue(await asyncio.to_thread(started.wait,1))
+            await self.ask(302,"sorry south")
+            self.assertEqual((await asyncio.wait_for(task,.5))["action"],"skip")
+            self.assertEqual([a for a,_ in self.answers],["302"])
+            self.assertIn("south",self.answers[-1][1])
+            self.assertNotIn("Commuters",self.answers[-1][1])
+            await self.ask(304,"why does that matter?")
+            self.assertIn("Commuters",self.answers[-1][1])
+            self.assertEqual(search.call_count,2)
+            self.assertIsNone(read.start("888",306,"who's involved?"))
+            self.assertIsNone(read.start("777",307,"who's involved?"))
+            release.set()
+        self.assertIsNone(read.topic("whats happening in my inbox"))
+        self.assertIsNone(read.topic("what's up in Paris and send this to Alex"))
+        self.assertIsNone(read.correction("sorry send it to Alex"))
+
+    async def test_native_read_redirect_and_named_cancel(self):
+        agent=Obj(_supports_active_turn_redirect=True)
+        active=self.event(400,"find the exchange rate for yen")
+        self.gateway._session_key_for_source=lambda src:"q"
+        self.gateway._peek_session_state=lambda _:Obj(turn=Obj(agent=agent,running_event=lambda:active))
+        self.gateway._redirect_active_turn=Mock(return_value=True)
+        self.assertEqual((await self.ask(402,"i meant euros"))["action"],"skip")
+        self.gateway._redirect_active_turn.assert_called_once()
+        active.text="send an email to Alex"
+        await self.ask(404,"sorry Thomas")
+        self.gateway._redirect_active_turn.assert_called_once()
+        await self.ask(406,"remind me in 50 minutes to check the samples")
+        await self.ask(408,"cancel the reminder to check the samples")
+        self.assertIn("Cancelled",self.answers[-1][1])
+        with self.work.db() as c:
+            self.assertFalse(self.work.personal_tasks.listing(c,"777")["reminders"])
 
     async def test_missing_bot_flag(self):
         await self.ask(40,"remind me in 50 mins to find the camera charger")

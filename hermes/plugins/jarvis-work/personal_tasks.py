@@ -226,7 +226,26 @@ def import_open(w,items):
         return len(list_rows(c,w.owner()))
 
 
+def cancel_named(w,mid,text):
+    match=re.fullmatch(r"(?i)(?:please )?(?:cancel|remove|delete|stop) (?:my |the )?reminder (?:to |for |about |called )?(.{1,180}?)[.!]?",text.strip())
+    if not match:return
+    name=match[1].casefold().strip()
+    if re.search(r"(?i)\b(?:also|then|and|but|instead)\b|[;\n]",name):return
+    owner=w.owner()
+    with w.db() as c:
+        rows=[r for r in listing(c,owner)["reminders"] if r["title"].casefold().strip().rstrip(".")==name]
+        if len(rows)>1:return "I found more than one reminder with that title. Which time should I cancel?"
+        if not rows:return
+        row=rows[0]
+        if row["status"]!="waiting":return "That reminder is already processing. Check its status before retrying."
+        result=execute(w,dict(action="cancel",id=row["id"],revision=row["revision"]),request=mid,transaction=c)
+        if result["status"]!="cancelled":raise ValueError("Cancellation unverified")
+        w.conversation.pointer(c,owner,mid,row["id"])
+        return f"Cancelled the “{row['title']}” reminder."
+
+
 def telegram(w,mid,text):
+    if (answer:=cancel_named(w,mid,text)):return answer
     match = re.fullmatch(r"(?i)(?:please )?(?:add|create|put) (?:a task (?:to|for) |(?:the )?task[: ]+)?(.+?) (?:as a task|to my (?:tasks|task inbox))(?: for (today|tomorrow))?[.!]?",text.strip())
     if not match:
         match = re.fullmatch(r"(?i)(?:please )?(?:add|create) (?:a )?task(?: to| for|:)? (.+?)(?: for (today|tomorrow))?[.!]?",text.strip())

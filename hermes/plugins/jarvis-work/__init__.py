@@ -248,7 +248,8 @@ def separate_busy_turn(event,owner):
         return False
     if event.reply_to_message_id:return True
     text=(event.text or "").strip()
-    return bool(text.endswith("?") or work.conversation.STATUS.fullmatch(text)
+    return bool(text.endswith("?") or work.quick_reads.followup(text) or work.quick_reads.topic(text) or work.quick_reads.correction(text)
+                or adaptive.greeting(text) or work.rapid.classify(text) or work.conversation.STATUS.fullmatch(text)
                 or work.conversation.APPLICATION_PROGRESS.fullmatch(text)
                 or work.conversation.THANKS.fullmatch(text))
 
@@ -259,6 +260,9 @@ def brief_lookup(event,owner):
     text=(getattr(event,"text",None) or "").strip()
     if not text or len(text)>240 or "\n" in text or (getattr(event,"_last_chunk_len",0) or 0)>240:return False
     if not getattr(event,"source",None) or not separate_busy_turn(event,owner):return False
+    if not event.reply_to_message_id and (work.quick_reads.followup(text) or work.quick_reads.topic(text) or work.quick_reads.correction(text)
+            or adaptive.greeting(text) or work.rapid.classify(text) or quick_math.answer(text)
+            or work.space_entries.lookup(text) or work.source_checks.match(text)):return True
     return bool(work.continuity.ACTIVITY.fullmatch(text) or work.continuity.AGENDA.fullmatch(text)
                 or work.conversation.APPLICATION_PROGRESS.fullmatch(text)
                 or work.conversation.STATUS.fullmatch(text)
@@ -622,6 +626,13 @@ async def _dispatch_turn(event,gateway,**kwargs):
             and not work.voice._QUIET.search(event.text or '')):
         adapter=gateway._delivery_adapter_for(event.source)
         start_reaction(adapter,str(event.source.chat_id),str(event.message_id),working_emoji(event.text))
+    if decision and decision.get("_quick")=="public_read":
+        chat=str(event.source.chat_id)
+        answer=await work.quick_reads.run(work,memory,chat,decision["entry"])
+        if answer is False:return {"action":"skip","reason":"Replaced by a newer question"}
+        if not answer:return
+        route="prepared_followup" if decision["entry"].get("prepared_hit") else "public_read"
+        decision=dict(_quick="status",text=answer,route=route,verbatim=True,entry=decision["entry"])
     if decision and decision.get("_quick")=="source_check":
         try:
             answer=await asyncio.wait_for(asyncio.to_thread(work.source_checks.read,decision['source']),9)
@@ -869,6 +880,8 @@ async def _dispatch_turn(event,gateway,**kwargs):
         # A missed reaction must not roll back an answer or cause a second write.
         if kind=="status" and not hasattr(gateway,"_delivery_adapter_for"):return failed_delivery()
     if kind=="status" and getattr(result,"success",False):
+        if decision.get("route") in ("public_read","prepared_followup"):
+            work.quick_reads.remember(chat,getattr(result,"message_id",None),decision["entry"])
         if "quote_data" in decision and getattr(result,"message_id",None):
             try:
                 with work.db() as c:
@@ -897,7 +910,8 @@ async def _dispatch_turn(event,gateway,**kwargs):
                                                     reply=event.reply_to_message_id)
             except (sqlite3.Error,OSError,ValueError):
                 memory.LOG.warning("Q read receipt could not be indexed")
-        memory.request_refresh()
+        if decision.get("route") not in ("greeting","public_read","prepared_followup","pricing","official_source"):
+            memory.request_refresh()
         import logging
         stamp=getattr(event,"timestamp",None)
         elapsed=time.time()-stamp.timestamp() if getattr(stamp,"tzinfo",None) else None
@@ -1171,6 +1185,15 @@ def incoming(event,gateway,**kwargs):
                 and 0<len(event.text or "")<=4000 and not work.SECRET.search(event.text)):
             text=event.text.strip()
             turn_guard.remember(owner,event.message_id,text,reply)
+            if not reply and str(event.message_id).isdigit() and text.isprintable() and separate_busy_turn(event,owner):
+                if adaptive.greeting(text):
+                    return dict(_quick="status",text=adaptive.salute(text),route="greeting")
+                if (entry:=work.quick_reads.start(owner,event.message_id,text)):
+                    return dict(_quick="public_read",entry=entry)
+                if (change:=work.quick_reads.correction(text)) and work.quick_reads.redirect(gateway,event,owner,change):
+                    with work.db() as c:
+                        work.conversation.pointer(c,owner,event.message_id,None)
+                    return dict(action="skip",reason="Redirected active read")
             if str(event.message_id).isdigit() and len(text)<=280 and text.isprintable():
                 if not reply and (source:=work.source_checks.match(text)):
                     return dict(_quick="source_check",source=source)
@@ -1377,10 +1400,8 @@ def _route_commands(event,gateway,src,owner,origin,reply,raw,plain,kwargs):
     if plain and work.conversation.THANKS.fullmatch(event.text or ""):
         return {"action":"skip","reason":"Acknowledged"}
     if plain and not event.reply_to_message_id:
-        if re.fullmatch(r"(?i)\s*(?:hey |yo |hi )?(?:q[, ]+)?(?:kya haal(?: hai| hain)?|kaise ho)(?:[, ]+(?:bhai|yaar|q))?[?!. ]*",event.text or ""):
-            return {"_quick":"status","text":"Sab badhiya. Tum batao?"}
-        if re.fullmatch(r"(?i)\s*(?:yo+|hey+|hi+|hello+)(?:[, ]+q)?[!. ]*",event.text or ""):
-            return {"_quick":"status","text":"Yo! What’s up?" if event.text.strip().lower().startswith("yo") else "Hey! How’s it going?"}
+        if adaptive.greeting(event.text):
+            return {"_quick":"status","text":adaptive.salute(event.text)}
         try:
             answer=work.continuity.clock_reply(event.text) or work.continuity.work_reply(work,owner,event.text)
             if not answer and origin=="q" and not getattr(raw,"quote",None) and not work.SECRET.search(event.text or ""):
@@ -1639,7 +1660,8 @@ def _route_saved_turn(event,src,owner,origin,reply,raw,plain,parts,exact_reply):
             if parts and route and (not route["task"] or new_reminder) and not getattr(raw,"quote",None):
                 try:event._q_parts=parts
                 except AttributeError:pass
-            if route and not route["task"] and (not route["reply"] or
+            if route and not route["task"] and not (not route["reply"] and adaptive.short_lookup(event.text or "")
+                    and not memory.can_answer(work,event.text or "")) and (not route["reply"] or
                     (memory.can_answer(work,event.text) and
                      work.conversation.binding(c,owner,route["reply"]) is None)):
                 try:

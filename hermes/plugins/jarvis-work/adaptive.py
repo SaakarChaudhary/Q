@@ -26,6 +26,15 @@ def greeting(message):
     return bool(_GREETING.fullmatch(_normalize(message)))
 
 
+def salute(text):
+    text=_normalize(text)
+    if "kya haal" in text or "kaise ho" in text:return "Sab badhiya. Tum batao?"
+    if text.startswith("yo"):return "Yo! What’s up?"
+    if re.match(r"(?:wa[sz]+up|sup)",text):return "Hey, sab badhiya?"
+    if text.startswith("good "):return text.split()[0].capitalize()+" "+text.split()[1].rstrip("!?.") + "!"
+    return "Hey! How’s it going?"
+
+
 _SOCIAL = re.compile(
     r"(?:hi|hey|hello|yo|bro|buddy|thanks?(?: you)?|thank you|ty|cool|nice|great|perfect|"
     r"awesome|amazing|good (?:morning|night|evening)|got it|noted|cheers|ggs|👍|🙏|❤️)"
