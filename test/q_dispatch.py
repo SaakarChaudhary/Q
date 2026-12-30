@@ -97,6 +97,10 @@ class Gateway(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(self.plugin.incoming(self.event(95,question.rstrip("?")+" and email me"),self.gateway))
 
     async def test_local_skills_and_corrections(self):
+        for phrase in ("how many open tasks do i have?", "how many tasks are left?", "how many pending tasks do i have?"):
+            self.assertEqual(self.work.rapid.classify(phrase),"task_count")
+        self.assertTrue(self.work.rapid.can_compose("give me 3 ways to reduce noise in a workshop"))
+        self.assertFalse(self.work.rapid.can_compose("give me 3 ways to check my account"))
         q = "how many tasks are open in my tasks space right now?"
         for mid in (81,83,85):
             await self.ask(mid,q)

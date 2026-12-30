@@ -701,8 +701,10 @@ async def _dispatch_turn(event,gateway,**kwargs):
             answer=await asyncio.wait_for(asyncio.to_thread(
                 _thread_call,work.rapid.brief,work,memory,event.text.strip()),timeout=12)
         except Exception:
+            if work.rapid.can_compose(event.text.strip()):
+                return
             answer="I couldn’t verify a summary from that source. Check the group name or share the text here."
-        decision=dict(_quick="status",text=answer,route="brief")
+        decision=dict(_quick="status",text=answer,route="compose" if work.rapid.can_compose(event.text.strip()) else "brief")
     if decision and decision.get("_quick")=="calendar_hour":
         try:
             answer=await asyncio.wait_for(asyncio.to_thread(
@@ -1154,7 +1156,8 @@ def incoming(event,gateway,**kwargs):
                 try:
                     local=work.rapid.lookup(work,owner,text)
                     if local:return local
-                    if work.rapid.SUMMARY.fullmatch(text) or work.rapid.GROUP.fullmatch(text):
+                    if (work.rapid.SUMMARY.fullmatch(text) or work.rapid.GROUP.fullmatch(text)
+                            or work.rapid.can_compose(text)):
                         return dict(_quick="brief")
                     if work.rapid.SEND.fullmatch(text) or work.rapid.DRAFT.fullmatch(text):
                         work.rapid.begin(work,owner,event.message_id)
