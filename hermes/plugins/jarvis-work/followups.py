@@ -168,13 +168,15 @@ def select(w,chat,mid,text,reply=''):
                 flat=normalized(definition[1])
                 if any(flat in normalized(b[2]) for b in json.loads(item["branches"])):overlap.add(flat)
             adjacent=int(mid)==item['receipt']+1
+            prepared=match_answer(text,json.loads(item['answers'] or '{}'))
             if not (reply or overlap or adjacent):continue
-            if not reply and not overlap and not re.search(r'(?i)\b(?:it|that|this|those|they|them|why|how|which|who|when|source|meaning|really|more|what else|go deeper)\b',text):continue
-            if not reply and not overlap and len(asked)>2:continue
-            ranked.append((len(overlap),adjacent,item))
+            if not prepared and not reply and not overlap and not re.search(r'(?i)\b(?:it|that|this|those|they|them|why|how|which|who|when|source|meaning|really|more|what else|go deeper)\b',text):continue
+            if not prepared and not reply and not overlap and len(asked)>2:continue
+            ranked.append((bool(prepared),adjacent,len(overlap),item,prepared))
         if not ranked:return
-        score,adjacent,row=max(ranked,key=lambda x:(x[0],x[1]))
-        if not reply and not adjacent and sum(1 for n,_,item in ranked if n==score and item['anchor']!=row['anchor']):return
+        exact,adjacent,score,row,answer=max(ranked,key=lambda x:x[:3])
+        if not reply and not adjacent and sum(1 for hit,_,n,item,_ in ranked
+                if hit==exact and n==score and item['anchor']!=row['anchor'])>0:return
         branches=json.loads(row['branches'])
         if not branches:return
         def rank(b):
@@ -188,12 +190,12 @@ def select(w,chat,mid,text,reply=''):
                 (chat,row["anchor"],time.time()-_TTL)).fetchone()
             if parent:evidence=json.loads(parent[0])
         sources=sorted(evidence,key=lambda e:len(asked&words(e[1])),reverse=True)[:4]
-        match=any(b[1] and words(b[1])&asked for b in relevant)
+        match=exact or any(b[1] and words(b[1])&asked for b in relevant)
         c.execute("INSERT OR IGNORE INTO q_followup_history VALUES(?,?,?,?,?,?)",
                   (chat,row['receipt'],int(mid),category,int(bool(match)),int(time.time())))
     return dict(receipt=row['receipt'],anchor=row['anchor'],category=category,matched=bool(match),
                 facts=snippets,sources=sources,revision=row['revision'],task=row['task'],
-                answer=match_answer(text,json.loads(row['answers'] or '{}')))
+                answer=answer)
 
 
 def context(plan):

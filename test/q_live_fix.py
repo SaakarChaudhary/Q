@@ -152,6 +152,21 @@ class Followups(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(f.public_topic(w,"why did my manager call?"))
         self.assertFalse(f.match_answer("what is the loan?",{"what is the bypass?":"wrong"}))
 
+    async def test_exact_prepared_question_beats_older_topic_overlap(self):
+        w=self.work
+        f=w.followups
+        with w.db() as c:
+            for anchor,body in ((840,"The report covered the train, its route and the original route plan."),
+                                (842,"The train follows the revised route in the route plan."),
+                                (844,"The train runs north.")):
+                w.conversation.pointer(c,"777",anchor,None)
+                f.record(c,"777",anchor,anchor+1,f.prepare(w,"777",anchor,body))
+            c.execute("UPDATE q_followups SET answers=? WHERE receipt=845",
+                      ('{"What did the original route plan say about the train?":"The route runs north."}',))
+        await self.ask(846,"what did the original route plan say about the train?")
+        self.assertEqual(self.answers[-1][1],"The route runs north.")
+        self.assertEqual(f.select(w,"777",850,"what did the original route plan say about the train?",reply="841")["receipt"],841)
+
     async def test_missing_bot_flag(self):
         await self.ask(40,"remind me in 50 mins to find the camera charger")
         ev=self.event(42,"found it, cancel this one",41)
