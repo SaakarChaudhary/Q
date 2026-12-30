@@ -281,6 +281,11 @@ def _preview(w,c,kind,payload,ref,task,now):
         preview=w.clean(f"{value}\n\nReady to send?",1800)
         if c.execute("SELECT 1 FROM approvals WHERE preview=?",(preview,)).fetchone():
             preview=w.clean(f"{value}\n\nDraft {ref[:8]} · Ready to send?",1800)
+    elif kind=="send":
+        target=payload.get("group_name") or payload["chat_id"]
+        preview=w.clean(f"Send this WhatsApp message to {target}?\n\n{payload['message']}\n\n"
+                        f"Reply in your own words to send, edit or cancel. This draft expires in 15 minutes.\n"
+                        f"Reference {ref[:12]}",1800)
     else:
         preview=w.clean(f"{label}\n{values}\nReference {ref[:12]}\nReply directly with approve or cancel within 15 minutes.",1800)
     return preview,expires

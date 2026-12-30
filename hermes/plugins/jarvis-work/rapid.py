@@ -35,9 +35,9 @@ DRAFT = re.compile(
     r"(?:whatsapp )?message (?:to|for) (?:the )?([\w .&-]{2,60}?) (?:whatsapp )?group\s*:\s*(.{1,950})"
 )
 SIGN = re.compile(
-    r"(?i)(?:please |also |actually )?(?:add|append|put|mark|sign|end|finish) "
-    r"(?:(?:it|that|the message|the draft|this) (?:with |as )?)?"
-    r"(?:the signature |my signature )?([-–—]\s?[a-z]{1,12})(?: at the end| at the bottom)?[.!]?"
+    r"(?i)(?:please |also |actually )?(?:add|append|put|mark|sign|end|finish|close|tag|stamp) "
+    r"(?:(?:it|that|the message|the draft|this) (?:with |as )?)?(?:with |as )?"
+    r"(?:the signature |my signature )?([-–—]\s?[a-z]{1,12})(?: at the end| at the bottom| at the end of it| as the signature| as a signature| to the end| to it)?[.!]?"
 )
 SEND = re.compile(
     r"(?i)(?:can you |could you |please )?(?:send|draft|write) ([\w .-]{2,35}?) (?:a |an )?"

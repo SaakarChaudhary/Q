@@ -684,6 +684,21 @@ async def _dispatch_turn(event,gateway,**kwargs):
         if result.get("status")=="accepted":
             return {"action":"skip","reason":"Spaces launched"}
         decision={"_quick":"status","text":"I couldn't verify the Spaces launcher. Check the chat before retrying.","route":"spaces"}
+    if decision and decision.get("_quick")=="draft_language":
+        chat=str(event.source.chat_id)
+        try:
+            choice=await asyncio.wait_for(asyncio.to_thread(
+                _thread_call,work.draft_consent.resolve_language,work,memory,event.text),timeout=5)
+            if choice=="other":return
+            answer=work.draft_consent.decide(work,chat,event.message_id,decision["reply"],
+                getattr(event,"reply_to_text",""),sent("q"),event.text,choice=choice)
+            if answer:
+                answer,ready=answer
+                if ready:wake_events()
+        except Exception:
+            answer=None
+        decision=dict(_quick="status",text=answer or "I’ll hold that draft. What should I do with it?",
+                      route="draft_decision",verbatim=True)
     if decision and decision.get("_quick")=="draft":
         chat=str(event.source.chat_id)
         try:
@@ -1152,6 +1167,26 @@ def incoming(event,gateway,**kwargs):
                 if answer:
                     return dict(_quick="status",text=answer,verbatim=True,route="draft_edit")
                 return dict(_quick="status",text="Which draft should I update? Reply to its preview.")
+            decision=work.draft_consent.intent(text)
+            if decision:
+                try:
+                    answer=work.draft_consent.decide(work,owner,event.message_id,reply,
+                          getattr(event,"reply_to_text",""),sent("q"),text)
+                except (ValueError,sqlite3.Error,TypeError):
+                    answer=("I couldn’t verify that draft. Please check the preview.",False)
+                if answer:
+                    answer,ready=answer
+                    if ready:wake_events()
+                    return dict(_quick="status",text=answer,route="draft_decision",verbatim=True)
+            elif (len(text)<=120 and "\n" not in text and not text.startswith("/")
+                    and not re.search(r"(?i)^(?:what|where|when|how|why|who|which|tell me|show|list|explain|find|check|search|remind|schedule|create|build)\b",text)
+                    and not work.rapid.classify(text) and not work.rapid.SEND.fullmatch(text)
+                    and not work.rapid.DRAFT.fullmatch(text)):
+                with work.db() as c:
+                    pending=c.execute("SELECT 1 FROM approvals WHERE origin='q' AND state='pending' AND expires>? LIMIT 1",(time.time(),)).fetchone()
+                    if pending and work.draft_consent.candidate(c,owner,event.message_id,reply,
+                            getattr(event,"reply_to_text",""),sent("q")):
+                        return dict(_quick="draft_language",reply=reply)
             if not reply:
                 try:
                     local=work.rapid.lookup(work,owner,text)
@@ -1521,6 +1556,9 @@ def _route_saved_turn(event,src,owner,origin,reply,raw,plain,parts,exact_reply):
             body=(event.reply_to_text or stored).strip()
             if not stored or stored.strip()!=body:
                 return
+            if c.execute("""SELECT 1 FROM approvals WHERE origin=? AND preview=?
+                       AND json_extract(payload,'$.action')='send'""",(origin,body)).fetchone():
+                return dict(_quick="status",text="I couldn’t match that reply to the current draft. Check the latest preview.")
             response=work.operations.confirm(work,c,origin,body,reply,event.text)
             if response:
                 return {"action":"rewrite","text":response}

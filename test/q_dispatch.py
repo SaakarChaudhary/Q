@@ -146,6 +146,81 @@ class Gateway(unittest.IsolatedAsyncioTestCase):
         with self.work.db() as c:
             self.assertEqual(c.execute("select state from approvals").fetchone()[0],"pending")
 
+    async def test_natural_draft_decisions(self):
+        consent=self.work.draft_consent
+        def preview(mid, message="The team is ready."):
+            result=self.work.rapid.stage(self.work,"777",mid,dict(
+                action="send",chat_id="12345@s.whatsapp.net",message=message))
+            with self.work.db() as c:
+                self.work.conversation.link_output(c,"777",str(mid+1),mid)
+            return result["show_exactly"]
+        def decide(mid,text,receipt,body,reply=""):
+            choice=consent.decide(self.work,"777",mid,reply,body if reply else "",
+                                  {"777:"+str(receipt):{"t":body}},text)
+            return choice[0] if choice else None
+        for i,text in enumerate(("yes","send it","sure, go ahead","go ahead and send it",
+                                 "please send this as written","go for it","haan bhej do","looks good")):
+            mid=100+4*i
+            body=preview(mid,"Message "+str(i))
+            answer=decide(mid+2,text,mid+1,body)
+            self.assertEqual(answer,"I’ll send the message as shown.",text)
+            self.assertIsNone(decide(mid+3,"send it",mid+1,body))
+        body=preview(200)
+        for text in ("send it?","not yet","send it after lunch","send it and add a signature",
+                     "send it without the last line","approve all","send it to somebody else"):
+            self.assertNotEqual(decide(202,text,201,body),"I’ll send the message as shown.",text)
+        self.assertIsNone(decide(202,"yes",201,body+" edited","201"))
+        self.assertIsNone(decide(202,"yes",201,body,"230"))
+        with self.work.db() as c:
+            self.assertEqual(c.execute("select count(*) from approvals where state='ready'").fetchone()[0],8)
+        self.assertEqual(decide(202,"don't send it",201,body),"Cancelled. I’ll keep it unsent.")
+        old=preview(210,"A new draft.")
+        revised=self.work.rapid.amend(self.work,"777",212,"211","-Q")
+        with self.work.db() as c:
+            self.work.conversation.link_output(c,"777","213",212)
+        self.assertIsNone(decide(214,"yes",211,old,"211"))
+        self.assertIn("-Q",revised)
+        self.assertTrue(decide(214,"go ahead",213,revised,"213").startswith("I’ll send"))
+        first=preview(220,"First")
+        second=preview(222,"Second")
+        self.assertIsNone(decide(224,"send it",223,second))
+        self.assertTrue(decide(224,"send it",221,first,"221").startswith("I’ll send"))
+        with self.work.db() as c:
+            c.execute("UPDATE approvals SET expires=? WHERE state='pending'",(time.time()-1,))
+        self.assertIsNone(decide(226,"send it",223,second,"223"))
+
+    async def test_draft_gateway_confirmation(self):
+        result=self.work.rapid.stage(self.work,"777",301,dict(
+            action="send",chat_id="12345@s.whatsapp.net",message="The project is ready."))
+        with self.work.db() as c:
+            self.work.conversation.link_output(c,"777","302",301)
+        with patch.object(self.plugin,"sent",return_value={"777:302":{"t":result["show_exactly"]}}), \
+             patch.object(self.plugin,"wake_events") as wake:
+            await self.ask(303,"yep, send it")
+            wake.assert_called_once()
+            self.assertIn("as shown",self.answers[-1][1])
+        with self.work.db() as c:
+            self.assertEqual(c.execute("select state from approvals").fetchone()[0],"ready")
+
+    async def test_draft_cannot_borrow_context(self):
+        result=self.work.rapid.stage(self.work,"777",401,dict(
+            action="send",chat_id="12345@s.whatsapp.net",message="Ready for launch."))
+        body=result["show_exactly"]
+        with self.work.db() as c:
+            self.work.conversation.link_output(c,"777","402",401)
+        index={"777:402":{"t":body}}
+        decide=self.work.draft_consent.decide
+        self.assertIsNone(decide(self.work,"777",405,"","",dict(index,**{"777:404":{"t":"a new question"}}),"yes"))
+        self.assertIsNone(decide(self.work,"777",405,"402",body+" modified",index,"go ahead"))
+        self.assertIsNone(decide(self.work,"777",405,"402",body,{}, "send it"))
+        with self.work.db() as c:
+            c.execute("INSERT INTO anchors VALUES('q','403','',?)",(time.time(),))
+        self.assertIsNone(decide(self.work,"777",405,"","",index,"yes"))
+        self.assertIn("hold",decide(self.work,"777",405,"402",body,index,"send it tomorrow")[0])
+        with self.work.db() as c:
+            self.assertEqual(c.execute("select state from approvals").fetchone()[0],"pending")
+        self.assertTrue(decide(self.work,"777",406,"402",body,index,"please go ahead and send it")[1])
+
     async def test_direct_controls(self):
         browser=Obj(execute=lambda chat,args:dict(untrusted_routes=[]))
         self.plugin._browser=Obj(reader=browser)
