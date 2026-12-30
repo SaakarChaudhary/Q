@@ -15,6 +15,7 @@ const telegramKey = createPublicKey({
 const origin = process.env.Q_PUBLIC_ORIGIN || 'https://q.example.invalid';
 if (new URL(origin).origin !== origin || !origin.startsWith('https://')) throw Error('Invalid Q_PUBLIC_ORIGIN');
 const reminderId = '00000000000000000000000000000001';
+const tasksId = '00000000000000000000000000000002';
 const reminderScript = readFileSync(new URL('./reminders.js', import.meta.url));
 const reminderStyle = readFileSync(new URL('./reminders.css', import.meta.url));
 const loader = readFileSync(new URL('./loader.css', import.meta.url));
@@ -291,7 +292,7 @@ export function miniServer({ bot, owner, appDir, stateDir, key = telegramKey }) 
         const control = req.url === '/q-app/upcoming';
         let input;
         if (control) {
-          try { input = JSON.parse(await body(req, 4096)); } catch { return send(400); }
+          try { input = JSON.parse(await body(req, 32768)); } catch { return send(400); }
           if (!object(input)) return send(400);
           if (until <= seconds()) return send(403);
         }
@@ -309,13 +310,28 @@ export function miniServer({ bot, owner, appDir, stateDir, key = telegramKey }) 
             }
             const { task, revision, action, fields } = input;
             if (Object.keys(input).length !== 4 || typeof task !== 'string' || !Number.isSafeInteger(revision)
-                || !['edit','pause','resume','cancel'].includes(action) || !object(fields)) return send(400);
+                || !['edit','pause','resume','cancel','complete','reopen','bulk'].includes(action) || !object(fields)) return send(400);
             const at = seconds();
             const reminder = snapshot.items.find(i => i.id === task);
-            const item = reminder || snapshot.work?.find(i => i.id === task);
+            const personal = snapshot.tasks?.find(i => i.id === task);
+            const item = personal || reminder || snapshot.work?.find(i => i.id === task);
             if (!Number.isSafeInteger(snapshot.asOf) || at < snapshot.asOf || at - snapshot.asOf > 300 ||
-                item?.revision !== revision || !item.actions?.includes(action)) return send(409);
-            if (!validEdit(action, fields, reminder, at)) return send(400);
+                item?.revision !== revision || !(action==='bulk' ? item.actions?.includes(fields.operation) : item.actions?.includes(action))) return send(409);
+            if (action==='bulk') {
+              const {records,kind,operation,changes}=fields;
+              if (!Array.isArray(records) || records.length<1 || records.length>200 || !object(changes)
+                  || !['tasks','reminders'].includes(kind) || !['edit',kind==='tasks'?'complete':'cancel'].includes(operation)
+                  || (operation==='edit') !== !!Object.keys(changes).length
+                  || records[0]?.[0]!==task || records[0]?.[1]!==revision) return send(400);
+              const source=kind==='tasks'?snapshot.tasks:snapshot.items;
+              if (!source || !records.every(r=>Array.isArray(r) && r.length===2 &&
+                  source.some(i=>i.id===r[0] && i.revision===r[1] && i.actions?.includes(operation)))) return send(409);
+            } else if (personal && action === 'edit') {
+              if (!Object.keys(fields).length || !Object.keys(fields).every(k =>
+                  k === 'title' ? validEdit('edit',{title:fields.title},true,at)
+                  : k === 'due' ? fields.due === null || /^\d{4}-\d{2}-\d{2}$/.test(fields.due)
+                  : k === 'at' && (fields.at === null || typeof fields.at === 'string' && Date.parse(fields.at)>at*1000))) return send(400);
+            } else if (!validEdit(action, fields, reminder, at)) return send(400);
             const key = digest(task + ':' + revision);
             const path = join(stateDir, '.upcoming-' + key);
             const previous = readState(path).value;
@@ -356,8 +372,8 @@ export function miniServer({ bot, owner, appDir, stateDir, key = telegramKey }) 
       if (until <= seconds()) return send(403);
       const app = readApp(appDir, id, action === 'state' ? metadata : undefined);
       if (!app) return send(404);
-      if (id===reminderId) return action==='open'
-        ? send(200,{id,title:'Reminders',native:'reminders'}) : send(403);
+      if (id===reminderId || id===tasksId) return action==='open'
+        ? send(200,{id,title:id===tasksId?'Tasks':'Reminders',native:id===tasksId?'tasks':'reminders'}) : send(403);
       // Single listener, no await between compare and atomic same-directory rename.
       const path = join(stateDir, id + '.json');
       const state = readState(path);
@@ -387,7 +403,7 @@ function safeEntryValue(value) {
 function applyEntry(appDir, stateDir, input, result) {
   const { id, version, revision, until, value } = input;
   const now = seconds();
-  if (Object.keys(input).length !== 6 || !entryHex(id) || id === reminderId ||
+  if (Object.keys(input).length !== 6 || !entryHex(id) || [reminderId,tasksId].includes(id) ||
       !(revision === null || entryHex(revision)) || !Number.isSafeInteger(until) ||
       until <= now || until > now + 30 || !safeEntryValue(value) ||
       readConnect(appDir, id) !== undefined) return;
@@ -438,7 +454,7 @@ export function consumeEntry(appDir, stateDir) {
 // Private, opt-in handoff. Only the existing single writer may update Space state.
 // No network route or owner session is created for background writes.
 export function consumeRenewal(appDir, stateDir, id) {
-  if (!/^[a-f0-9]{32}$/.test(id) || id === reminderId) return false;
+  if (!/^[a-f0-9]{32}$/.test(id) || [reminderId,tasksId].includes(id)) return false;
   const file = join(stateDir, '.renewals.pending');
   if (!existsSync(file)) return false;
   try {

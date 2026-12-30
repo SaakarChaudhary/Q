@@ -101,6 +101,8 @@ def install_busy_reactions(gateway,owner):
 
 def approval_description(tool,args):
     """Use fixed descriptions. Never echo request bodies, secrets or raw code from a plugin."""
+    if tool.endswith("obsidian_task_add"):
+        return "add a task to your inbox"
     if tool=="execute_code":
         # Describe the operation without printing the script or private file contents.
         code=args.get("code","") if isinstance(args,dict) else ""
@@ -150,6 +152,8 @@ def install_text_approvals(gateway,src):
         if str(prompt.chat_id)!=owner:
             return await original(prompt)
         text=approval_question(prompt)
+        if "obsidian_task_add" in prompt.command:
+            text="Add this task to your inbox? Reply Yes to approve this request."
         if len(text.encode("utf-16-le"))>8000:
             # Let the native sender fall back to its full plain-text display.
             from gateway.platforms.base import SendResult
@@ -163,6 +167,13 @@ def install_text_approvals(gateway,src):
             why=("The requested step was: "+description if description else
                  "That step needed permission to run a command. I won’t run it.")
             turn_guard.card(prompt,sent_card,owner,why)
+            if (getattr(sent_card,"success",False) and getattr(sent_card,"message_id",None)
+                    and getattr(prompt,"session_key",None) and getattr(prompt,"request_id",None)):
+                cards=getattr(gateway,"_q_approval_cards",{})
+                cards[str(sent_card.message_id)]=(prompt.session_key,prompt.request_id)
+                while len(cards)>64:
+                    cards.pop(next(iter(cards)))
+                gateway._q_approval_cards=cards
         return sent_card
 
     adapter._send_exec_approval_prompt=plain
@@ -647,7 +658,7 @@ async def _dispatch_turn(event,gateway,**kwargs):
                 work.conversation.pointer(c,chat,mid,None)
     if decision and decision.get("_quick")=="spaces":
         result=json.loads(await asyncio.to_thread(_thread_call,work.component("spaces").handle,work,
-                lambda:("q",work.owner(),str(event.message_id)),dict(action="reminders" if decision.get("linked") else "open")))
+                lambda:("q",work.owner(),str(event.message_id)),dict(action="open",id=work.space_links.TASKS) if decision.get("tasks") else dict(action="reminders" if decision.get("linked") else "open")))
         if result.get("status")=="accepted":
             return {"action":"skip","reason":"Spaces launched"}
         decision={"_quick":"status","text":"I couldn't verify the Spaces launcher. Check the chat before retrying.","route":"spaces"}
@@ -1066,6 +1077,13 @@ def incoming(event,gateway,**kwargs):
         return
     plain=not getattr(event,"media_urls",None) and not getattr(event,"media_types",None)
     if origin=='q':
+        if plain and not event.reply_to_message_id:
+            try:
+                response=work.component("personal_tasks").telegram(work,event.message_id,event.text or "")
+            except (ValueError,sqlite3.Error):
+                return dict(_quick="status",text="I couldn’t confirm that task. Check your Tasks Space.")
+            if response:
+                return dict(_quick="status",text=response)
         if plain and not getattr(raw,'quote',None) and (not event.reply_to_message_id or reply) and 0<len(event.text or '')<=4000 and not work.SECRET.search(event.text):
             work.space_entries.remember(owner,event.message_id,event.text)
             correction=work.space_entries.continuation(owner,event.message_id,event.text,reply)
@@ -1132,6 +1150,9 @@ def _route_commands(event,gateway,src,owner,origin,reply,raw,plain,kwargs):
         return dict(_quick="phone",command=call_command.groups())
     if origin=="q" and kwargs.get("_timing") and str(event.message_id).isdigit():
         event._q_reaction_eligible=True
+    if plain and not event.reply_to_message_id and re.fullmatch(
+            r"(?i)\s*(?:(?:please|can you|could you) )?(?:open|show|launch) (?:me )?(?:(?:the|my) )?tasks? (?:space|app|mini app)[.!?]*\s*",event.text or ""):
+        return {"_quick":"spaces","tasks":True}
     if plain and not event.reply_to_message_id and re.fullmatch(
             r"(?i)\s*(?:(?:please|can you|could you) )?(?:make|create|build|open|show|launch|set up) (?:me )?(?:(?:a|the|my) )?reminders? (?:space|app|mini app)[.!?]*\s*",event.text or ""):
         return {"_quick":"spaces","linked":True}
@@ -2127,6 +2148,17 @@ def register(ctx):
     ctx.register_tool("q_follow_through","jarvis-work",follow.SCHEMA,follow_tool)
     ctx.register_tool("q_call","jarvis-work",phone.SCHEMA,
                       lambda args,**kwargs:phone.handle(work,identity,args))
+    personal=work.component("personal_tasks")
+    def task_tool(args,**kwargs):
+        try:
+            origin,chat,anchor=identity()
+            if origin!="q":
+                raise ValueError()
+            return json.dumps(personal.execute(work,args,request=anchor),ensure_ascii=False)
+        except (ValueError,TypeError,KeyError,sqlite3.Error):
+            return json.dumps({"error":"Check the task, time and revision in the Tasks Space."})
+    ctx.register_tool("q_tasks","jarvis-work",dict(name="q_tasks",description=personal.DESCRIPTION,
+                      parameters=personal.SCHEMA),task_tool)
     ctx.register_tool("q_spaces","jarvis-work",spaces.SCHEMA,space_tool)
     ctx.register_tool("q_widget","jarvis-work",widgets.SCHEMA,
                       lambda args,**kwargs:widgets.handle(work,identity,args))
@@ -2175,6 +2207,8 @@ def guard(tool_name,args,**kwargs):
                      and flag.is_file() and flag.read_text().strip()==owner)
         except (ValueError,ImportError,OSError,sqlite3.Error):
             pass
+    if not cron and str(tool_name).endswith(("obsidian_task_add","obsidian_task_list","obsidian_task_complete","obsidian_task_update")):
+        return {"action":"block","message":"Use q_tasks for the shared task list. Read the current list before making changes."}
     if selection and not cron:
         try:
             origin,chat,anchor=identity()

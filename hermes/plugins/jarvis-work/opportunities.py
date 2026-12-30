@@ -5,23 +5,9 @@ from pathlib import Path
 import json
 import re
 import sqlite3
-import subprocess
 import sys
 
 IST=ZoneInfo("Asia/Kolkata")
-
-
-def tasks(root):
-    args={"name":"obsidian_obsidian_task_list","arguments":{"status":"open"}}
-    req="".join(json.dumps(dict(jsonrpc="2.0",id=i,method=name,params=params))+"\n" for i,(name,params)
-                in enumerate([("initialize",{}),("tools/call",args)],1))
-    call=subprocess.run(["python3",str(root/"jarvis-work/sources.py")],text=True,input=req,
-                        capture_output=True,timeout=30,check=True)
-    response=json.loads(call.stdout.splitlines()[-1])["result"]
-    result=json.loads(response["content"][0]["text"])
-    if not result.get("ok") or response.get("isError"):
-        raise ValueError("Task source unavailable")
-    return result["tasks"]
 
 
 # Use a specific preparation when the event itself supplies enough evidence.
@@ -184,7 +170,8 @@ def agenda_sources(w):
     except Exception:
         status["calendar"]="unavailable"
     try:
-        rows=tasks(w.ROOT)
+        with w.db(readonly=True) as c:
+            rows=w.personal_tasks.list_rows(c,w.owner())
         if not isinstance(rows,list):raise ValueError
         items=rows
         status["tasks"]="ok"

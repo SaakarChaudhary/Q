@@ -30,23 +30,25 @@
     return svg;
   }
 
-  window.mountReminders = function mountReminders(host, request, control) {
+  window.mountReminders = function mountReminders(host, request, control, kind='reminders') {
     let closed = false;
     let pending = false;
     let expired = false;
     let lastZone;
     let retrying = false;
     let timer;
+    const selected = new Map();
+    const isTasks = kind==='tasks';
     let filter = 'Active';
     let snapshot;
     let lastRender;
     const root = node('div', 'qr-view');
     const filters = node('div', 'qr-filters');
     filters.setAttribute('role', 'group');
-    filters.setAttribute('aria-label', 'Filter reminders');
+    filters.setAttribute('aria-label', 'Filter tasks and reminders');
     const notice = node('div', 'qr-notice');
     notice.setAttribute('role', 'status');
-    const loader = node('div', 'q-loader', 'Loading reminders…');
+    const loader = node('div', 'q-loader', isTasks?'Loading tasks…':'Loading reminders…');
     loader.setAttribute('role', 'status');
     const content = node('div', 'qr-content');
     const sync = node('div', 'qr-sync');
@@ -57,6 +59,7 @@
       button.append(node('span', 'qr-count'));
       button.onclick = () => {
         if (filter === label || closed) return;
+        selected.clear();
         filter = label;
         draw();
         host.scrollTop = 0;
@@ -69,6 +72,8 @@
     feedback.setAttribute('role','status');
     const dialog = node('dialog','qr-dialog');
     let queued;
+    let retryTimer;
+    let pendingAction;
     root.append(feedback, dialog,
       filters, loader, notice, content, sync);
     host.classList.add('qr-host');
@@ -88,14 +93,15 @@
       body.append(bar);
     }
 
-    function edit(item, action) {
+    function edit(item, action, batch=[]) {
       if (queued) {
-        feedback.scrollIntoView({block:'nearest'});
+        feedback.textContent='Saving…';
         return;
       }
       const form = node('form');
-      form.append(node('h2','',labelOf(action) + ' reminder'),
-        node('p','',item.title));
+      const noun = item.personal?'task':'reminder';
+      form.append(node('h2','',labelOf(action)+' '+(batch.length?batch.length+' '+noun+'s':noun)),
+        node('p','',batch.length?'Apply to all selected '+noun+'s.':item.title));
       function field(label,type,value) {
         const wrapper = node('label','',label);
         const input = node('input');
@@ -106,13 +112,25 @@
         form.append(wrapper);
         return input;
       }
-      let title, due, initial;
+      let title, due, initial, alert, initialAlert;
       if (action === 'edit') {
-        title = field('Title','text',item.title);
-        title.maxLength = 200;
+        if (!batch.length) {
+          title = field('Title','text',item.title);
+          title.maxLength = 200;
+        }
+        if (item.personal) {
+          initial = batch.length?'':item.deadline?.slice(0,10) || '';
+          due = field('Due date','date',initial);
+          const alarm = !batch.length && item.at ? new Date(item.at) : null;
+          initialAlert = alarm ? new Date(+alarm-alarm.getTimezoneOffset()*60000).toISOString().slice(0,16) : '';
+          alert = field('Reminder in '+lastZone,'datetime-local',initialAlert);
+          due.required = false;
+          alert.required = false;
+        } else {
         const d = date(item.due);
         initial = new Date(+d - d.getTimezoneOffset()*60000).toISOString().slice(0,16);
         due = field('Due in ' + lastZone,'datetime-local',initial);
+        }
       }
       const error = node('div','qr-info');
       error.setAttribute('role','alert');
@@ -128,14 +146,23 @@
         if (queued || submit.disabled) return;
         const fields = {};
         if (title && title.value !== item.title) fields.title = title.value.trim();
-        if (due && due.value !== initial) {
+        if (alert && alert.value !== initialAlert) {
+          if (alert.value && !(+new Date(alert.value)>Date.now())) {
+            error.textContent='Choose a future reminder time.';
+            return;
+          }
+          fields.at = alert.value ? new Date(alert.value).toISOString() : null;
+        }
+        if (item.personal && due && due.value !== initial) fields.due = due.value || null;
+        if (!item.personal && due && (batch.length || due.value !== initial)) {
           const parsed = new Date(due.value);
           if (!(+parsed > Date.now()) || new Date(+parsed - parsed.getTimezoneOffset()*60000)
               .toISOString().slice(0,16) !== due.value) {
             error.textContent = 'Choose a valid future time.';
             return;
           }
-          fields.due = +parsed / 1000;
+          if (batch.length) fields.at=parsed.toISOString();
+          else fields.due = +parsed / 1000;
         }
         if (action==='edit' && (!Object.keys(fields).length || fields.title==='')) {
           error.textContent = 'Enter a change and keep the title filled in.';
@@ -143,10 +170,20 @@
         }
         submit.disabled = back.disabled = true;
         try {
-          queued = await control({task:item.id,revision:item.revision,action,fields});
+          const payload = batch.length ? {task:item.id,revision:item.revision,action:'bulk',
+            fields:{kind,operation:action,records:batch.map(r=>[r.id,r.revision]),changes:fields}}
+            : {task:item.id,revision:item.revision,action,fields};
+          queued = await control(payload);
+          pendingAction = {
+            action, rows: new Map((batch.length ? batch : [item]).map(r=>[r.id,r.revision])),
+            started: Date.now()
+          };
+          selected.clear();
+          lastRender=null;
+          draw();
           dialog.close();
-          feedback.textContent = 'Change queued. Waiting for Q to confirm…';
-          feedback.scrollIntoView({block:'nearest'});
+          feedback.textContent = '';
+          refresh();
         } catch (e) {
           error.textContent = e.message==='409' ? 'Record changed or already queued. Check the latest update.'
             : e.message==='403' ? 'Session expired. Reopen Spaces.' : 'Couldn’t confirm the request. Check the latest update.';
@@ -158,12 +195,25 @@
     }
 
     function draw() {
-      const { items, asOf } = snapshot;
+      const { asOf } = snapshot;
+      const personal = (snapshot.tasks || []).map(t => ({
+        ...t, personal:true, deadline:t.due,
+        due:t.due ? Date.parse(t.due.length===10 ? t.due+'T23:59:59+05:30' : t.due)/1000 : null,
+        status:t.status==='open'?'waiting':t.status==='completed'?'delivered':'cancelled'
+      }));
+      const items = (isTasks ? personal : snapshot.items).map(row => {
+        if (pendingAction?.rows.get(row.id) !== row.revision) return row;
+        const state = {complete:'delivered',cancel:'cancelled',reopen:'waiting'}[pendingAction.action];
+        return {...row,status:state || row.status,actions:[],saving:true};
+      });
+      for (const [id,revision] of selected) {
+        if (!items.some(i=>i.id===id && i.revision===revision && active(i))) selected.delete(id);
+      }
       const now = date(asOf);
       const today = now.toDateString();
       const zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
       lastZone = zone;
-      const key = JSON.stringify([filter, today, zone, items,
+      const key = JSON.stringify([filter, today, zone, items, [...selected],
         items.map(i => active(i) && i.due !== null && i.due < asOf)]);
       if (key === lastRender) return;
 
@@ -185,7 +235,11 @@
         const title = node('div', 'qr-title', item.title.trim() || 'Untitled reminder');
         title.dir = 'auto';
         const info = node('div', 'qr-info');
-        if (item.due === null) {
+        if (item.personal) {
+          info.append('Task · '+item.source+' · '+(item.deadline?'Due '+item.deadline.slice(0,10):'No deadline'));
+          if (item.at) info.append(' · Reminder '+calendar.format(new Date(item.at))+' '+clock.format(new Date(item.at)));
+          if (item.alert_status==='blocked') info.append(' · Reminder failed');
+        } else if (item.due === null) {
           info.append('Updated ' + clock.format(date(item.changed)));
         } else {
           const due = date(item.due);
@@ -194,12 +248,24 @@
           info.append(time);
         }
         if (late) info.append(node('strong', 'qr-late', 'Overdue'));
-        const state = node('span', 'qr-state', label);
+        const state = node('span', 'qr-state', item.saving ? 'Saving…' : item.personal ? (active(item)?'Open':item.status==='delivered'?'Done':label) : label);
         state.prepend(icon(path));
         if (item.status === 'failed') state.classList.add('qr-failed');
         const body = node('div', 'qr-body');
         body.append(title, info);
         controls(body,item);
+        if (active(item) && item.actions?.includes('edit')) {
+          const check=node('input','qr-select');
+          check.type='checkbox';
+          check.checked=selected.has(item.id);
+          check.setAttribute('aria-label','Select '+item.title);
+          check.onchange=()=>{
+            if (check.checked) selected.set(item.id,item.revision);
+            else selected.delete(item.id);
+            draw();
+          };
+          entry.append(check);
+        }
         entry.append(body, state);
         return entry;
       }
@@ -239,11 +305,31 @@
         }
       }
       const past = filter === 'History';
+      const editable=upcoming.filter(i=>i.actions?.includes('edit'));
+      if (!past && editable.length) {
+        const toolbar=node('div','qr-controls');
+        const all=node('button','',selected.size===editable.length?'Clear selection':'Select all');
+        all.onclick=()=>{
+          if (selected.size===editable.length) selected.clear();
+          else editable.forEach(i=>selected.set(i.id,i.revision));
+          draw();
+        };
+        toolbar.append(all);
+        const batch=editable.filter(i=>selected.has(i.id));
+        if (batch.length) {
+          for (const action of ['edit',isTasks?'complete':'cancel']) {
+            const button=node('button','',(action==='edit'?'Bulk edit':labelOf(action))+' ('+batch.length+')');
+            button.onclick=()=>edit(batch[0],action,batch);
+            toolbar.append(button);
+          }
+        }
+        fragment.append(toolbar);
+      }
       groups(past ? history : upcoming, past);
       if (!fragment.childElementCount) {
         const empty = node('div', 'qr-empty');
-        empty.append(node('strong', '', past ? 'No history yet' : 'No active reminders'),
-          past ? 'Past reminders will appear here.' : 'Ask Q in chat to set a reminder.');
+        empty.append(node('strong', '', past ? 'No history yet' : (isTasks?'No active tasks':'No active reminders')),
+          past ? (isTasks?'Completed tasks will appear here.':'Past reminders will appear here.') : (isTasks?'Ask Q to add a task.':'Ask Q to set a reminder.'));
         fragment.append(empty);
       }
       content.replaceChildren(fragment);
@@ -252,7 +338,7 @@
 
     function showSync() {
       retrying = false;
-      notice.textContent = [snapshot.truncated && 'Showing 200 reminders. Pending items come first.',
+      notice.textContent = [!isTasks && snapshot.truncated && 'Showing 200 reminders. Pending items come first.',
         Date.now()/1000 - snapshot.asOf > 300 && 'Updates are delayed. Check Q before making changes.'].filter(Boolean).join(' ');
       sync.textContent = 'Updated ' + date(snapshot.asOf).toLocaleTimeString() + ' · Local time';
     }
@@ -265,15 +351,20 @@
           const { result } = await control(queued);
           if (result !== 'pending') {
             queued = null;
-            feedback.textContent = result === 'applied' ? 'Change confirmed by Q.'
-              : result === 'refused' ? 'Change refused. Check the latest record or ask Q in chat.'
-              : 'Confirmation unavailable. Check the latest record.';
+            pendingAction = null;
+            lastRender = null;
+            feedback.textContent = result === 'applied' ? ''
+              : result === 'refused' ? 'Couldn’t save. The record changed. Check the latest version.'
+              : 'Couldn’t verify this change. Check the latest version.';
+            if (result !== 'applied') draw();
+          } else if (Date.now()-pendingAction.started > 3500) {
+            feedback.textContent = 'Saving…';
           }
         }
         const data = await request('reminders', '', snapshot?.snapshotTag);
         if (closed) return;
         if (data === null && snapshot) {
-          if (retrying || lastZone !== Intl.DateTimeFormat().resolvedOptions().timeZone) draw();
+          if (!lastRender || retrying || lastZone !== Intl.DateTimeFormat().resolvedOptions().timeZone) draw();
           else if (!retrying && Date.now()/1000 - snapshot.asOf <= 300) return;
           showSync();
           return;
@@ -295,11 +386,15 @@
         retrying = true;
         const message = expired ? 'Session expired. Reopen Spaces in Telegram.'
           : snapshot ? 'Couldn’t refresh. Showing the last update. Retrying…'
-            : 'Couldn’t load reminders. Retrying…';
+            : isTasks?'Couldn’t load tasks. Retrying…':'Couldn’t load reminders. Retrying…';
         if (notice.textContent !== message) notice.textContent = message;
       } finally {
         pending = false;
         if (!closed) loader.hidden = true;
+        clearTimeout(retryTimer);
+        if (queued && !closed && !expired && !document.hidden && Date.now()-pendingAction.started<4000) {
+          retryTimer=setTimeout(refresh,250);
+        }
       }
     }
 
@@ -317,6 +412,7 @@
       if (closed) return;
       closed = true;
       clearInterval(timer);
+      clearTimeout(retryTimer);
       document.removeEventListener('visibilitychange', visibility);
       window.removeEventListener('focus', refresh);
       root.remove();

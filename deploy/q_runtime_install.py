@@ -78,7 +78,9 @@ def plan(home, expected):
         if not dest.parent.is_dir():
             raise ValueError(f"Missing VPS directory: {dest.parent}")
         old = read(dest)
-        prior = expected.get(str(source))
+        # A source can have multiple deployed copies. A reviewed repair baseline
+        # may pin their old bytes separately. Release markers stay source-only.
+        prior = expected.get("installed/"+str(rel), expected.get(str(source)))
         if old is None:
             if prior is not None:
                 raise ValueError(f"Missing previously installed file: {rel}")

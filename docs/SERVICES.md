@@ -186,3 +186,11 @@ A readback goes to the inbox job’s private notepad, without mail contents,
 message IDs or addresses. Check the timer and journal for rejected notices.
 Stopping the timer leaves existing entries visible. Updating the display
 does not change any subscription or authorize a payment.
+
+## Shared personal tasks and reminders
+
+The task tools and the private Telegram plugin share the work database. Use the returned record ID and revision for edits. Run task_mcp.py over a private owner SSH connection using the installed jarvis-work directory. The native Tasks and Reminders Spaces use separate views of one scheduler snapshot. The Spaces server, client and reminders script must ship together. Keep the existing owner-scoped native Space records and shared-context directory private. Install q-space-changes.path and q-space-changes.service as user units and enable the path unit for quick processing. The event timer remains a fallback.
+
+The gateway plugin and scheduled q-opportunities.py must use the same opportunities.py. The 180-second Google cache is private runtime state and must never be bundled. The morning briefing and Hermes busy-session changes are separate overlays. Use git apply --check from the corresponding Hermes home or Hermes Agent checkout before applying deploy/q-daily-brief.patch or deploy/q-busy-approval.patch. A successful reverse check indicates an already installed overlay. Preserve operator settings. Never apply an overlay twice.
+
+For a reviewed drift repair only, q_runtime_install.py --expected also accepts an installed/ key followed by the exact relative destination path for each diverged copy. Use hashes from the reviewed snapshot, never a newly discovered hash during activation. An ordinary deployment uses the prior release marker. Only record the new revision after checking every destination against the published source.

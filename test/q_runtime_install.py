@@ -118,6 +118,21 @@ def quiet_window(home):
         self.assertEqual(marker.stat().st_mode & 0o777,0o600)
         self.assertEqual(json.loads(marker.read_text()),dict(revision=rev,files=hashes))
 
+    def test_split_copy_baseline(self):
+        rel = "profiles/q/scripts/q-opportunities.py"
+        path = self.h / rel
+        path.write_bytes(b"# reviewed split copy")
+        with self.assertRaises(ValueError):
+            app.plan(self.h, self.prior)
+        baseline = dict(self.prior)
+        baseline["installed/"+rel] = hashlib.sha256(path.read_bytes()).hexdigest()
+        changes = app.plan(self.h, app.manifest(json.dumps(baseline)))
+        self.assertIn(Path(rel), changes)
+        self.assertIn(Path("jarvis-work/opportunities.py"), changes)
+        path.write_bytes(b"# concurrent edit")
+        with self.assertRaises(ValueError):
+            app.plan(self.h, baseline)
+
     def test_dry_run(self):
         self.invoke()
         self.assertEqual(self.snapshot(), self.original)

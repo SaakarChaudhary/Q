@@ -31,7 +31,7 @@ def run(root):
             sent.append(items)
             if kind=='unknown':raise TimeoutError()
             return dict(results=[dict(response=dict(successful=True,data=dict(id='sent123')))])
-        def mailbox(account):
+        def mailbox(account,*,fresh=False):
             if kind=='offline':raise TimeoutError()
             return Mock(multi=multi),'a'
         def read(mail,acct,ref,thread):

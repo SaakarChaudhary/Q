@@ -386,10 +386,10 @@
       } else {
         if (result.native === 'connect') return showConnect(view, result);
         $('#title').textContent = result.title;
-        if (result.native==='reminders') {
+        if (['tasks','reminders'].includes(result.native)) {
           const container=document.createElement('div');
           document.body.append(container);
-          const close=window.mountReminders(container,request, data => request('upcoming', JSON.stringify(data)));
+          const close=window.mountReminders(container,request, data => request('upcoming', JSON.stringify(data)),result.native);
           view.close=()=>{close();container.remove()};
         } else render(view, result);
       }

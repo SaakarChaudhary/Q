@@ -205,6 +205,14 @@ def apply(w,key,value):
     marker = w.home('q')/'spaces'/(w.space_links.REMINDERS+'.json')
     if marker.is_symlink() or not marker.is_file():
         raise ValueError()
+    if action=='bulk':
+        return bulk(w,task,rev,fields)
+    with w.db(readonly=True) as c:
+        personal=c.execute("SELECT 1 FROM personal_tasks WHERE owner=? AND id=?",(owner,task)).fetchone()
+    if personal:
+        if action not in ("edit","complete","reopen") or fields.keys()-{"title","due","at"}:
+            raise ValueError()
+        return w.component("personal_tasks").execute(w,dict(action=action,id=task,revision=rev,**fields))
     with w.db(readonly=True) as c:
         row = c.execute("""SELECT id,kind,status,revision,cadence,expires FROM work
             WHERE id=? AND revision=? AND origin='q' AND worker='q' AND chat=?""",(task,rev,owner)).fetchone()
@@ -228,6 +236,40 @@ def apply(w,key,value):
         raise ValueError()
     # The handler rechecks scope and revision in its own write transaction.
     return w.component('authoring').control(w,task,rev,action,**fields)
+
+
+def bulk(w,task,rev,fields):
+    """Apply a selection in one transaction. A stale or invalid row rolls it all back."""
+    if set(fields)!={'records','kind','operation','changes'}:
+        raise ValueError()
+    records,kind,operation,changes=(fields[k] for k in ('records','kind','operation','changes'))
+    if kind not in ('tasks','reminders') or not isinstance(records,list) or not 1<=len(records)<=200:
+        raise ValueError()
+    if not isinstance(changes,dict) or (operation=='edit')!=bool(changes):
+        raise ValueError()
+    if kind=='tasks':
+        if operation not in ('edit','complete') or changes.keys()-{'due','at'}:
+            raise ValueError()
+        if not (w.home('q')/'spaces'/(w.space_links.TASKS+'.json')).is_file():
+            raise ValueError()
+    elif operation not in ('edit','cancel') or changes.keys()-{'at'}:
+        raise ValueError()
+    if records[0]!=[task,rev]:
+        raise ValueError()
+    personal=w.component('personal_tasks')
+    seen=set()
+    with w.db() as c:
+        for record in records:
+            if not isinstance(record,list) or len(record)!=2:
+                raise ValueError()
+            ident,revision=record
+            if not isinstance(ident,str) or type(revision) is not int or ident in seen:
+                raise ValueError()
+            seen.add(ident)
+            current=c.execute("SELECT 1 FROM personal_tasks WHERE owner=? AND id=?",(w.owner(),ident)).fetchone()
+            if bool(current)!=(kind=='tasks'):
+                raise ValueError()
+            personal.execute(w,dict(action=operation,id=ident,revision=revision,**changes),transaction=c)
 
 
 def process(w):

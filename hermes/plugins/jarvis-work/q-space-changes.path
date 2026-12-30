@@ -1,0 +1,9 @@
+[Unit]
+Description=Apply changes to personal tasks and reminders as they arrive
+
+[Path]
+PathChanged=%h/.hermes/profiles/q/space-state
+Unit=q-space-changes.service
+
+[Install]
+WantedBy=default.target

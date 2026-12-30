@@ -374,7 +374,7 @@ def proactive(root):
                     (key,key,"Atlas "+key,status,stamp,chat,expires))
         for body,expires in [(priority,stamp+600),("Demo",stamp-1)]:
             w.outcomes.save(c,"priority","general",body,"owner",expires)
-    with patch.object(op,"datetime",wraps=datetime) as clock,patch.object(op,"tasks",return_value=tasks) as read_tasks, \
+    with patch.object(op,"datetime",wraps=datetime) as clock,patch.object(w.personal_tasks,"list_rows",return_value=tasks) as read_tasks, \
          patch.object(w.connected,"google",return_value=Mock(accounts=["fixture"])) as google, \
          patch.object(w.connected,"primary_calendar_window",return_value=dict(events=[review,demo],partial=False)) as read, \
          patch.object(w.coord,"pg",side_effect=AssertionError) as projection:

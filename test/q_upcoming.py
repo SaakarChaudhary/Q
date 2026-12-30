@@ -35,7 +35,9 @@ def check(home):
     u.refresh(w)
     snapshot = json.loads((q/'spaces/.reminders').read_text())
     assert 'secret' not in str(snapshot) and 'other' not in str(snapshot)
-    rows = {i['title']:i for i in snapshot['work']}
+    assert 'work' not in snapshot and snapshot['tasks']==[]
+    with w.db(readonly=True) as c:
+        rows = {i['title']:i for i in u.project(w,c,'777',now)['work']}
     assert set(rows)=={'Routine','monitor','approve','hold','issue','done'}
     assert rows['monitor']['coverage'] and 'edit' not in rows['monitor']['actions']
     assert 'resume' in rows['hold']['actions'] and rows['approve']['group']=='approval'

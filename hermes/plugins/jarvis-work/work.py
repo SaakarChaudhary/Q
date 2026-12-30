@@ -54,6 +54,7 @@ def sent_index(path):
         return {}
 
 
+personal_tasks=component("personal_tasks")
 space_entries=component("space_entries")
 authoring=component("authoring")
 adaptive=component("adaptive")
@@ -193,6 +194,9 @@ def _track_reminders(con):
         con.execute(f"""CREATE TEMP TRIGGER IF NOT EXISTS q_work_{action}
             AFTER {action} ON main.work WHEN {watch}
             BEGIN SELECT q_reminder_changed(); END""")
+    for action in ("INSERT","UPDATE","DELETE"):
+        con.execute(f"""CREATE TEMP TRIGGER IF NOT EXISTS q_personal_{action}
+            AFTER {action} ON main.personal_tasks BEGIN SELECT q_reminder_changed(); END""")
     for action,row in (("INSERT","NEW"),("DELETE","OLD"),("UPDATE OF task,channel,target,slot,revision,updated,status,receipt","NEW")):
         match=f"id={row}.task" if row=="OLD" or action=="INSERT" else "id IN (OLD.task,NEW.task)"
         con.execute(f"""CREATE TEMP TRIGGER IF NOT EXISTS q_delivery_{action.split()[0]}
@@ -218,6 +222,7 @@ def db(*,readonly=False):
                 _init_schema(con)
                 con.execute("BEGIN IMMEDIATE")
                 continuity.schema(con)
+                personal_tasks.init(con)
                 _track_reminders(con)
                 version=con.execute("PRAGMA schema_version").fetchone()[0]
                 con.commit()

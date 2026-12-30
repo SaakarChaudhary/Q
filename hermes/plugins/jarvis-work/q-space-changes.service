@@ -1,0 +1,9 @@
+[Unit]
+Description=Apply pending Q Space changes
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/.hermes/jarvis-work
+ExecStart=/usr/bin/python3 -c "import work; work.component('upcoming').process(work)"
+UMask=0077
+TimeoutStartSec=30

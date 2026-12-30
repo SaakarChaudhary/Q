@@ -14,6 +14,7 @@ import tempfile
 import time
 
 REMINDERS='00000000000000000000000000000001'
+TASKS='00000000000000000000000000000002'
 
 
 # Only the last file identity, projection digest and heartbeat. No reminder content.
@@ -69,12 +70,19 @@ def refresh(w,c):
         # the last file only if both the committed projection and file match.
         dashboard=_dashboard()
         try:
-            extra=dashboard.project(w,c,owner,now)
+            extra={"ownerHash":hashlib.sha256(owner.encode()).hexdigest()}
             editable={r[0] for r in rows[:200] if r[-1]=='waiting' and dashboard.eligible(c,r[0],now)}
         except (sqlite3.Error,ValueError,TypeError,KeyError,RecursionError):
             # A partial migration must not freeze reminder delivery history.
-            extra=dict(work=[],workWarning=True,ownerHash=hashlib.sha256(owner.encode()).hexdigest())
+            extra=dict(workWarning=True,ownerHash=hashlib.sha256(owner.encode()).hexdigest())
             editable=set()
+        if c.execute("SELECT 1 FROM sqlite_master WHERE name='personal_tasks'").fetchone():
+            tasks=w.component("personal_tasks")
+            task_cursor=c.cursor()
+            task_cursor.row_factory=sqlite3.Row
+            extra["tasks"]=tasks.list_rows(task_cursor,owner,True)
+            for item in extra["tasks"]:
+                item["actions"]=["edit","complete"] if item["status"]=="open" else ["reopen"]
         digest=hashlib.sha256(marshal.dumps((rows,extra,sorted(editable)),2)).digest()
         try:stamp=signature(out.lstat())
         except FileNotFoundError:stamp=None
@@ -89,7 +97,7 @@ def refresh(w,c):
         try:
             if stamp and not known and not out.is_symlink():
                 prev=json.loads(out.read_text())
-                if all(prev.get(k)==v for k,v in extra.items()) and prev.get('items')==items and prev.get('truncated')==truncated and 0<=now-prev['asOf']<90:
+                if "work" not in prev and all(prev.get(k)==v for k,v in extra.items()) and prev.get('items')==items and prev.get('truncated')==truncated and 0<=now-prev['asOf']<90:
                     _last_snapshot=(out,stamp,digest,prev['asOf'])
                     return
         except (OSError,ValueError,KeyError,AttributeError,TypeError):pass
@@ -123,7 +131,7 @@ def sync(w,c,*,requested=False):
                     raise ValueError('A custom Reminders Space already exists. Rename it to use the linked view.')
                 atomic(folder,target,dict(id=REMINDERS,title='Reminders',version='native-reminders-v1',pattern='tracker',
                     style='q',html='',updated=int(time.time()),expires=4102444800,
-                    purpose='Upcoming reminders, monitors, routines and work needing attention.'))
+                    purpose='Personal reminders and delivery history.'))
         finally:c.commit()
     refresh(w,c)
     return json.loads(target.read_text()) if requested else None

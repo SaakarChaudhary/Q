@@ -86,3 +86,7 @@ test/q_brain_capture.py
 test/q_brain_live.py
 test/q_brain_notes.py
 test/q_brain_vectors.py
+hermes/plugins/jarvis-work/q-space-changes.service
+hermes/plugins/jarvis-work/q-space-changes.path
+deploy/q-busy-approval.patch
+deploy/q-daily-brief.patch

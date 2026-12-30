@@ -28,7 +28,7 @@ def runtime(root):
     unit=Path.home()/'.config/systemd/user/q-spaces.service'
     command=next(line for line in unit.read_text().splitlines() if line.startswith('ExecStart='))
     folder=Path(command.split()[-1]).resolve().parent
-    if folder.parent!=(root/'q-spaces').resolve() or not folder.name.isdigit():
+    if folder.parent!=(root/'q-spaces').resolve() or not re.fullmatch(r'(?:[0-9]+|perf-[0-9a-f]{7,40})',folder.name):
         raise ValueError('Unexpected Spaces installation.')
     return folder
 

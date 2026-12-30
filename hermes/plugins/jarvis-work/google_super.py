@@ -1,5 +1,9 @@
 """Shared verified Google Super transport. No standalone Workspace or local CLI fallback."""
 import os
+import fcntl
+import hashlib
+import tempfile
+from contextlib import contextmanager
 from pathlib import Path
 import json
 import re
@@ -61,8 +65,13 @@ def read_url(url, headers=None, payload=None, timeout=10):
         return response.headers, raw.decode()
 
 
+# A private, short-lived cache shared by Q's separate reader processes.
+# The credential fingerprint isolates configurations without storing API keys.
+TTL_SECONDS = 180
+
+
 class GoogleSuper:
-    def __init__(self,creds=None,*,cache_profiles=False):
+    def __init__(self,creds=None,*,cache_profiles=False,fresh=False):
         self._profile_cache = {} if cache_profiles else None
         managed = (Path(creds) if creds else Path(os.environ.get("Q_GOOGLE_ENV","/etc/hermes/.env"))).read_text()
         config = {k: v.strip().strip("'\042") for k, v in
@@ -70,6 +79,85 @@ class GoogleSuper:
         self.url = config["COMPOSIO_MCP_URL"]
         self.headers = {"x-api-key": config["COMPOSIO_API_KEY"],
                         "Content-Type": "application/json", "Accept": "application/json, text/event-stream"}
+        self._cache = None
+        if creds is None:
+            self._cache = Path(__file__).resolve().parent.parent / "shared-context" / "q-google-session.json"
+            self._scope = hashlib.sha256(json.dumps([self.url, self.headers["x-api-key"]]).encode()).hexdigest()
+        self._fresh = fresh
+        self._connect(force=fresh)
+
+    @contextmanager
+    def _locked(self):
+        path = self._cache
+        path.parent.mkdir(mode=0o700,parents=True,exist_ok=True)
+        if path.parent.is_symlink() or path.parent.stat().st_mode & 0o077:
+            raise ValueError("Google session directory must be private")
+        fd = os.open(path.with_suffix(".lock"),os.O_RDWR|os.O_CREAT|os.O_NOFOLLOW,0o600)
+        with os.fdopen(fd,"rb") as lock:
+            fcntl.flock(lock,fcntl.LOCK_EX)
+            yield
+
+    def _load(self):
+        try:
+            with os.fdopen(os.open(self._cache,os.O_RDONLY|os.O_NOFOLLOW),"rb") as stream:
+                if os.fstat(stream.fileno()).st_mode & 0o077:
+                    return None
+                record = json.loads(stream.read(32768))
+            if record["scope"]!=self._scope or not 0<=time.time()-record["created"]<TTL_SECONDS:
+                return None
+            if not isinstance(record["session"],str) or not record["session"]:
+                return None
+            if not isinstance(record["accounts"],list) or not all(isinstance(a,str) and a for a in record["accounts"]):
+                return None
+            if not isinstance(record["profiles"],dict) or not all(
+                    k in record["accounts"] and isinstance(v,str) and re.fullmatch(r"[^@\s]+@[^@\s]+",v)
+                    for k,v in record["profiles"].items()):
+                return None
+            if not isinstance(record["mcp"],str) or "\n" in record["mcp"] or "\r" in record["mcp"]:
+                return None
+            return record
+        except (OSError,ValueError,KeyError,TypeError):
+            return None
+
+    def _save(self,record):
+        fd,name = tempfile.mkstemp(dir=self._cache.parent)
+        try:
+            with os.fdopen(fd,"w") as stream:
+                json.dump(record,stream)
+            os.replace(name,self._cache)
+        finally:
+            Path(name).unlink(missing_ok=True)
+
+    def _connect(self,force=False):
+        if not self._cache:
+            return self._discover()
+        with self._locked():
+            record = None if force else self._load()
+            self._reused = record is not None
+            if record is None:
+                self._cache.unlink(missing_ok=True)
+                self._discover()
+                if self.accounts:
+                    self._save(dict(scope=self._scope,created=time.time(),session=self.session,
+                                    mcp=self.headers.get("Mcp-Session-Id",""),accounts=self.accounts,profiles={}))
+            else:
+                self.session = record["session"]
+                self.accounts = record["accounts"]
+                if record["mcp"]:
+                    self.headers["Mcp-Session-Id"] = record["mcp"]
+
+    def _invalidate(self):
+        if not getattr(self,"_cache",None):
+            return
+        with self._locked():
+            record = self._load()
+            if record and record["session"]==self.session:
+                self._cache.unlink(missing_ok=True)
+        if self._profile_cache is not None:
+            self._profile_cache.clear()
+
+    def _discover(self):
+        self.headers.pop("Mcp-Session-Id",None)
         self.rpc("initialize", {"protocolVersion": "2025-03-26", "capabilities": {},
                                 "clientInfo": {"name": "q-google-super", "version": "1"}})
         self.rpc("notifications/initialized", {}, notify=True)
@@ -127,10 +215,25 @@ class GoogleSuper:
                       for account, arguments in requests],
             "sync_response_to_workbench": save, "session_id": self.session,
         }
-        if name in _READ_TOOLS:
-            out = _read_call(self.call, "COMPOSIO_MULTI_EXECUTE_TOOL", params)
-        else:
-            out = self.call("COMPOSIO_MULTI_EXECUTE_TOOL", params)
+        try:
+            if name in _READ_TOOLS:
+                out = _read_call(self.call, "COMPOSIO_MULTI_EXECUTE_TOOL", params)
+            else:
+                out = self.call("COMPOSIO_MULTI_EXECUTE_TOOL", params)
+        except (HTTPError,ValueError) as error:
+            if isinstance(error,ValueError) or error.code in (401,403,404,410):
+                self._invalidate()
+                if name in _READ_TOOLS and getattr(self,"_reused",False) and not save:
+                    self._connect()
+                    if not self._reused and all(account in self.accounts for account,_ in requests):
+                        return self.multi(name,requests)
+            raise
+        if isinstance(out,dict) and isinstance(out.get("data"),dict):
+            results = out["data"].get("results")
+            if isinstance(results,list) and any(
+                    isinstance(item,dict) and isinstance(item.get("response"),dict)
+                    and item["response"].get("successful") is False for item in results):
+                self._invalidate()
         if not isinstance(out, dict) or not isinstance(out.get("data"), dict):
             raise ValueError("Google Super returned incomplete coverage")
         if self._profile_cache is not None and not save:
@@ -163,6 +266,25 @@ class GoogleSuper:
         return data
 
     def address(self,acct):
+        if getattr(self,"_cache",None) and not self._fresh:
+            with self._locked():
+                record = self._load()
+            if record and record["session"]==self.session and acct in record["profiles"]:
+                return record["profiles"][acct]
+        try:
+            address = self._profile(acct)
+        except (ValueError,KeyError,TypeError):
+            self._invalidate()
+            raise
+        if getattr(self,"_cache",None):
+            with self._locked():
+                record = self._load()
+                if record and record["session"]==self.session:
+                    record["profiles"][acct]=address
+                    self._save(record)
+        return address
+
+    def _profile(self,acct):
         if self._profile_cache is not None and acct in self._profile_cache:
             return self._profile_cache[acct]
         address = self.run(acct,"GET_PROFILE",user_id="me").get("emailAddress")

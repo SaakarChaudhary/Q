@@ -13,7 +13,7 @@ from datetime import datetime
 
 @cache
 def _google_class():
-    # Reuse the code, never the authenticated session or provider discovery.
+    # The transport shares verified identity and session metadata across readers.
     return runpy.run_path(str(Path(__file__).with_name("google_super.py")))["GoogleSuper"]
 
 
@@ -125,10 +125,23 @@ def google_calendar(account,event_id,changes=None,*,create=False,window=None):
     return calendar_on(client,acct,address,event_id,changes,create=create,window=window)
 
 
+def _fresh_google():
+    token = _screening.set(None)
+    try:
+        client = google()
+        if getattr(client,"_cache",None) is not None:
+            client._fresh = True
+            if client._reused:
+                client._connect(force=True)
+        return client
+    finally:
+        _screening.reset(token)
+
+
 def google_accounts():
     """One live lookup for all connected inboxes. Keep failed lookups visible."""
     from concurrent.futures import ThreadPoolExecutor
-    client=google()
+    client=_fresh_google()
     def resolve(acct):
         try:
             return {"address":client.address(acct),"account":acct}
@@ -139,8 +152,18 @@ def google_accounts():
     return {"toolkit":"googlesuper","accounts":results}
 
 
-def mailbox(account):
-    client=google()
+def mailbox(account,*,fresh=False):
+    client=_fresh_google() if fresh else google()
+    if getattr(client,"_reused",False) and isinstance(account,str):
+        if "@" not in account and account not in client.accounts:
+            client = _fresh_google()
+        elif "@" in account:
+            try:
+                return client,client.select(account)
+            except ValueError as error:
+                if str(error)!="No unambiguous active Google Super connection for this address":
+                    raise
+                client = _fresh_google()
     if isinstance(account,str) and "@" not in account:
         if not account or account not in client.accounts:
             raise ValueError("Unknown Google connection. Refresh google_accounts.")
@@ -155,7 +178,7 @@ def _write_mailbox(account):
     """Keep both discovery and identity verification fresh even during screening."""
     token = _screening.set(None)
     try:
-        return mailbox(account)
+        return mailbox(account,fresh=True)
     finally:
         _screening.reset(token)
 

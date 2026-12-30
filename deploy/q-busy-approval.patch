@@ -1,0 +1,45 @@
+diff --git a/gateway/run_busy.py b/gateway/run_busy.py
+index e7137ea6f4..013db30c37 100644
+--- a/gateway/run_busy.py
++++ b/gateway/run_busy.py
+@@ -689,6 +689,40 @@ class GatewayBusySessionMixin:
+             if event.allow_gateway_control and has_blocking_approval(session_key):
+                 _raw_text = (event.text or "").strip().lower()
+                 _match = self._plaintext_approval_words().get(_raw_text)
++                if getattr(event.source,"profile",None)=="q" and event.source.chat_type=="dm":
++                    import re
++                    from tools.approval import list_gateway_approvals,resolve_gateway_approval_card
++                    pending=list_gateway_approvals(session_key)
++                    reply=str(getattr(event,"reply_to_message_id",None) or "")
++                    cards=getattr(self,"_q_approval_cards",{})
++                    if re.fullmatch(r"(?:yes|approve|ok|okay)[ ,]+always[.!]?",_raw_text):
++                        _match=("approve","always")
++                    if _match:
++                        target=cards.get(reply)
++                        if (reply and (not target or target[0]!=session_key)) or (not reply and len(pending)!=1):
++                            await self._send_busy_reply(event,self._delivery_adapter_for(event.source),
++                                                       "Reply directly to the pending approval message.")
++                            return True
++                        request_id=target[1] if reply else pending[0]["request_id"]
++                        choice="deny" if _match[0]=="deny" else _match[1] or "once"
++                        resolved=resolve_gateway_approval_card(session_key,choice,request_id,
++                            actor_id=event.source.user_id,admitted=True)
++                        message=("Approved for this rule." if choice=="always" else
++                                 "Approved once." if choice=="once" else "Declined.") if resolved else "That request is no longer available."
++                        await self._send_busy_reply(event,self._delivery_adapter_for(event.source),message)
++                        return True
++                    if reply and reply not in cards:
++                        from pathlib import Path
++                        import importlib.util
++                        path=Path.home()/".hermes/jarvis-work/work.py"
++                        spec=importlib.util.spec_from_file_location("q_private_tasks",path)
++                        work=importlib.util.module_from_spec(spec)
++                        spec.loader.exec_module(work)
++                        if str(event.source.user_id)==str(event.source.chat_id)==work.owner():
++                            result=work.component("personal_tasks").telegram(work,event.message_id,event.text or "")
++                            if result:
++                                await self._send_busy_reply(event,self._delivery_adapter_for(event.source),result)
++                                return True
+                 if _match is not None:
+                     _verb, _normalized_args = _match
+                     _approval_handler = (
