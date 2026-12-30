@@ -132,6 +132,24 @@ async function exercise(browser, width, mobile) {
     assert.equal(await page.locator('.qr-filter[aria-pressed=true]').getAttribute('aria-label'),'Active, 1');
     assert.ok(await page.locator('.qr-host').evaluate(el => el.scrollWidth <= el.clientWidth));
     assert.equal(await page.locator('iframe').count(),0);
+    const alignment = await page.locator('.qr-host').evaluate(host => {
+      const list = host.querySelector('.qr-list');
+      const controls = host.querySelector('.qr-filters');
+      const center = el => {
+        const rect = el.getBoundingClientRect();
+        return rect.left + rect.width / 2;
+      };
+      const spacer = document.createElement('div');
+      spacer.style.height = '200vh';
+      host.append(spacer);
+      host.scrollTop = 12;
+      const result = [host.scrollTop, center(controls), center(list)];
+      spacer.remove();
+      host.scrollTop = 0;
+      return result;
+    });
+    assert.ok(alignment[0] > 0);
+    for (const x of alignment.slice(1)) assert.ok(Math.abs(x - width / 2) <= 1);
     const dialog = page.getByRole('dialog');
     async function change(title, task, revision, action, fields = {}, fill) {
       await button(row(title),action).click();

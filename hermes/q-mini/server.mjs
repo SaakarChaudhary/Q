@@ -686,6 +686,23 @@ header:not([hidden]) {
 }
 #more path{stroke-width:3.5}
 #space-menu button:focus-visible {outline-offset:-3px}
+
+/* Keep the scrolling column centered on the same axis as the fixed title. */
+:where(main, .qr-host, #connect, #space-menu) {
+  scrollbar-width: none;
+}
+:where(main, .qr-host, #connect, #space-menu)::-webkit-scrollbar {
+  display: none;
+}
+@media (forced-colors: active), (prefers-contrast: more) {
+  :where(main, .qr-host, #connect, #space-menu) {
+    scrollbar-width: auto;
+    scrollbar-gutter: stable both-edges;
+  }
+  :where(main, .qr-host, #connect, #space-menu)::-webkit-scrollbar {
+    display: block;
+  }
+}
 /* END SPACE BAR */
 header:not([hidden]) {
   background: var(--base);

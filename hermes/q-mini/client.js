@@ -153,6 +153,11 @@
 }
 [role=menu] {padding:8px;border-radius:24px}
 [role=menuitem]{padding:10px 12px;border-radius:15px}
+
+/* A classic scrollbar must reserve equal space on both sides. */
+:where(html, body, main, [role=menu], dialog, .q-list) {
+  scrollbar-gutter: stable both-edges;
+}
 /* END MENU TYPE */</style>`;
   let loaderStyle;
   function render(view, app) {
