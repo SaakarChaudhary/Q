@@ -55,6 +55,14 @@ class Followups(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(read.topic("what's up in Paris and send this to Alex"))
         self.assertIsNone(read.correction("sorry send it to Alex"))
 
+    def test_search_uses_configured_engine_first(self):
+        from json import dumps
+        tool=Mock(return_value=dumps(dict(data=dict(web=[dict(title="Report",description="Details",url="https://example.org/item")]))))
+        with patch.dict(sys.modules,{"tools.web_tools":Obj(web_search_tool=tool,_get_search_backend=lambda:"searxng")}):
+            self.assertEqual(len(self.work.quick_reads.sources("London")),1)
+            self.assertTrue(tool.call_args.args[0].startswith("!yh London"))
+            tool.assert_called_once()
+
     async def test_native_read_redirect_and_named_cancel(self):
         agent=Obj(_supports_active_turn_redirect=True)
         active=self.event(400,"find the exchange rate for yen")

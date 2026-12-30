@@ -117,9 +117,15 @@ def start(owner,mid,text):
 
 
 def sources(name):
-    from tools.web_tools import web_search_tool
+    from tools.web_tools import web_search_tool, _get_search_backend
     month=datetime.now(timezone.utc).strftime("%B %Y")
-    data=json.loads(web_search_tool(f"{name} latest news {month}",limit=8))
+    query=f"{name} latest news {month}"
+    # The local metasearch instance returns empty general results on some queries.
+    # Use its working Yahoo engine first and retain the configured provider fallback.
+    queries=("!yh "+query,query) if _get_search_backend()=="searxng" else (query,)
+    for query in queries:
+        data=json.loads(web_search_tool(query,limit=8))
+        if data.get("data",{}).get("web"):break
     rows=[]
     domains=set()
     for item in data.get("data",{}).get("web",[]):
@@ -201,7 +207,12 @@ async def run(w,memory,owner,entry):
     try:
         await asyncio.wait((task,stop),timeout=9,return_when=asyncio.FIRST_COMPLETED)
         if entry["superseded"].is_set():return False
-        if task.done():return task.result()
+        if task.done():
+            answer=task.result()
+            if answer:return answer
+            memory.LOG.info("Q public read insufficient evidence (%d sources)",len(entry.get("rows",())))
+        else:
+            memory.LOG.info("Q public read deadline")
     except Exception as exc:
         memory.LOG.info("Q public read deferred (%s)",type(exc).__name__)
     finally:
