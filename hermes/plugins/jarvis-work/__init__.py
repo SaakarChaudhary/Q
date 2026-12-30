@@ -96,6 +96,26 @@ def install_busy_reactions(gateway,owner):
 
     gateway._send_busy_ack_reply=busy_reply
     gateway._compose_busy_ack_message=busy_message
+    # The native busy path may bypass pre_gateway_dispatch. Serve only complete
+    # owner reads or a narrowly scoped correction before the FIFO fallback.
+    original=getattr(gateway,"_route_plaintext_approval_while_busy",None)
+    if callable(original):
+        async def busy_input(event,session_key):
+            if (private(event) and getattr(event,"allow_gateway_control",True)
+                    and not getattr(event,"media_types",None) and not getattr(event,"media_urls",None)
+                    and not getattr(event,"reply_to_message_id",None)):
+                text=(event.text or "").strip()
+                if (work.rapid.classify(text) or work.rapid.SIGN.fullmatch(text) or quick_math.answer(text)
+                        or work.connected.HOUR_QUERY.fullmatch(text)):
+                    result=await dispatch_turn(event,gateway)
+                    if result and result.get("action")=="skip":return True
+                if re.fullmatch(r"(?i)(?:actually |also |please )?(?:make it |keep it |make that )(?:shorter|briefer|more concise|more formal|more casual|in english|in hindi|in hinglish)[.!]?",text):
+                    state=gateway._peek_session_state(session_key)
+                    agent=state.turn.agent if state else None
+                    if agent and gateway._steer_running_agent(agent,text):
+                        return True
+            return await original(event,session_key)
+        gateway._route_plaintext_approval_while_busy=busy_input
     gateway._q_busy_reactions=True
 
 
@@ -650,7 +670,7 @@ async def _dispatch_turn(event,gateway,**kwargs):
         if notice:
             schedule_ack(gateway._delivery_adapter_for(event.source),str(event.source.chat_id),
                          str(event.message_id),timing[0],notice)
-    if (decision and decision.get("_quick") in ("app","status","refresh_agenda","calendar_hour")
+    if (decision and decision.get("_quick") in ("app","status","refresh_agenda","calendar_hour","brief","draft")
             and not event.reply_to_message_id):
         # A direct route bypasses the normal model turn. Pin neutral focus
         # so a later pronoun cannot silently select an older topic.
@@ -664,6 +684,25 @@ async def _dispatch_turn(event,gateway,**kwargs):
         if result.get("status")=="accepted":
             return {"action":"skip","reason":"Spaces launched"}
         decision={"_quick":"status","text":"I couldn't verify the Spaces launcher. Check the chat before retrying.","route":"spaces"}
+    if decision and decision.get("_quick")=="draft":
+        chat=str(event.source.chat_id)
+        try:
+            payload=await asyncio.wait_for(asyncio.to_thread(
+                _thread_call,work.rapid.draft,work,memory,event.text.strip()),timeout=12)
+            result=whatsapp(payload,chat,str(event.message_id))
+            answer=result.get("show_exactly") or "That message already has a draft. Check the existing preview."
+        except Exception:
+            with work.db() as c:
+                c.execute("DELETE FROM q_draft_edits WHERE owner=? AND anchor=?",(chat,int(event.message_id)))
+            answer="I couldn’t verify the recipient or source messages. Please give me the exact name and the text to use."
+        decision=dict(_quick="status",text=answer,route="draft",verbatim=True)
+    if decision and decision.get("_quick")=="brief":
+        try:
+            answer=await asyncio.wait_for(asyncio.to_thread(
+                _thread_call,work.rapid.brief,work,memory,event.text.strip()),timeout=12)
+        except Exception:
+            answer="I couldn’t verify a summary from that source. Check the group name or share the text here."
+        decision=dict(_quick="status",text=answer,route="brief")
     if decision and decision.get("_quick")=="calendar_hour":
         try:
             answer=await asyncio.wait_for(asyncio.to_thread(
@@ -801,6 +840,12 @@ async def _dispatch_turn(event,gateway,**kwargs):
         # A missed reaction must not roll back an answer or cause a second write.
         if kind=="status" and not hasattr(gateway,"_delivery_adapter_for"):return failed_delivery()
     if kind=="status" and getattr(result,"success",False):
+        if decision.get("skill") and getattr(result,"message_id",None):
+            try:
+                with work.db() as c:
+                    work.rapid.learn(c,chat,mid,event.text,decision["skill"],True)
+            except (ValueError,sqlite3.Error):
+                memory.LOG.warning("Q skill receipt unavailable")
         evidence=getattr(event,"_q_read_evidence",None)
         if evidence and getattr(result,"message_id",None):
             try:
@@ -1086,6 +1131,36 @@ def incoming(event,gateway,**kwargs):
         return
     plain=not getattr(event,"media_urls",None) and not getattr(event,"media_types",None)
     if origin=='q':
+        if (plain and not getattr(raw,"quote",None) and (not event.reply_to_message_id or reply)
+                and 0<len(event.text or "")<=4000 and not work.SECRET.search(event.text)):
+            text=event.text.strip()
+            if reply and re.match(r"(?i)(?:that|wrong|you missed)",text):
+                with work.db() as c:
+                    work.rapid.feedback(c,owner,reply,text)
+            sign=work.rapid.SIGN.fullmatch(text)
+            if sign:
+                if reply:
+                    original=sent("q").get(f"{owner}:{reply}",{}).get("t")
+                    if not original or original!=getattr(event,"reply_to_text",None):
+                        return dict(_quick="status",text="Reply to the full draft to update it.")
+                try:
+                    answer=work.rapid.signature(work,owner,event.message_id,reply,sign[1])
+                except (ValueError,sqlite3.Error):
+                    answer="I couldn’t update that draft. Check the latest preview."
+                if answer:
+                    return dict(_quick="status",text=answer,verbatim=True,route="draft_edit")
+                return dict(_quick="status",text="Which draft should I update? Reply to its preview.")
+            if not reply:
+                try:
+                    local=work.rapid.lookup(work,owner,text)
+                    if local:return local
+                    if work.rapid.SUMMARY.fullmatch(text) or work.rapid.GROUP.fullmatch(text):
+                        return dict(_quick="brief")
+                    if work.rapid.SEND.fullmatch(text) or work.rapid.DRAFT.fullmatch(text):
+                        work.rapid.begin(work,owner,event.message_id)
+                        return dict(_quick="draft")
+                except (ValueError,sqlite3.Error):
+                    return dict(_quick="status",text="I couldn’t verify the current records.")
         if (plain and not event.reply_to_message_id and not getattr(raw,"quote",None)
                 and 0<len(event.text or "")<=4000 and not work.SECRET.search(event.text)):
             if work.connected.HOUR_QUERY.fullmatch(event.text.strip()):
@@ -1685,7 +1760,7 @@ def whatsapp(a,chat,anchor):
         dest=a["chat_id"]
         if dest.endswith("@g.us"):
             wa.lookup_group(dest,a["group_name"])
-        return work.operations.stage(work,"q",a)
+        return work.rapid.stage(work,chat,anchor,a)
     if action=="share":
         name=wa.lookup_group(a["chat_id"],a["group_name"])
         scope=work.clean(a["scope"],350)
@@ -1787,7 +1862,13 @@ def route_request(**kwargs):
             enabled=identity()[0]=="q" and (work.home("q")/"codex-routing.enabled").is_file()
         except (ValueError,ImportError,OSError,sqlite3.Error):
             pass
-    return adaptive.adapt(**dict(kwargs,q_codex_routing=enabled))
+    result=adaptive.adapt(**dict(kwargs,q_codex_routing=enabled))
+    if enabled and result:
+        before=kwargs.get("request",{}).get("input")
+        after=result["request"].get("input")
+        if isinstance(before,list) and isinstance(after,list) and len(after)<len(before):
+            memory.LOG.info("Q request context items=%d kept=%d",len(before),len(after))
+    return result
 
 
 def before_turn(**kwargs):

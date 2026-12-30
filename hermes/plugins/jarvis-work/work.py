@@ -55,6 +55,7 @@ def sent_index(path):
 
 
 personal_tasks=component("personal_tasks")
+rapid=component("rapid")
 space_entries=component("space_entries")
 authoring=component("authoring")
 adaptive=component("adaptive")
@@ -223,6 +224,7 @@ def db(*,readonly=False):
                 con.execute("BEGIN IMMEDIATE")
                 continuity.schema(con)
                 personal_tasks.init(con)
+                rapid.schema(con)
                 _track_reminders(con)
                 version=con.execute("PRAGMA schema_version").fetchone()[0]
                 con.commit()

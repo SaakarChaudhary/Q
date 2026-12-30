@@ -1,5 +1,6 @@
 """Owner approvals for single-use provider actions. An interrupted write never replays."""
 import json
+from contextlib import nullcontext
 import base64
 import re
 import sqlite3
@@ -285,7 +286,7 @@ def _preview(w,c,kind,payload,ref,task,now):
     return preview,expires
 
 
-def stage(w,origin,a,*,job=None):
+def stage(w,origin,a,*,job=None,transaction=None):
     kind=a["action"]
     if origin!="q":
         raise ValueError("Only Q can stage owner actions")
@@ -299,7 +300,7 @@ def stage(w,origin,a,*,job=None):
         current=w.connected.google_calendar(a["account"],a["event_id"])
         if current["id"]!=a["event_id"] or current.get("status")=="cancelled":
             raise ValueError("Calendar event changed")
-    with w.db() as c:
+    with (nullcontext(transaction) if transaction is not None else w.db()) as c:
         if kind in ("peers","actions","revoke"):
             return _manage(w,c,kind,a,now)
         payload,site=_validated_payload(w,c,origin,kind,a,job,now,current)

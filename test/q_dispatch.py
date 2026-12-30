@@ -96,6 +96,52 @@ class Gateway(unittest.IsolatedAsyncioTestCase):
             self.assertIn("unavailable",self.answers[-1][1])
             self.assertIsNone(self.plugin.incoming(self.event(95,question.rstrip("?")+" and email me"),self.gateway))
 
+    async def test_local_skills_and_corrections(self):
+        q = "how many tasks are open in my tasks space right now?"
+        for mid in (81,83,85):
+            await self.ask(mid,q)
+            self.assertIn("0 open tasks",self.answers[-1][1])
+        with self.work.db() as c:
+            self.assertEqual(c.execute("select successes from q_skill_routes").fetchone()[0],3)
+        self.assertEqual(self.work.rapid.lookup(self.work,"777",q)["route"],"learned_task_count")
+        self.assertIsNone(self.work.rapid.lookup(self.work,"777",q[:-1]+" and email them"))
+        with self.work.db() as c:
+            self.work.rapid.feedback(c,"777","86","wrong count")
+        self.assertEqual(self.work.rapid.lookup(self.work,"777",q)["route"],"task_count")
+        await self.ask(87,"can you check your recent action history and see if anything is still waiting for my approval to send?")
+        self.assertIn("0 pending approvals",self.answers[-1][1])
+        rapid=self.work.rapid
+        rapid.begin(self.work,"777",89)
+        await self.ask(90,"mark it with -Q at the end")
+        self.assertIn("-Q",self.answers[-1][1])
+        result=rapid.stage(self.work,"777",89,dict(action="send",chat_id="12345@s.whatsapp.net",message="Hello"))
+        self.assertIn("Hello\n-Q",result["show_exactly"])
+        with self.work.db() as c:
+            self.work.conversation.link_output(c,"777","92","89")
+        event=self.event(93,"add -Team at the end",reply=92)
+        event.reply_to_text=result["show_exactly"]
+        with patch.object(self.plugin,"sent",return_value={"777:92":{"t":event.reply_to_text}}):
+            await self.plugin.dispatch_turn(event,self.gateway)
+        revised=self.answers[-1][1]
+        self.assertIn("-Team",revised)
+        with self.work.db() as c:
+            self.assertIsNone(self.work.operations.confirm(self.work,c,"q",result["show_exactly"],"92","approve"))
+            self.assertEqual(c.execute("select state from approvals").fetchone()[0],"pending")
+
+    async def test_busy_read_and_draft(self):
+        self.gateway._compose_busy_ack_message=lambda *a:None
+        self.gateway._send_busy_ack_reply=AsyncMock()
+        self.gateway._route_plaintext_approval_while_busy=AsyncMock(return_value=False)
+        self.plugin.install_busy_reactions(self.gateway,"777")
+        with patch.object(self.work.rapid,"draft",return_value=dict(action="send",chat_id="12345@s.whatsapp.net",message="The project is ready.")), \
+             patch.object(self.plugin,"module",return_value=Obj()):
+            await self.ask(101,"send Alice a summary of my messages i just sent on the project group")
+        self.assertIn("The project is ready.",self.answers[-1][1])
+        self.assertTrue(await self.gateway._route_plaintext_approval_while_busy(self.event(103,"how many tasks are open?"),"test"))
+        self.assertIn("0 open tasks",self.answers[-1][1])
+        with self.work.db() as c:
+            self.assertEqual(c.execute("select state from approvals").fetchone()[0],"pending")
+
     async def test_direct_controls(self):
         browser=Obj(execute=lambda chat,args:dict(untrusted_routes=[]))
         self.plugin._browser=Obj(reader=browser)

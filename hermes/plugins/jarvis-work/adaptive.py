@@ -258,6 +258,39 @@ def _replay_size(items,indices,budget):
                for i in indices)
 
 
+def recent_context(request, items):
+    """Keep complete recent exchanges and the active turn for oversized stateless requests."""
+    if not isinstance(items,list) or len(items)<40 or any(request.get(k) for k in
+            ("previous_response_id","conversation","context_management")):
+        return items
+    if (request.get("reasoning") or {}).get("context")=="all_turns":
+        return items
+    if any(not isinstance(i,dict) or i.get("type","message") not in
+           ("message","function_call","function_call_output","reasoning") for i in items):
+        return items
+    starts=[idx for idx,item in enumerate(items) if item.get("role")=="user"]
+    if len(starts)<9:return items
+    prefix=items[:starts[0]]
+    if any(i.get("role") not in ("system","developer") for i in prefix):
+        return items
+    if _replay_size(items,range(len(items)),160000)<=160000:return items
+    cut=starts[-7]
+    if any(i.get("role") in ("system","developer") or i.get("status") in ("in_progress","incomplete")
+           for i in items[starts[0]:cut]):return items
+    pending=set()
+    for item in items[starts[0]:cut]:
+        if item.get("type")=="function_call":
+            key=item.get("call_id")
+            if not key or key in pending:return items
+            pending.add(key)
+        elif item.get("type")=="function_call_output":
+            key=item.get("call_id")
+            if key not in pending:return items
+            pending.remove(key)
+    if pending:return items
+    return prefix+items[cut:]
+
+
 def compact_input(request):
     """Bound old replay for one stateless request without changing the saved transcript."""
     items=request.get("input")
@@ -461,7 +494,7 @@ def adapt(*, request, session_id="", turn_id="", platform="", model="", api_mode
         if len(keep)<len(items)-1:
             update["input"]=keep+[items[-1]]
     elif compact and kwargs.get("provider")=="openai-codex":
-        projected=compact_input(request)
+        projected=recent_context(request,compact_input(request))
         if projected is not items:
             update["input"]=projected
     def changes():
@@ -478,6 +511,8 @@ def adapt(*, request, session_id="", turn_id="", platform="", model="", api_mode
                any(isinstance(i,dict) and i.get("type") in ("compaction","item_reference")
                    for i in (items or [])))
         target,level=TERRA if (complex_turn or n>=5) and not bound else LUNA
+        if not complex_turn and n<5 and compact and not bound and effort in ("none","low","medium"):
+            level=effort
         effort=level
         update["reasoning"]=dict(current,effort=level)
         if target!=model:

@@ -166,6 +166,9 @@ def check(before,apply):
         return (out or {"request":payload})["request"]["input"]
     trace=history[:2]+old+[answer]+latest
     assert projected(trace)==history[:2]+[answer]+latest
+    large=history[:1]+[dict(role="user",content="request"),dict(role="assistant",content="x"*10000)]*25+latest
+    assert projected(large)==history[:1]+large[-16:]
+    assert projected(large,{"previous_response_id":"bound"})==large
     print("PASS Completed trace shrinks without touching instructions, visible chat or active tools")
     for options in ({"previous_response_id":"r"},{"context_management":[{"type":"compaction"}]},
                     {"reasoning":{"context":"all_turns","effort":"high"}}):
