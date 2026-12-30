@@ -248,7 +248,7 @@ def separate_busy_turn(event,owner):
         return False
     if event.reply_to_message_id:return True
     text=(event.text or "").strip()
-    return bool(text.endswith("?") or work.quick_reads.followup(text) or work.quick_reads.topic(text) or work.quick_reads.correction(text)
+    return bool(text.endswith("?") or work.rapid._NEXT.fullmatch(text) or work.quick_reads.followup(text) or work.quick_reads.topic(text) or work.quick_reads.correction(text)
                 or adaptive.greeting(text) or work.rapid.classify(text) or work.conversation.STATUS.fullmatch(text)
                 or work.conversation.APPLICATION_PROGRESS.fullmatch(text)
                 or work.conversation.THANKS.fullmatch(text))
@@ -260,7 +260,7 @@ def brief_lookup(event,owner):
     text=(getattr(event,"text",None) or "").strip()
     if not text or len(text)>240 or "\n" in text or (getattr(event,"_last_chunk_len",0) or 0)>240:return False
     if not getattr(event,"source",None) or not separate_busy_turn(event,owner):return False
-    if not event.reply_to_message_id and (work.quick_reads.followup(text) or work.quick_reads.topic(text) or work.quick_reads.correction(text)
+    if not event.reply_to_message_id and (work.rapid._NEXT.fullmatch(text) or work.quick_reads.followup(text) or work.quick_reads.topic(text) or work.quick_reads.correction(text)
             or adaptive.greeting(text) or work.rapid.classify(text) or quick_math.answer(text)
             or work.space_entries.lookup(text) or work.source_checks.match(text)):return True
     return bool(work.continuity.ACTIVITY.fullmatch(text) or work.continuity.AGENDA.fullmatch(text)
@@ -398,7 +398,7 @@ def install_dialogue(gateway,src):
     adapter._q_observer=observe_delivery
 
     async def linked_send(chat_id,content,reply_to=None,metadata=None,**options):
-        if str(chat_id)==chat and reply_to:
+        if str(chat_id)==chat and reply_to and not (isinstance(metadata,dict) and metadata.get("_q_milestone")):
             # A real reply or progress update wins the race with the delayed acknowledgement.
             pending=adapter._q_ack_tasks.pop(str(reply_to),None)
             if pending:pending.cancel()
@@ -572,28 +572,81 @@ async def resolve_parts(event,parts):
 
 
 ACK_DELAY=3
+_PROGRESS={}
+_PROGRESS_STAGES={
+    "web_search":"I’ve found sources. I’m checking which ones support the answer.",
+    "web_extract":"I’ve read the source material. I’m checking the details against your question.",
+    "q_browse":"I’ve opened the page. I’m checking the relevant details.",
+    "q_spaces":"I’ve checked the Space. I’m working through the next step.",
+    "q_computer":"I’ve run a step in the workspace. I’m checking the result.",
+}
 
 
-def schedule_ack(adapter,chat,mid,timing,text):
+def progress(chat,mid,tool_name,result,status):
+    if status not in ("ok","success","completed") or tool_name not in _PROGRESS_STAGES:return
+    key=(str(chat),str(mid))
+    state=_PROGRESS.get(key)
+    if not state:return
+    if isinstance(result,str):
+        if len(result)>150000:return
+        try:result=json.loads(result)
+        except ValueError:return
+    if not isinstance(result,dict) or result.get("error") or result.get("success") is False:return
+    if tool_name=="web_search" and not (result.get("data") or {}).get("web"):return
+    if tool_name=="web_extract" and not (result.get("data") or {}).get("web"):return
+    if tool_name=="q_browse" and not result.get("untrusted_page"):return
+    if tool_name=="q_spaces" and result.get("status") not in ("ok","success","verified"):return
+    if tool_name=="q_computer" and result.get("exit")!=0:return
+    if state["loop"].is_closed():return
+    state["loop"].call_soon_threadsafe(state["stages"].add,tool_name)
+
+
+def progress_hook(tool_name=None,result=None,status="",**kwargs):
+    performance.tool(tool_name=tool_name,**kwargs)
+    if not _PROGRESS or tool_name not in _PROGRESS_STAGES:return
+    try:
+        origin,chat,mid=identity()
+        if origin=="q":progress(chat,mid,tool_name,result,status)
+    except (ValueError,ImportError,OSError,RuntimeError,TypeError,AttributeError):
+        return
+
+
+def schedule_ack(adapter,chat,mid,timing,text,*,substantial=False):
     import asyncio
     pending=getattr(adapter,"_q_ack_tasks",None)
     if not isinstance(pending,dict) or mid in pending:return
+    key=chat,mid
+    state=dict(loop=asyncio.get_running_loop(),stages=set())
+    if substantial:
+        _PROGRESS[key]=state
+        if len(_PROGRESS)>32:_PROGRESS.pop(next(iter(_PROGRESS)))
     async def acknowledge():
         try:
             await asyncio.sleep(ACK_DELAY)
             if adapter._q_reply_clocks.get(mid) is not timing:return
             reaction=getattr(adapter,"_q_reactions",{}).get(mid)
-            if reaction:
+            if reaction and not substantial:
                 await reaction["attempted"].wait()
                 if reaction["ok"] is not False or reaction["done"].is_set():return
+            sent=set()
+            message=text
+            while adapter._q_reply_clocks.get(mid) is timing:
+                result=await asyncio.wait_for(adapter.send(chat,message,reply_to=mid,
+                    metadata={"_interim_send":True,"_q_milestone":True}),timeout=3)
+                if not substantial or not getattr(result,"success",False) or len(sent)>=2:return
+                await asyncio.sleep(12 if not sent else 25)
                 if adapter._q_reply_clocks.get(mid) is not timing:return
-            pending.pop(mid,None)
-            await asyncio.wait_for(adapter.send(chat,text,reply_to=mid,
-                metadata={"_interim_send":True}),timeout=3)
+                stage=next((s for s in _PROGRESS_STAGES if s in state["stages"] and s not in sent),None)
+                if not stage:
+                    await asyncio.sleep(15)
+                    stage=next((s for s in _PROGRESS_STAGES if s in state["stages"] and s not in sent),None)
+                if not stage:return
+                sent.add(stage)
+                message=_PROGRESS_STAGES[stage]
         except Exception:
-            # Never retry an uncertain send or interfere with the actual task.
             pass
         finally:
+            if _PROGRESS.get(key) is state:_PROGRESS.pop(key,None)
             if pending.get(mid) is asyncio.current_task():pending.pop(mid,None)
     pending[mid]=asyncio.create_task(acknowledge())
 
@@ -689,10 +742,11 @@ async def _dispatch_turn(event,gateway,**kwargs):
     if (timing and not getattr(event,"_q_parts",None) and not getattr(event,"_busy_observed",False)
             and (decision is None or decision.get("_quick")=="refresh_agenda"
                  or (decision.get("_quick")=="app" and decision["intent"][0] in ("commit","identity")))):
-        notice=work.voice.acknowledgement(event.text)
+        progress_text=work.voice.work_update(event.text)
+        notice=progress_text or work.voice.acknowledgement(event.text)
         if notice:
             schedule_ack(gateway._delivery_adapter_for(event.source),str(event.source.chat_id),
-                         str(event.message_id),timing[0],notice)
+                         str(event.message_id),timing[0],notice,substantial=bool(progress_text))
     if (decision and decision.get("_quick") in ("app","status","refresh_agenda","calendar_hour","brief","draft")
             and not event.reply_to_message_id):
         # A direct route bypasses the normal model turn. Pin neutral focus
@@ -825,8 +879,11 @@ async def _dispatch_turn(event,gateway,**kwargs):
         chat,mid=str(event.source.chat_id),str(event.message_id)
         text=event.text
         try:
-            summary=await asyncio.to_thread(_thread_call,memory.source_summary,work,chat,text)
-            if summary:
+            predicted=memory.anticipated_answer(work,chat,mid,text) if not getattr(event,"_q_memory_reply","") else None
+            summary=None if predicted else await asyncio.to_thread(_thread_call,memory.source_summary,work,chat,text)
+            if predicted:
+                decision=dict(_quick="status",text=predicted,route="anticipated_memory")
+            elif summary:
                 memory.remember(chat,mid,text,[])
                 decision={"_quick":"status","text":summary}
             else:
@@ -889,6 +946,8 @@ async def _dispatch_turn(event,gateway,**kwargs):
                     work.quotes.record(c,chat,mid,result.message_id,decision["quote_data"],visible,quick_math)
             except (ValueError,sqlite3.Error):
                 memory.LOG.warning("Q quote receipt unavailable")
+        if decision.get("plan"):
+            work.rapid.remember_list(chat,getattr(result,"message_id",None),decision["plan"])
         if decision.get("skill") and getattr(result,"message_id",None):
             try:
                 with work.db() as c:
@@ -1244,7 +1303,7 @@ def incoming(event,gateway,**kwargs):
                         return dict(_quick="draft_language",reply=reply)
             if not reply:
                 try:
-                    local=work.rapid.lookup(work,owner,text)
+                    local=work.rapid.next_list(work,owner,event.message_id,text) or work.rapid.lookup(work,owner,text)
                     if local:
                         if turn_guard.pending(owner,event.message_id):
                             return dict(_quick="status",text="An earlier scheduling change is still processing. The current list may be incomplete.",route="pending_change",verbatim=True)
@@ -2375,7 +2434,7 @@ def register(ctx):
     ctx.register_hook("on_stream_delta",performance.stream)
     ctx.register_hook("post_api_request",performance.provider)
     ctx.register_hook("api_request_error",performance.error)
-    ctx.register_hook("post_tool_call",performance.tool)
+    ctx.register_hook("post_tool_call",progress_hook)
     ctx.register_hook("pre_llm_call",before_turn)
     ctx.register_hook("transform_tool_result",recovery_hint)
     ctx.register_middleware("llm_request",route_request)

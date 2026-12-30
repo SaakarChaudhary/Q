@@ -640,6 +640,45 @@ def refresh(w):
     return prepared
 
 
+def predicted_questions(w,subject):
+    """Only topic categories leave the owner's history. Predictions cannot initiate a search."""
+    loop=getattr(sys,'_private_q_recall_loop',None)
+    ready=loop[2]() if loop else _ready
+    if not ready or ready['owner']!=w.owner() or time.time()-ready['at']>120:return []
+    return followup_types(w,ready['turns'],subject)
+
+
+def followup_types(w,turns,subject):
+    target=terms(subject)
+    votes=Counter()
+    last=None
+    for _,(stamp,ask,answer) in sorted(turns,key=lambda item:item[1][0]):
+        if last and 0<=stamp-last[0]<=300 and answer and safe(w,ask):
+            kind=w.quick_reads.followup(ask)
+            if kind:
+                votes[kind]+=3 if target & last[1] else 1
+        last=(stamp,terms(ask)) if answer and safe(w,ask) and w.quick_reads.topic(ask) else None
+    return [kind for kind,_ in votes.most_common(2)]
+
+
+def anticipated_answer(w,chat,anchor,text):
+    """Use only an exact, unambiguous historical read with unchanged supporting evidence."""
+    if not can_answer(w,text) or not re.search(r"(?i)\b(?:was|were|did|previously)\b",text):return
+    if re.search(r"(?i)\b(?:today|now|latest|current|tomorrow|yesterday|last|this|that|it|they|he|she|them|his|her|their|there|deadline|due|status|approved|sent|submitted|paid|booked)\b",text):return
+    ready=current(w,chat,anchor)
+    if not ready:return
+    normalized=lambda s:" ".join(s.casefold().rstrip("?.!").split())
+    for question,support in ready['questions']:
+        if normalized(question)!=normalized(text):continue
+        records=[dict(source=d[0],at=w.conversation.clock(d[1]),text=d[2]) for d in support]
+        if not records or _revised(text,records):return
+        if len({prior_answer(d[0],d[2]) for d in support})!=1:return
+        answer=excerpt(text,records)
+        if answer and safe(w,answer) and not _WRITE.search(answer):
+            remember(chat,anchor,text,records)
+            return answer
+
+
 def request_refresh():
     loop=getattr(sys,'_private_q_recall_loop',None)
     (loop[1] if loop else _refresh).set()

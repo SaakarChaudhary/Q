@@ -231,7 +231,7 @@ _REQUEST = re.compile(
     r"^(?:(?:hey\s+)?q[ ,]+)?(?:(?:please|pls|plz|just|now|also|go ahead and|"
     r"(?:can|could|would|will) you|i (?:need|want)(?: you)? to|let['’]?s)\s+)*"
     r"(?P<verb>look (?:up|into|for)|check|search|research|compare|find|verify|review|read|"
-    r"analyse|analyze|summari[sz]e|pull|fetch|get|investigate|show|scan|"
+    r"audit|analyse|analyze|summari[sz]e|pull|fetch|get|investigate|show|scan|"
     r"build|make|create|write|draft|prepare|design|redesign|edit|rewrite|convert|generate|"
     r"send|reply|forward|email|schedule|book|organize|plan|run|test|update|fix|deploy|"
     r"connect|set up|install|change|add|move|cancel|delete|export|upload|download)\b", re.I)
@@ -240,6 +240,26 @@ _QUIET = re.compile(
     r"no (?:progress|status) updates?|(?:skip|without) (?:the )?(?:intro|preamble)|"
     r"(?:just|only) (?:the )?(?:answer|result|output|code|final|text)|(?:json|answer|code|output) only|"
     r"don['’]?t (?:reply|respond|message|acknowledge|send updates?)|do not (?:reply|respond|message|acknowledge))\b", re.I)
+
+
+def work_update(text):
+    """One early acknowledgement for substantial work, without repeating the user's data."""
+    if not isinstance(text,str) or _QUIET.search(text):return
+    msg=text.strip()
+    match=_REQUEST.match(msg)
+    if not match or not msg[match.end():].strip(" .?!"):return
+    verb=match["verb"].casefold()
+    if verb in ("build","create","make","prepare","generate","design","redesign","write","draft"):
+        if re.search(r"(?i)\b(?:table|spreadsheet|comparison|timeline|matrix)\b",msg):
+            return "I’m building the comparison now. I’ll line up the entries and check the sources as I go." if re.search(r"(?i)\b(?:compare|comparison|side.by.side|against|sources?)\b",msg) else "I’m putting the table together now. I’ll check the entries as I go."
+        if re.search(r"(?i)\b(?:app|space|dashboard|tracker|website)\b",msg):
+            return "I’m building it now. I’ll check that the main actions work before I hand it over."
+        if re.search(r"(?i)\b(?:report|presentation|proposal|deck|brief|document|analysis|plan)\b",msg):
+            return "I’m putting it together now. I’ll check the details before sending it back."
+    if verb in ("research","investigate","analyse","analyze","compare","review","scan","audit") and len(msg.split())>=5:
+        return "I’m checking the evidence now. I’ll flag anything I can’t verify."
+    if verb in ("test","fix","deploy","install","update") and len(msg.split())>=4:
+        return "I’m working through it now. I’ll check the result before I report back."
 
 
 def acknowledgement(text):

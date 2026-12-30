@@ -454,7 +454,7 @@ class Gateway(unittest.IsolatedAsyncioTestCase):
         request="Build me a space to track my reading"
         await self.ask(801,request)
         await asyncio.sleep(.06)
-        self.assertEqual(self.answers,[('801','Okay, I’m working on it.')])
+        self.assertEqual(self.answers,[('801','I’m building it now. I’ll check that the main actions work before I hand it over.')])
         self.assertTrue(original_send.await_args.kwargs['metadata']['_interim_send'])
         self.assertIn('801',self.telegram._q_reply_clocks)
         await self.telegram.send('777','Ready',reply_to='801')

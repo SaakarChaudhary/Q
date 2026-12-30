@@ -156,10 +156,13 @@ def summarize(w,memory,name,rows,question=""):
             "Return one or two short lines, each starting with its source number and a space. "
             "No links, headings or other numbers before the source number.")
     if not question:
-        prompt+=(" After the answer, optionally prepare up to two likely follow-ups from the same evidence. "
+        prompt+=(" After the answer, prepare up to two likely follow-ups from the same evidence whenever supported. "
                  "Use a separate line starting with why, who or when, then a space, source number and one "
                  "self-contained sentence. Use why for the implications, who for the people or groups "
                  "involved and when for the sequence of events. Omit unsupported details.")
+        prediction=memory.predicted_questions(w,name)
+        if prediction:
+            prompt+=" Prefer these follow-up types in order: "+", ".join(prediction)+"."
     result=call_llm(provider=model["provider"],model=model["default"],
                     messages=[dict(role="system",content=prompt),dict(role="user",content=json.dumps(
                         dict(topic=name,question=question or name,records=evidence),ensure_ascii=False))],

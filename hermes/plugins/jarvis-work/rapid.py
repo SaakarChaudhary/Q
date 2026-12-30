@@ -88,6 +88,26 @@ def classify(text):
         return "reminder_list"
 
 
+_prepared={}
+_NEXT=re.compile(r"(?i)(?:which ones|what are they|show (?:me )?(?:the list|them)|list them|tell me which ones)[?.!]?")
+
+
+def remember_list(owner,receipt,plan):
+    if str(receipt).isdigit() and plan:
+        _prepared[owner]=(int(receipt),time.monotonic(),plan)
+
+
+def next_list(w,owner,mid,text):
+    if not str(mid).isdigit() or not _NEXT.fullmatch(text):return
+    saved=_prepared.get(owner)
+    if not saved or int(mid)!=saved[0]+1 or not 0<=time.monotonic()-saved[1]<120:return
+    route,rows,body=saved[2]
+    with w.db(readonly=True) as c:
+        current=w.personal_tasks.listing(c,owner)[route]
+    if rows!=current:return
+    return dict(_quick="status",text=body,route="prepared_list")
+
+
 def lookup(w, owner, text):
     if len(text)>160 or not re.search(r"(?i)\b(tasks?|to-?dos|approvals?|reminders?|action history|waiting)\b",text):
         return
@@ -98,6 +118,7 @@ def lookup(w, owner, text):
                      and prior[1]>=2 and not prior[2])
         route=prior[0] if trained else classify(text)
         if not route:return
+        plan=None
         if route=="approval_list":
             states=dict(c.execute("""SELECT state,count(*) FROM approvals
                 WHERE origin='q' AND (task IS NULL OR task IN (SELECT id FROM work WHERE chat=?))
@@ -112,12 +133,15 @@ def lookup(w, owner, text):
             rows=w.personal_tasks.listing(c,owner)["reminders" if route.startswith("reminder_") else "tasks"]
             noun="reminder" if route.startswith("reminder_") else "open task"
             answer=f"{len(rows)} {noun}{'s' if len(rows)!=1 else ''}."
-            if not route.endswith("_count") and rows:
+            if rows:
                 lines=[r["title"]+(" · "+(r.get("at") or r.get("due"))[:16].replace("T"," ")
                     if r.get("at") or r.get("due") else "") for r in rows[:10]]
-                answer+="\n"+"\n".join(lines)
-                if len(rows)>10:answer+=f"\nPlus {len(rows)-10} more."
-    return dict(_quick="status",text=answer,route="learned_"+route if trained else route,skill=route)
+                listing=answer+"\n"+"\n".join(lines)
+                if len(rows)>10:listing+=f"\nPlus {len(rows)-10} more."
+                if route.endswith("_count"):
+                    plan=("reminders" if route.startswith("reminder_") else "tasks",rows,listing)
+                else:answer=listing
+    return dict(_quick="status",text=answer,route="learned_"+route if trained else route,skill=route,plan=plan)
 
 
 def group_rows(root, name, count):

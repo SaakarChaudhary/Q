@@ -80,6 +80,37 @@ class Followups(unittest.IsolatedAsyncioTestCase):
         with self.work.db() as c:
             self.assertFalse(self.work.personal_tasks.listing(c,"777")["reminders"])
 
+    async def test_preloaded_list_and_historical_topics(self):
+        await self.ask(651,"add a task to check the cables")
+        await self.ask(653,"how many tasks are open?")
+        self.assertEqual(self.answers[-1][1],"1 open task.")
+        await self.ask(655,"which ones?")
+        self.assertIn("check the cables",self.answers[-1][1])
+        await self.ask(657,"how many tasks are open?")
+        self.assertIsNone(self.work.rapid.next_list(self.work,"888",659,"which ones?"))
+        self.assertIsNone(self.work.rapid.next_list(self.work,"777",661,"which ones?"))
+        history=[(1,(1,"what's up in France","An update.")),(2,(2,"who's involved?","A reply.")),
+                 (3,(3,"what's up in Spain","An update.")),(4,(4,"why does that matter?","A reply."))]
+        self.assertEqual(self.plugin.memory.followup_types(self.work,history,"Spain"),["why","who"])
+
+    async def test_progress_with_reaction_and_silence(self):
+        self.plugin.ACK_DELAY=.01
+        self.telegram._set_reaction.return_value=True
+        await self.ask(701,"build me a comparison table with sources")
+        await asyncio.sleep(.05)
+        self.assertIn("building",self.answers[-1][1])
+        self.plugin.progress("777","701","web_search",{"data":{"web":[]}},"success")
+        await asyncio.sleep(0)
+        self.assertFalse(self.plugin._PROGRESS["777","701"]["stages"])
+        self.plugin.progress("777","701","web_search",{"data":{"web":[{}]}},"success")
+        await asyncio.sleep(0)
+        self.assertEqual(self.plugin._PROGRESS["777","701"]["stages"],{"web_search"})
+        await self.telegram.send("777","Done",reply_to="701")
+        await asyncio.sleep(0)
+        self.assertFalse(self.plugin._PROGRESS)
+        await self.ask(703,"build me a comparison table with sources, no updates")
+        self.assertFalse(self.plugin._PROGRESS)
+
     async def test_missing_bot_flag(self):
         await self.ask(40,"remind me in 50 mins to find the camera charger")
         ev=self.event(42,"found it, cancel this one",41)
