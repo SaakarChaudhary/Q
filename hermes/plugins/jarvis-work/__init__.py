@@ -105,7 +105,11 @@ def install_busy_reactions(gateway,owner):
                     and not getattr(event,"media_types",None) and not getattr(event,"media_urls",None)
                     and not getattr(event,"reply_to_message_id",None)):
                 text=(event.text or "").strip()
+                turn_guard.remember(event.source.chat_id,event.message_id,text)
                 if (work.rapid.classify(text) or work.rapid.SIGN.fullmatch(text) or quick_math.answer(text)
+                        or work.space_entries.lookup(text) or work.source_checks.match(text)
+                        or work.quotes.parse(quick_math,text) or work.quotes.FOLLOW.fullmatch(text)
+                        or work.quotes.CHANGE.fullmatch(text) or work.quotes.COST.fullmatch(text)
                         or work.connected.HOUR_QUERY.fullmatch(text)):
                     result=await dispatch_turn(event,gateway)
                     if result and result.get("action")=="skip":return True
@@ -597,6 +601,8 @@ async def dispatch_turn(event,gateway,**kwargs):
     try:
         result=await _dispatch_turn(event,gateway,**kwargs)
         deferred=not result or result.get('action')!='skip'
+        if not deferred:
+            turn_guard.settle(event.source.chat_id,event.message_id)
         return result
     finally:
         if not deferred and getattr(event,'_q_reaction_eligible',False):
@@ -616,6 +622,12 @@ async def _dispatch_turn(event,gateway,**kwargs):
             and not work.voice._QUIET.search(event.text or '')):
         adapter=gateway._delivery_adapter_for(event.source)
         start_reaction(adapter,str(event.source.chat_id),str(event.message_id),working_emoji(event.text))
+    if decision and decision.get("_quick")=="source_check":
+        try:
+            answer=await asyncio.wait_for(asyncio.to_thread(work.source_checks.read,decision['source']),9)
+        except (OSError,ValueError,TypeError,IndexError):
+            answer="I couldn’t verify the current figures in the original documentation."
+        decision=dict(_quick="status",text=answer,route="official_source",verbatim=True)
     if decision and decision.get("_quick")=="browser_control":
         chat=str(event.source.chat_id)
         with work.db() as c:
@@ -857,6 +869,13 @@ async def _dispatch_turn(event,gateway,**kwargs):
         # A missed reaction must not roll back an answer or cause a second write.
         if kind=="status" and not hasattr(gateway,"_delivery_adapter_for"):return failed_delivery()
     if kind=="status" and getattr(result,"success",False):
+        if "quote_data" in decision and getattr(result,"message_id",None):
+            try:
+                with work.db() as c:
+                    work.conversation.pointer(c,chat,mid,None,reply=event.reply_to_message_id)
+                    work.quotes.record(c,chat,mid,result.message_id,decision["quote_data"],visible,quick_math)
+            except (ValueError,sqlite3.Error):
+                memory.LOG.warning("Q quote receipt unavailable")
         if decision.get("skill") and getattr(result,"message_id",None):
             try:
                 with work.db() as c:
@@ -1151,6 +1170,19 @@ def incoming(event,gateway,**kwargs):
         if (plain and not getattr(raw,"quote",None) and (not event.reply_to_message_id or reply)
                 and 0<len(event.text or "")<=4000 and not work.SECRET.search(event.text)):
             text=event.text.strip()
+            turn_guard.remember(owner,event.message_id,text,reply)
+            if str(event.message_id).isdigit() and len(text)<=280 and text.isprintable():
+                if not reply and (source:=work.source_checks.match(text)):
+                    return dict(_quick="source_check",source=source)
+                data=work.quotes.parse(quick_math,text) if not reply else None
+                quote=(work.quotes.show(quick_math,data),data) if data else work.quotes.answer(
+                    work,quick_math,owner,event.message_id,text,reply,getattr(event,"reply_to_text",""))
+                if quote:
+                    answer,data=quote
+                    return dict(_quick="status",text=answer,quote_data=data,route="pricing",verbatim=True)
+                if not reply and (cost:=work.quotes.COST.fullmatch(text)):
+                    if answer:=quick_math.answer(cost[1]):
+                        return dict(_quick="status",text=answer,route="pricing")
             if reply and re.match(r"(?i)(?:that|wrong|you missed)",text):
                 with work.db() as c:
                     work.rapid.feedback(c,owner,reply,text)
@@ -1190,7 +1222,10 @@ def incoming(event,gateway,**kwargs):
             if not reply:
                 try:
                     local=work.rapid.lookup(work,owner,text)
-                    if local:return local
+                    if local:
+                        if turn_guard.pending(owner,event.message_id):
+                            return dict(_quick="status",text="An earlier scheduling change is still processing. The current list may be incomplete.",route="pending_change",verbatim=True)
+                        return local
                     if (work.rapid.SUMMARY.fullmatch(text) or work.rapid.GROUP.fullmatch(text)
                             or work.rapid.can_compose(text)):
                         return dict(_quick="brief")

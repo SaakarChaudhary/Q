@@ -1040,7 +1040,7 @@ def clock_reply(text):
 
 def dated_reminder(w,text,received,now):
     """Only explicit local clock times, leaving ambiguous or compound requests to Q."""
-    clock=r"(today|tomorrow) at (0?[1-9]|1[0-2])(?::([0-5]\d))?\s*([ap]m)(?: ist)?"
+    clock=r"(today|tomorrow|(?:on )?\d{1,2} [a-z]{3,9} \d{4}) at (0?[1-9]|1[0-2])(?::([0-5]\d))?\s*([ap]m)(?: ist)?"
     prefix=_REMINDER_PREFIX
     when=re.fullmatch(prefix+clock+r" (?:to|about) (.{1,280})",text.strip(),re.I)
     if when:
@@ -1052,7 +1052,13 @@ def dated_reminder(w,text,received,now):
     if not reminder_spec(w,"Remind me in 1 minute to "+body,received,now):return
     if re.search(r"(?i)\b(?:today|tomorrow|timezone|PST|EST|GMT|UTC|IST)\b|\d:\d",body):return
     base=received.astimezone(ZONE) if isinstance(received,datetime) and received.tzinfo else datetime.fromtimestamp(now,ZONE)
-    base+=timedelta(days=int(day.lower()=="tomorrow"))
+    if day.lower() in ("today","tomorrow"):
+        base+=timedelta(days=int(day.lower()=="tomorrow"))
+    else:
+        try:
+            base=datetime.strptime(day.lower().removeprefix("on "),"%d %B %Y").replace(tzinfo=ZONE)
+        except ValueError:
+            return
     hour=int(hour)%12+(12 if period.lower()=="pm" else 0)
     due=int(base.replace(hour=hour,minute=int(minute or 0),second=0,microsecond=0).timestamp())
     if due>now:return due,body

@@ -251,4 +251,4 @@ def work_update(root,text,now):
     row=max(rows,key=lambda r:r['revision'])
     day=time.strftime('%d %b %Y',time.gmtime(row['revision']/1e6))
     label='ChatGPT handoff' if source=='chatgpt' else 'Codex note'
-    return f"{label} · {selected['aliases'][0]} · {day}\n{row['text'][:400]}"
+    return f"{label} · {selected['aliases'][0]} · {day}\n{row['text'][:650]}"

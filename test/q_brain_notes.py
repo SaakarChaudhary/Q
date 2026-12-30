@@ -80,10 +80,10 @@ class Notes(unittest.TestCase):
         self.save("Activity", key="activity-123")
         self.save("Handwritten", source="Saakar")
         self.save("Other", kind="idea")
-        self.save("word " * 80 + "a")
+        self.save("word " * 130 + "a")
         self.assertEqual(self.rows(), [])
-        self.save("word " * 79 + "words")
-        self.assertEqual(len(self.rows()[0]["text"]), 400)
+        self.save("word " * 129 + "words")
+        self.assertEqual(len(self.rows()[0]["text"]), 650)
 
     def test_invalid(self):
         for n, extra in enumerate(("source: Codex\n", "private: true\n", "expires: never\n",

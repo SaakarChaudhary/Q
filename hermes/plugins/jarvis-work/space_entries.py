@@ -397,9 +397,14 @@ _ITEM=re.compile(r"(?i)(?:what does (?:my |the )?subscriptions(?: space)? (?:sho
 _RENEW=re.compile(r"(?i)when does (?:my )?(.{1,85}?) (?:subscription|plan) renew")
 
 
+_COMPARE=re.compile(r"(?i)which (?:subscription|plan) (?:is due|renews) (?:first|sooner|earlier)[ ,:]+([\w .+'-]{1,55}?) (?:or|vs\.?|and) ([\w .+'-]{1,55})")
+
+
 def lookup(text):
     text=text.strip().replace('’',"'").rstrip('?.! ')
     if _LIST.fullmatch(text):return 'list',''
+    match=_COMPARE.fullmatch(text)
+    if match:return 'compare',tuple(s.strip().casefold() for s in match.groups())
     match=_ITEM.fullmatch(text) or _RENEW.fullmatch(text)
     if match and re.fullmatch(r"[\w .+'-]+",match[1]) and not re.search(r'(?i)\b(?:and|then|or|instead|also|but)\b',match[1]):
         return 'item',match[1].strip().casefold()
@@ -416,6 +421,13 @@ def subscription_view(w,chat,anchor,request):
     items=page.get('entries',[])
     if page.get('total')!=len(items):return None
     rows=[item['fields'] for item in items]
+    if action=='compare':
+        pair=[]
+        for name in query:
+            matches=[r for r in rows if label(r)==name] or [r for r in rows if label(r).startswith(name+' ')]
+            if len(matches)!=1 or matches[0] in pair:return None
+            pair.append(matches[0])
+        rows=sorted(pair,key=lambda row:row['date'])
     if action=='item':
         rows=[r for r in rows if label(r)==query]
         if len(rows)!=1:return None
@@ -428,5 +440,15 @@ def subscription_view(w,chat,anchor,request):
         date=datetime.date.fromisoformat(row['date']).strftime('%d %b %Y')
         unit='₹' if row['currency']=='INR' else row['currency']+' '
         lines.append(f"{row['name']} · {unit}{row['amount']} {row['cycle']} · {date}")
+    if action=='compare':
+        today=datetime.datetime.now(w.continuity.ZONE).date()
+        if datetime.date.fromisoformat(rows[0]['date'])<today:
+            header='The earlier saved date has passed. I’d need an updated renewal date to compare the next charges.'
+        elif rows[0]['date']==rows[1]['date']:
+            header='Both have the same saved renewal date.'
+        else:
+            header=rows[0]['name']+' is due sooner according to Subscriptions.'
+        answer=header+'\n'+'\n'.join(lines)
+        return answer if len(answer)<=3000 and not w.SECRET.search(answer) else None
     answer="Saved in Subscriptions\n"+'\n'.join(lines)
     if len(answer)<=3000 and not w.SECRET.search(answer):return answer

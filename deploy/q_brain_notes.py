@@ -111,7 +111,7 @@ def _parse(data, project, kind, match):
     revision = int(created.timestamp()) * 1_000_000 + created.microsecond
     if revision <= 0:
         return
-    visible = len(summary) <= 400 and not any(_blocked(v) for v in [summary, *topics, *details.values()])
+    visible = not any(_blocked(v) for v in [summary, *topics, *details.values()])
     return targets, visible, dict(id=uid, revision=revision, text=summary,
                                   expires=expires, kind=kind, source=source.lower())
 

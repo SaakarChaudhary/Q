@@ -75,6 +75,45 @@ class Gateway(unittest.IsolatedAsyncioTestCase):
         with self.work.db() as c:
             self.assertEqual(3,c.execute("select count(*) from conversation_turns join conversation_outputs using(chat,anchor) where partial=0").fetchone()[0])
 
+    async def test_current_quote_and_pending_schedule(self):
+        await self.ask(101,"60 calls a day, 22 days, 3 mins each at ₹3.68 per min, 35% margin")
+        await self.ask(103,"20 calls a day, 20 days, 6 mins each at ₹4 per min, 40% margin")
+        await self.ask(105,"what’s the difference between margin and markup on that quote?")
+        self.assertIn("₹16,000",self.answers[-1][1])
+        self.assertIn("66.67%",self.answers[-1][1])
+        await self.ask(107,"what should i charge for 20 calls a day, 20 days, 4 mins each at ₹3 per min, 30% margin?")
+        self.assertIn("₹6,857.15",self.answers[-1][1])
+        await self.ask(109,"what if it’s 30 calls a day instead? keep the rest the same")
+        self.assertIn("₹10,285.72",self.answers[-1][1])
+        await self.ask(111,"what’s the most recent price we calculated at 30 calls per day, and how much was left after costs?")
+        self.assertIn("₹3,085.72",self.answers[-1][1])
+        self.assertIn("₹3,100.00",self.answers[-1][1])
+        await self.ask(113,"what does 15 minutes at ₹2.40 per minute cost me?")
+        self.assertIn("₹36",self.answers[-1][1])
+        self.plugin.incoming(self.event(115,"remind me next Thursday to check the samples"),self.gateway)
+        await self.ask(117,"show my upcoming reminders")
+        self.assertIn("processing",self.answers[-1][1])
+        self.plugin.turn_guard.settle("777",115)
+        await self.ask(119,"remind me on 7 january 2097 at 4 pm to check the samples")
+        await self.ask(121,"show my upcoming reminders")
+        self.assertIn("check the samples",self.answers[-1][1].lower())
+
+    async def test_primary_sources_and_empty_browser(self):
+        source=self.work.source_checks
+        docs={source.TELEGRAM:'<h4 name="sendvoice">.OGG OPUS .MP3 .M4A voice messages of up to 50 MB in size<h4>100 MB',
+              source.README:'30–38 MiB gzipped, 120 MiB in RAM. x86_64 AVX',
+              source.CARD+'/raw/main/README.md':'100 MiB in RAM'}
+        with patch.object(source,'fetch',side_effect=docs.get):
+            await self.ask(125,"can you check the telegram bot api docs and tell me the size cap and formats for sendVoice?")
+            self.assertIn("50 MB",self.answers[-1][1])
+            await self.ask(127,"can you recheck the tinyasr readme for the ram figure?")
+            self.assertIn("120 MiB",self.answers[-1][1])
+            self.assertIn("100 MiB",self.answers[-1][1])
+            self.assertIsNone(source.match("check tinyasr memory and send it to my team"))
+        self.plugin._browser=Obj(reader=Obj(lock=threading.RLock(),load=lambda chat:[]))
+        await self.ask(129,"what page is open in your browser?")
+        self.assertIn("No public page",self.answers[-1][1])
+
     async def test_task_receipts(self):
         for mid in (91,93):
             await self.ask(mid,'add comparing the samples as a task for tomorrow')
