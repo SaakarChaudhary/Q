@@ -411,6 +411,8 @@ def install_dialogue(gateway,src):
             try:
                 with work.db() as c:
                     work.followups.record(c,chat,reply_to,result.message_id,prepared)
+                if not (isinstance(metadata,dict) and metadata.get("_interim_send")):
+                    work.followups.launch(work,memory,chat,reply_to,result.message_id,prepared)
             except (ValueError,sqlite3.Error,OSError):
                 memory.LOG.warning("Q follow-up evidence unavailable")
         if (str(chat_id)==chat and reply_to and getattr(result,"success",False)
@@ -613,10 +615,13 @@ def progress(chat,mid,tool_name,result,status):
 
 def progress_hook(tool_name=None,result=None,status="",**kwargs):
     performance.tool(tool_name=tool_name,**kwargs)
-    if not _PROGRESS or tool_name not in _PROGRESS_STAGES:return
+    if tool_name not in _PROGRESS_STAGES:return
     try:
         origin,chat,mid=identity()
-        if origin=="q":progress(chat,mid,tool_name,result,status)
+        if origin=="q":
+            if tool_name in ("web_search","web_extract"):
+                work.followups.capture(work,chat,mid,tool_name,result,status)
+            if _PROGRESS:progress(chat,mid,tool_name,result,status)
     except (ValueError,ImportError,OSError,RuntimeError,TypeError,AttributeError):
         return
 
@@ -689,6 +694,13 @@ async def _dispatch_turn(event,gateway,**kwargs):
             and not work.voice._QUIET.search(event.text or '')):
         adapter=gateway._delivery_adapter_for(event.source)
         start_reaction(adapter,str(event.source.chat_id),str(event.message_id),working_emoji(event.text))
+    if decision and decision.get("_quick")=="clarify_term":
+        try:
+            answer=await asyncio.wait_for(asyncio.to_thread(work.followups.clarify,work,memory,event.text,decision["plan"]),5)
+        except Exception:
+            answer=None
+        if not answer:return
+        decision=dict(_quick="status",text=answer,route="evidence_definition",verbatim=True)
     if decision and decision.get("_quick")=="public_read":
         chat=str(event.source.chat_id)
         answer=await work.quick_reads.run(work,memory,chat,decision["entry"])
@@ -949,6 +961,12 @@ async def _dispatch_turn(event,gateway,**kwargs):
     if kind=="status" and getattr(result,"success",False):
         if decision.get("route") in ("public_read","prepared_followup"):
             work.quick_reads.remember(chat,getattr(result,"message_id",None),decision["entry"])
+            if decision.get("route")=="public_read" and getattr(result,"message_id",None):
+                entry=decision["entry"]
+                art=work.followups.prepare(work,chat,mid,visible)
+                if art and entry.get("rows"):
+                    art[2].extend([[url,title+" "+body] for _,url,title,body in entry["rows"]])
+                    work.followups.launch(work,memory,chat,mid,result.message_id,art)
         if "quote_data" in decision and getattr(result,"message_id",None):
             try:
                 with work.db() as c:
@@ -1254,6 +1272,8 @@ def incoming(event,gateway,**kwargs):
                 and 0<len(event.text or "")<=4000 and not work.SECRET.search(event.text)):
             text=event.text.strip()
             turn_guard.remember(owner,event.message_id,text,reply)
+            if not reply and str(event.message_id).isdigit() and text.isprintable():
+                work.followups.request(work,owner,event.message_id,text)
             if not reply and str(event.message_id).isdigit() and text.isprintable() and separate_busy_turn(event,owner):
                 if adaptive.greeting(text):
                     return dict(_quick="status",text=adaptive.salute(text),route="greeting")
@@ -1318,6 +1338,12 @@ def incoming(event,gateway,**kwargs):
                         if turn_guard.pending(owner,event.message_id):
                             return dict(_quick="status",text="An earlier scheduling change is still processing. The current list may be incomplete.",route="pending_change",verbatim=True)
                         return local
+                    if work.followups._READ.match(text) and not getattr(raw,"quote",None):
+                        plan=work.followups.select(work,owner,event.message_id,text)
+                        if plan and plan["answer"]:
+                            return dict(_quick="status",text=plan["answer"],route="researched_followup",verbatim=True)
+                        if plan and plan["sources"] and not plan["task"] and work.followups._DEFINITION.fullmatch(text):
+                            return dict(_quick="clarify_term",plan=plan)
                     if (work.rapid.SUMMARY.fullmatch(text) or work.rapid.GROUP.fullmatch(text)
                             or work.rapid.can_compose(text)):
                         return dict(_quick="brief")
@@ -2095,6 +2121,7 @@ def before_turn(**kwargs):
             with work.db(readonly=True) as c:
                 turn=c.execute("SELECT reply,partial FROM conversation_turns WHERE chat=? AND anchor=?",(chat,anchor)).fetchone()
             if turn and not turn["partial"]:
+                work.followups.request(work,chat,anchor,message)
                 plan=work.followups.select(work,chat,anchor,message,turn["reply"] or "")
                 if plan:
                     result["context"]+=work.followups.context(plan)
@@ -2304,8 +2331,6 @@ def recovery_hint(*,tool_name,args,result,status="",**kwargs):
                 if fallback:return fallback
         origin,chat,anchor=identity()
         if origin=="q":
-            if tool_name in ("web_search","web_extract"):
-                work.followups.capture(work,chat,anchor,tool_name,result,status)
             if selection:
                 try:
                     selection.observe(chat,anchor,tool_name,args or {},result,status)

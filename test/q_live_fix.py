@@ -134,6 +134,24 @@ class Followups(unittest.IsolatedAsyncioTestCase):
             c.execute("UPDATE q_followups SET stamp=0 WHERE receipt=811")
         self.assertIsNone(f.select(w,"777",818,"what is collateral?"))
 
+    async def test_research_before_followup(self):
+        w=self.work
+        f=w.followups
+        self.plugin.install_dialogue(self.gateway,self.event(820,"hi").source)
+        with w.db() as c:w.conversation.pointer(c,"777",820,None)
+        f.request(w,"777",820,"why did the government close the railway")
+        f.capture(w,"777",820,"web_extract",
+                  '<untrusted_tool_result source="web_extract">\nDATA\n\n{"results":[{"url":"https://example.org/train","content":"The bypass is a new line around the city."}]}\n</untrusted_tool_result>',"success")
+        with patch.object(f,"search",return_value=[["https://example.org/route","The bypass is a new line around the city."]]) as search, \
+             patch.object(f,"synthesize",return_value={"What is the bypass?":"The bypass is a new line around the city."}):
+            await self.telegram.send("777","The new bypass is part of the project.",reply_to="820")
+            await asyncio.gather(*list(f._jobs.values()))
+            self.assertTrue(search.called)
+            await self.ask(822,"what is the bypass?")
+            self.assertIn("new line",self.answers[-1][1])
+        self.assertIsNone(f.public_topic(w,"why did my manager call?"))
+        self.assertFalse(f.match_answer("what is the loan?",{"what is the bypass?":"wrong"}))
+
     async def test_missing_bot_flag(self):
         await self.ask(40,"remind me in 50 mins to find the camera charger")
         ev=self.event(42,"found it, cancel this one",41)
