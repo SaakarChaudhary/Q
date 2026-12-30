@@ -402,7 +402,17 @@ def install_dialogue(gateway,src):
             # A real reply or progress update wins the race with the delayed acknowledgement.
             pending=adapter._q_ack_tasks.pop(str(reply_to),None)
             if pending:pending.cancel()
+        prepared=None
+        if str(chat_id)==chat:
+            try:prepared=work.followups.prepare(work,chat,reply_to,content)
+            except (ValueError,OSError,TypeError):pass
         result=await original(chat_id,content,reply_to=reply_to,metadata=metadata,**options)
+        if prepared and getattr(result,"success",False) and getattr(result,"message_id",None):
+            try:
+                with work.db() as c:
+                    work.followups.record(c,chat,reply_to,result.message_id,prepared)
+            except (ValueError,sqlite3.Error,OSError):
+                memory.LOG.warning("Q follow-up evidence unavailable")
         if (str(chat_id)==chat and reply_to and getattr(result,"success",False)
                 and isinstance(metadata,dict) and metadata.get("_interim_send")):
             pending_reaction=adapter._q_reactions.get(str(reply_to))
@@ -2080,6 +2090,18 @@ def before_turn(**kwargs):
         result["context"]=result.get("context","")+" For visual VM tasks use q_desktop look and review the actual image before input. Use the new frame after every action. Input must stay inside the offline guest. For this request run commands only with q_vm(action=run,command=...). The host shell is a different machine. Never substitute it or use q_computer for VM checks."
     if not result or origin!="q":
         return result
+    if not kwargs.get("parent_session_id") and isinstance(message,str):
+        try:
+            with work.db(readonly=True) as c:
+                turn=c.execute("SELECT reply,partial FROM conversation_turns WHERE chat=? AND anchor=?",(chat,anchor)).fetchone()
+            if turn and not turn["partial"]:
+                plan=work.followups.select(work,chat,anchor,message,turn["reply"] or "")
+                if plan:
+                    result["context"]+=work.followups.context(plan)
+                    memory.LOG.info("Q follow-up evidence type=%s matched=%s sources=%d",
+                                    plan["category"],plan["matched"],len(plan["sources"]))
+        except (ValueError,TypeError,sqlite3.Error,OSError):
+            memory.LOG.warning("Q prepared context unavailable")
     guide=_audience_hints.get((chat,str(anchor)))
     if guide is None:guide=audience.begin(chat,anchor,message)
     result["context"]+=guide
@@ -2282,6 +2304,8 @@ def recovery_hint(*,tool_name,args,result,status="",**kwargs):
                 if fallback:return fallback
         origin,chat,anchor=identity()
         if origin=="q":
+            if tool_name in ("web_search","web_extract"):
+                work.followups.capture(work,chat,anchor,tool_name,result,status)
             if selection:
                 try:
                     selection.observe(chat,anchor,tool_name,args or {},result,status)

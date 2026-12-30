@@ -93,6 +93,11 @@ def redirect(gateway,event,owner,change):
 def start(owner,mid,text):
     cached=_recent.pop(owner,None)
     follow=followup(text)
+    if cached and not follow:
+        match=re.fullmatch(r"(?i)(?:what(?:'s| is|s) |what do you mean by |explain |what does )(.{1,65}?)(?: mean)?[?.!]*",text.strip().replace("’","'"))
+        if match:
+            key="term:"+match[1].casefold()
+            if key in cached["prepared"]:follow=key
     if follow and cached and int(mid)==cached["receipt"]+1 and time.monotonic()-cached["stamp"]<180:
         name=cached["name"]
         rows=cached["rows"]
@@ -156,26 +161,29 @@ def summarize(w,memory,name,rows,question=""):
             "Return one or two short lines, each starting with its source number and a space. "
             "No links, headings or other numbers before the source number.")
     if not question:
-        prompt+=(" After the answer, prepare up to two likely follow-ups from the same evidence whenever supported. "
-                 "Use a separate line starting with why, who or when, then a space, source number and one "
-                 "self-contained sentence. Use why for the implications, who for the people or groups "
-                 "involved and when for the sequence of events. Omit unsupported details.")
+        prompt+=(" After the answer, prepare useful follow-ups from the evidence. "
+                 "Use a separate line with why, who or when, a space, source number and one sentence. "
+                 "For a specific term, figure or claim introduced in your answer, use a line of the form "
+                 "term:exact phrase | source number and one sentence explaining it. Include each relevant "
+                 "term once. Omit unsupported details. Keep the main answer first.")
         prediction=memory.predicted_questions(w,name)
         if prediction:
             prompt+=" Prefer these follow-up types in order: "+", ".join(prediction)+"."
     result=call_llm(provider=model["provider"],model=model["default"],
                     messages=[dict(role="system",content=prompt),dict(role="user",content=json.dumps(
                         dict(topic=name,question=question or name,records=evidence),ensure_ascii=False))],
-                    reasoning_config={"effort":"none"},max_tokens=290,timeout=6)
+                    reasoning_config={"effort":"none"},max_tokens=520,timeout=7)
     choice=result.choices[0]
-    if choice.finish_reason=="length":return
     lines=choice.message.content.strip().splitlines()
-    if not 1<=len(lines)<=4:return
+    if choice.finish_reason=="length":lines=lines[:-1]
+    if not lines:return
     answer=[]
     prepared={}
     for line in lines:
-        match=re.fullmatch(r"(?:(why|who|when) )?(\d) (.{15,400})",line.strip(),re.I)
-        if not match or not 1<=int(match[2])<=len(rows):return
+        match=re.fullmatch(r"(?:(why|who|when|term:[^|]{1,65} \|) )?(\d) (.{15,400})",line.strip(),re.I)
+        if not match or not 1<=int(match[2])<=len(rows):
+            if answer:continue
+            return
         domain,url,title,body=rows[int(match[2])-1]
         fact=match[3]
         if (not memory.safe(w,fact) or re.search(r"(?i)https?://|MEDIA:|[\[\]<>]",fact)
@@ -183,9 +191,13 @@ def summarize(w,memory,name,rows,question=""):
             if match[1]:continue
             return
         content=f"{fact} [{domain}]({url})"
-        if match[1] and len(prepared)<2:prepared[match[1].lower()]=content
-        elif match[1]:continue
-        else:answer.append(content)
+        if not match[1]:
+            answer.append(content)
+        elif match[1].lower().startswith("term:"):
+            term=match[1][5:-1].strip().casefold()
+            if term in " ".join(answer).casefold() and term in (title+" "+body).casefold():
+                prepared["term:"+term]=content
+        else:prepared[match[1].lower()]=content
     if not 1<=len(answer)<=2:return
     return "\n".join(answer),prepared
 

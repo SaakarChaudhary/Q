@@ -58,6 +58,7 @@ personal_tasks=component("personal_tasks")
 rapid=component("rapid")
 quotes=component("quotes")
 quick_reads=component("quick_reads")
+followups=component("followups")
 source_checks=component("source_checks")
 draft_consent=component("draft_consent")
 space_entries=component("space_entries")
@@ -230,6 +231,7 @@ def db(*,readonly=False):
                 personal_tasks.init(con)
                 rapid.schema(con)
                 quotes.schema(con)
+                followups.schema(con)
                 _track_reminders(con)
                 version=con.execute("PRAGMA schema_version").fetchone()[0]
                 con.commit()
@@ -1038,6 +1040,9 @@ def record_delivery(d,status,receipt=None):
             journey.delivered(c,d,status,receipt,int(time.time()))
             if status=="accepted" and receipt:
                 initiative.prepare(globals_adapter(),c,d,int(time.time()))
+                if d["channel"]=="telegram" and d["target"]==owner():
+                    prepared=followups.prepare(globals_adapter(),d["target"],d.get("anchor"),d["body"])
+                    followups.record(c,d["target"],d.get("anchor"),receipt,prepared,d["task"],d["revision"])
         except (sqlite3.Error,TypeError,KeyError,ValueError):
             pass  # A receipt must survive telemetry failure.
         if d["channel"]=="whatsapp" and status!="accepted":

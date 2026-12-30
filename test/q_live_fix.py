@@ -111,6 +111,29 @@ class Followups(unittest.IsolatedAsyncioTestCase):
         await self.ask(703,"build me a comparison table with sources, no updates")
         self.assertFalse(self.plugin._PROGRESS)
 
+    async def test_unbounded_fact_preparation_and_revisions(self):
+        w=self.work
+        f=w.followups
+        self.plugin.install_dialogue(self.gateway,self.event(810,"hi").source)
+        with w.db() as c:
+            w.conversation.pointer(c,"777",810,None)
+        f.capture(w,"777",810,"web_search",{"data":{"web":[{"title":"Public report","description":"The interest rate is fixed.","url":"https://example.org/report"}]}},"ok")
+        await self.telegram.send("777","The loan has a fixed interest rate, a $15.7 billion ceiling, 20% collateral, a June 12 deadline, a 4-year term and a guarantee.",reply_to="810")
+        with w.db() as c:
+            import json
+            rows=json.loads(c.execute("SELECT branches FROM q_followups WHERE receipt=811").fetchone()[0])
+            self.assertGreater(len(rows),5)
+        q=f.select(w,"777",816,"what is collateral?")
+        self.assertTrue(q["matched"])
+        self.assertEqual(q["sources"][0][0],"https://example.org/report")
+        self.assertIsNone(f.select(w,"888",817,"what is collateral?"))
+        self.assertIsNone(f.select(w,"777",817,"what is collateral and send an email?"))
+        self.assertIsNone(f.select(w,"777",817,"what is the password?"))
+        self.assertIsNone(f.select(w,"777",817,"what is collateral?",reply="809"))
+        with w.db() as c:
+            c.execute("UPDATE q_followups SET stamp=0 WHERE receipt=811")
+        self.assertIsNone(f.select(w,"777",818,"what is collateral?"))
+
     async def test_missing_bot_flag(self):
         await self.ask(40,"remind me in 50 mins to find the camera charger")
         ev=self.event(42,"found it, cancel this one",41)
