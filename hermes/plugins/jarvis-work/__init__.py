@@ -272,14 +272,7 @@ def install_busy_boundaries(adapter,owner):
 
 
 def working_emoji(text):
-    text=text or ""
-    if re.search(r"(?i)\b(?:draft|write|rewrite|summari[sz]e|summerise|compose|translate|edit)\b",text):
-        return "✍"
-    if re.search(r"(?i)\b(?:compare|analy[sz]e|debug|diagnose|why|decide|plan|think)\b",text):
-        return "🤔"
-    if re.search(r"(?i)\b(?:check|find|review|look|search|research|read|verify|inspect|scan)\b",text):
-        return "👀"
-    return "👍" if work.voice.acknowledgement(text) else "👀"
+    return "👍"
 
 
 def finish_reaction(adapter,mid):
@@ -352,6 +345,15 @@ def install_dialogue(gateway,src):
     adapter._q_reply_clocks={}
     adapter._q_ack_tasks={}
     adapter._q_reactions={}
+    start=getattr(adapter,"on_processing_start",None)
+    if callable(start):
+        async def starting(event):
+            src=event.source
+            if (str(src.chat_id)==chat and str(src.user_id)==chat and src.profile=="q"
+                    and src.chat_type=="dm"):
+                return
+            return await start(event)
+        adapter.on_processing_start=starting
     complete=getattr(adapter,"on_processing_complete",None)
     if callable(complete):
         async def completed(event,outcome):
@@ -648,7 +650,7 @@ async def _dispatch_turn(event,gateway,**kwargs):
         if notice:
             schedule_ack(gateway._delivery_adapter_for(event.source),str(event.source.chat_id),
                          str(event.message_id),timing[0],notice)
-    if (decision and decision.get("_quick") in ("app","status","refresh_agenda")
+    if (decision and decision.get("_quick") in ("app","status","refresh_agenda","calendar_hour")
             and not event.reply_to_message_id):
         # A direct route bypasses the normal model turn. Pin neutral focus
         # so a later pronoun cannot silently select an older topic.
@@ -662,6 +664,13 @@ async def _dispatch_turn(event,gateway,**kwargs):
         if result.get("status")=="accepted":
             return {"action":"skip","reason":"Spaces launched"}
         decision={"_quick":"status","text":"I couldn't verify the Spaces launcher. Check the chat before retrying.","route":"spaces"}
+    if decision and decision.get("_quick")=="calendar_hour":
+        try:
+            answer=await asyncio.wait_for(asyncio.to_thread(
+                _thread_call,work.connected.calendar_hour,work,decision["both"]),timeout=18)
+        except Exception:
+            answer="I couldn’t verify your calendars for the next hour."
+        decision=dict(_quick="status",text=answer,route="calendar_hour")
     if decision and decision.get("_quick")=="refresh_agenda":
         answer=await fresh_agenda(event,decision["query"])
         if not answer:
@@ -1079,6 +1088,8 @@ def incoming(event,gateway,**kwargs):
     if origin=='q':
         if (plain and not event.reply_to_message_id and not getattr(raw,"quote",None)
                 and 0<len(event.text or "")<=4000 and not work.SECRET.search(event.text)):
+            if work.connected.HOUR_QUERY.fullmatch(event.text.strip()):
+                return dict(_quick="calendar_hour",both=bool(re.search(r"\bboth\b",event.text,re.I)))
             try:
                 response=work.personal_tasks.telegram(work,event.message_id,event.text)
             except (ValueError,sqlite3.Error):

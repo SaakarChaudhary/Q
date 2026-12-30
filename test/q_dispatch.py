@@ -83,6 +83,19 @@ class Gateway(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(1,c.execute('select count(*) from personal_tasks').fetchone()[0])
             self.assertEqual(2,c.execute('select count(*) from conversation_turns join conversation_outputs using(chat,anchor) where partial=0').fetchone()[0])
 
+    async def test_calendar_hour(self):
+        question = "can you check both my google calendars and see if i have a meeting in the next hour?"
+        connection = self.work.connected
+        with patch.object(connection,"google",return_value=Obj(accounts=["a","b"])), \
+             patch.object(connection,"primary_calendar_window",return_value=dict(events=[],partial=False)) as read:
+            await self.ask(91,question)
+            self.assertIn("No events on both Google calendars",self.answers[-1][1])
+            self.assertEqual(read.call_count,2)
+            read.side_effect = [dict(events=[],partial=False),TimeoutError()]
+            await self.ask(93,question)
+            self.assertIn("unavailable",self.answers[-1][1])
+            self.assertIsNone(self.plugin.incoming(self.event(95,question.rstrip("?")+" and email me"),self.gateway))
+
     async def test_direct_controls(self):
         browser=Obj(execute=lambda chat,args:dict(untrusted_routes=[]))
         self.plugin._browser=Obj(reader=browser)
@@ -304,7 +317,7 @@ class Gateway(unittest.IsolatedAsyncioTestCase):
         await asyncio.sleep(.05)
         self.assertEqual(self.answers,[])
         self.assertEqual([c.args for c in react.await_args_list],
-                         [('777','8001','👀'),('777','8002','✍')])
+                         [('777','8001','👍'),('777','8002','👍')])
         first=self.telegram._q_reactions['8001']['task']
         second=self.telegram._q_reactions['8002']['task']
         await self.telegram.send('777','Checking',reply_to='8001',metadata={'_interim_send':True})
@@ -351,7 +364,7 @@ class Gateway(unittest.IsolatedAsyncioTestCase):
         await self.telegram.on_processing_complete(ev,'cancelled')
         finish.set()
         await asyncio.wait_for(job,.5)
-        self.assertEqual([c.args[2] for c in self.telegram._set_reaction.await_args_list],['🤔',[]])
+        self.assertEqual([c.args[2] for c in self.telegram._set_reaction.await_args_list],['👍',[]])
         original.assert_not_awaited()
         ev.source.chat_id='888'
         await self.telegram.on_processing_complete(ev,'success')
@@ -364,7 +377,7 @@ class Gateway(unittest.IsolatedAsyncioTestCase):
             await self.ask(mid,text,raw_message=raw)
         self.assertFalse(self.telegram._q_reactions)
         self.assertEqual(self.plugin.working_emoji('Build me a calendar'),'👍')
-        self.assertEqual(self.plugin.working_emoji('Hi Q can you summerise the outlook'),'✍')
+        self.assertEqual(self.plugin.working_emoji('Hi Q can you summerise the outlook'),'👍')
 
     async def test_voice_and_quiet_requests(self):
         voice=self.work.voice

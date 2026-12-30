@@ -92,6 +92,56 @@ def primary_calendar_window(client, acct, window):
     return {"events":events,"partial":True}
 
 
+HOUR_QUERY = re.compile(
+    r"(?i)(?:(?:can|could|would) you |please )?"
+    r"(?:(?:check|look at) (?:both (?:of )?)?(?:my )?(?:google )?calendars? (?:and |to )?(?:see |tell me )?(?:if )?)?"
+    r"(?:(?:do i|i) have (?:a |any )?(?:meetings?|events?)|am i free|i(?: am|[’']m) free|"
+    r"(?:any |what )?(?:meetings?|events?)|what(?:[’']s| is) on my calendar) "
+    r"(?:in|for|over) the next (?:hour|60 minutes)[?.!]?"
+)
+
+
+def calendar_hour(w, both):
+    """Only claim an empty window after a complete read of every primary calendar."""
+    from datetime import datetime, timedelta
+    from concurrent.futures import ThreadPoolExecutor
+    now = datetime.now(w.continuity.ZONE)
+    end = now + timedelta(hours=1)
+    window = (now.isoformat(), end.isoformat())
+    client = google()
+    accounts = list(dict.fromkeys(client.accounts))
+    if not accounts or (both and len(accounts) != 2):
+        return "I couldn’t verify the requested calendars."
+
+    def read(account):
+        try:
+            return primary_calendar_window(client, account, window)
+        except Exception:
+            return {"events": [], "partial": True}
+
+    with ThreadPoolExecutor(max_workers=min(4,len(accounts))) as pool:
+        pages = list(pool.map(read,accounts))
+    events, malformed = w.continuity.agenda_events(w,now,[page["events"] for page in pages],end)
+    partial = malformed or any(page["partial"] for page in pages)
+
+    def clock(value):
+        return value.strftime("%I:%M %p").lstrip("0").lower()
+
+    span = f"{clock(now)} to {clock(end)} IST"
+    scope = "both Google calendars" if len(accounts)==2 else f"{len(accounts)} Google calendar"+("s" if len(accounts)>1 else "")
+    if not events and not partial:
+        return f"No events on {scope} from {span}."
+    lines = [f"From {span}"]
+    for start,stop,day,title,busy in events[:5]:
+        label = "All Day" if day else clock(datetime.fromtimestamp(start,w.continuity.ZONE))
+        lines.append(f"{label} · {title}")
+    if len(events)>5:
+        lines.append(f"Plus {len(events)-5} more.")
+    if partial:
+        lines.append("Some calendar data was unavailable. I can’t confirm the full hour.")
+    return "\n".join(lines)
+
+
 def calendar_on(client,acct,account,event_id,changes=None,*,create=False,window=None):
     if (create or changes) and getattr(client, "_profile_cache", None) is not None:
         raise ValueError("Screening connections are read-only")

@@ -6,3 +6,5 @@ button {font-weight:600;cursor:pointer;touch-action:manipulation;transition:opac
 
 button{min-width:var(--q-hit);transition:opacity 100ms,transform .25s ease;transition-timing-function:var(--q-spring,ease)}
 button:enabled:active{transform:scale(.98)}
+
+button {border-radius:22px;letter-spacing:-.02em}

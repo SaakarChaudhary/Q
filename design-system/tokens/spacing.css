@@ -1,4 +1,4 @@
-:root{--q-unit:4px;--q-gap:16px;--q-radius:18px;--q-hit:44px}
+:root{--q-unit:4px;--q-gap:16px;--q-radius:20px;--q-hit:44px}
   .q-page {width:min(100%,880px);margin-inline:auto;padding:clamp(16px,4vw,32px)}
   .q-stack {display:grid;grid-template-columns:minmax(0,1fr);gap:var(--q-gap)}
   .q-row {display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px}

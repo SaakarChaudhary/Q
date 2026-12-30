@@ -99,7 +99,7 @@
         return;
       }
       const form = node('form');
-      const noun = item.personal?'task':'reminder';
+      const noun = item.personal?'Task':'Reminder';
       form.append(node('h2','',labelOf(action)+' '+(batch.length?batch.length+' '+noun+'s':noun)),
         node('p','',batch.length?'Apply to all selected '+noun+'s.':item.title));
       function field(label,type,value) {
@@ -120,24 +120,24 @@
         }
         if (item.personal) {
           initial = batch.length?'':item.deadline?.slice(0,10) || '';
-          due = field('Due date','date',initial);
+          due = field('Due Date','date',initial);
           const alarm = !batch.length && item.at ? new Date(item.at) : null;
           initialAlert = alarm ? new Date(+alarm-alarm.getTimezoneOffset()*60000).toISOString().slice(0,16) : '';
-          alert = field('Reminder in '+lastZone,'datetime-local',initialAlert);
+          alert = field('Reminder In '+lastZone,'datetime-local',initialAlert);
           due.required = false;
           alert.required = false;
         } else {
         const d = date(item.due);
         initial = new Date(+d - d.getTimezoneOffset()*60000).toISOString().slice(0,16);
-        due = field('Due in ' + lastZone,'datetime-local',initial);
+        due = field('Due In ' + lastZone,'datetime-local',initial);
         }
       }
       const error = node('div','qr-info');
       error.setAttribute('role','alert');
-      const back = node('button','','Go back');
+      const back = node('button','','Go Back');
       back.type = 'button';
       back.onclick = () => dialog.close();
-      const submit = node('button','qr-submit',action==='edit' ? 'Save changes' : 'Confirm '+action);
+      const submit = node('button','qr-submit',action==='edit' ? 'Save Changes' : 'Confirm '+labelOf(action));
       const buttons = node('div','qr-controls');
       buttons.append(back,submit);
       form.append(error,buttons);
@@ -232,11 +232,11 @@
         const late = active(item) && item.due !== null && item.due < asOf;
         const entry = node('div', 'qr-row');
         entry.setAttribute('role', 'listitem');
-        const title = node('div', 'qr-title', item.title.trim() || 'Untitled reminder');
+        const title = node('div', 'qr-title', item.title.trim() || 'Untitled Reminder');
         title.dir = 'auto';
         const info = node('div', 'qr-info');
         if (item.personal) {
-          info.append('Task · '+item.source+' · '+(item.deadline?'Due '+item.deadline.slice(0,10):'No deadline'));
+          info.append('Task · '+item.source+' · '+(item.deadline?'Due '+item.deadline.slice(0,10):'No Deadline'));
           if (item.at) info.append(' · Reminder '+calendar.format(new Date(item.at))+' '+clock.format(new Date(item.at)));
           if (item.alert_status==='blocked') info.append(' · Reminder failed');
         } else if (item.due === null) {
@@ -291,7 +291,7 @@
         let list;
         for (const item of records) {
           const due = item.due === null ? date(item.changed) : date(item.due);
-          const day = due?.toDateString() ?? 'No due date';
+          const day = due?.toDateString() ?? 'No Due Date';
           if (day !== previous) {
             previous = day;
             const name = due ? relative.get(day) || weekday.format(due) : day;
@@ -308,7 +308,7 @@
       const editable=upcoming.filter(i=>i.actions?.includes('edit'));
       if (!past && editable.length) {
         const toolbar=node('div','qr-controls');
-        const all=node('button','',selected.size===editable.length?'Clear selection':'Select all');
+        const all=node('button','',selected.size===editable.length?'Clear Selection':'Select All');
         all.onclick=()=>{
           if (selected.size===editable.length) selected.clear();
           else editable.forEach(i=>selected.set(i.id,i.revision));
@@ -318,7 +318,7 @@
         const batch=editable.filter(i=>selected.has(i.id));
         if (batch.length) {
           for (const action of ['edit',isTasks?'complete':'cancel']) {
-            const button=node('button','',(action==='edit'?'Bulk edit':labelOf(action))+' ('+batch.length+')');
+            const button=node('button','',(action==='edit'?'Bulk Edit':labelOf(action))+' ('+batch.length+')');
             button.onclick=()=>edit(batch[0],action,batch);
             toolbar.append(button);
           }
@@ -328,7 +328,7 @@
       groups(past ? history : upcoming, past);
       if (!fragment.childElementCount) {
         const empty = node('div', 'qr-empty');
-        empty.append(node('strong', '', past ? 'No history yet' : (isTasks?'No active tasks':'No active reminders')),
+        empty.append(node('strong', '', past ? 'No History Yet' : (isTasks?'No Active Tasks':'No Active Reminders')),
           past ? (isTasks?'Completed tasks will appear here.':'Past reminders will appear here.') : (isTasks?'Ask Q to add a task.':'Ask Q to set a reminder.'));
         fragment.append(empty);
       }

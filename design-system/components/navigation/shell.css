@@ -1,8 +1,8 @@
 header:not([hidden]) {
   display:grid;grid-template-columns:minmax(104px,1fr) minmax(0,max-content) minmax(104px,1fr);align-items:center;
-  gap:8px;padding:6px 12px;min-height:56px;flex-shrink:0;
+  gap:8px;padding:10px 16px;min-height:64px;flex-shrink:0;
 }
-#back {justify-self:start;gap:2px;padding:0 13px 0 8px;font:500 1rem/1.25 var(--q-family)}
+#back {justify-self:start;gap:4px;padding:0 16px 0 8px;font:500 1.0625rem/1.25 var(--q-family)}
 #more {justify-self:end;width:44px;height:44px}
 #title {display:block;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
   text-align:center;font:600 1.0625rem/1.3 var(--q-family);letter-spacing:-.02em}
@@ -18,7 +18,7 @@ header:not([hidden]) {
 }
 #space-menu::backdrop {background:#0002}
 #space-menu button {justify-content:space-between;width:100%;text-align:start;gap:10px;
-  font:400 1rem/1.3 var(--q-family);padding:10px 12px;overflow-wrap:anywhere;color:var(--ink)}
+  font:400 1.0625rem/1.3 var(--q-family);min-height:48px;border-radius:15px;padding:10px 12px;overflow-wrap:anywhere;color:var(--ink)}
 #space-menu button:is(:hover,:active){background:var(--line)}
 #switch-label {padding:12px 12px 4px;color:var(--muted);font-size:.8125rem;
   border-top:1px solid var(--rim);margin-top:4px}

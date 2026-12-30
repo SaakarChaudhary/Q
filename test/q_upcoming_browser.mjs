@@ -138,20 +138,21 @@ async function exercise(browser, width, mobile) {
       await dialog.waitFor();
       if (fill) await fill();
       const accepted = page.waitForResponse(r => r.url().endsWith('/upcoming') && r.request().postDataJSON().action);
-      await button(dialog,action==='Edit' ? 'Save changes' : 'Confirm '+action.toLowerCase()).click();
+      await button(dialog,action==='Edit' ? 'Save Changes' : 'Confirm '+action).click();
       const response = await accepted;
       assert.equal(response.status(),202);
       assert.deepEqual(response.request().postDataJSON(),{task,revision,action:action.toLowerCase(),fields});
-      await page.getByText(/Change queued/).waitFor();
+      await dialog.waitFor({state:"hidden"});
       const record = worker(home,'tick')[task];
       assert.equal(record.revision,revision+1);
       await page.evaluate(() => window.dispatchEvent(new Event('focus')));
-      await page.getByText('Change confirmed by Q.').waitFor();
+      await page.locator('.qr-row .qr-state').filter({hasText:'Saving…'}).waitFor({state:'hidden'});
+      assert.equal(await page.getByText('Change confirmed by Q.').count(),0);
       return record;
     }
 
     await button(row('Read report'),'Cancel').click();
-    await button(dialog,'Go back').click();
+    await button(dialog,'Go Back').click();
     const due = new Date(Date.now()+86400000).toISOString().slice(0,10)+'T15:30';
     const fields = {title:'Read edited report',due:Date.parse(due+'+05:30')/1000};
     const edited = await change('Read report',reminder,1,'Edit',fields, async () => {
@@ -163,7 +164,7 @@ async function exercise(browser, width, mobile) {
     assert.equal(await row(fields.title).locator('time').getAttribute('datetime'),new Date(fields.due*1000).toISOString());
 
     assert.equal((await change(fields.title,reminder,2,'Cancel')).status,'cancelled');
-    await page.getByText('No active reminders').waitFor();
+    await page.getByText('No Active Reminders').waitFor();
     await remindersOnly();
     assert.equal(await row(fields.title).count(),0);
     await page.getByRole('button',{name:/^History,/}).click();
@@ -171,7 +172,7 @@ async function exercise(browser, width, mobile) {
     await remindersOnly();
     await page.locator('#back').click();
     await open();
-    await page.getByText('No active reminders').waitFor();
+    await page.getByText('No Active Reminders').waitFor();
     assert.equal(await row(fields.title).count(),0);
     await remindersOnly();
     const bar = () => page.locator('header').evaluate(el => {
@@ -180,7 +181,7 @@ async function exercise(browser, width, mobile) {
               Math.round(r.left+r.width/2),el.scrollWidth];
     });
     const native=await bar();
-    assert.equal(native[0],56);
+    assert.equal(native[0],64);
     assert.equal(native[1],'17px');
     assert.equal(native[4],width/2);
     assert.equal(native[5],width);
@@ -194,7 +195,7 @@ async function exercise(browser, width, mobile) {
     await page.locator('#space-menu').waitFor({state:'hidden'});
     await page.locator('#more').click();
     await button(page,'Reminders').click();
-    await page.getByText('No active reminders').waitFor();
+    await page.getByText('No Active Reminders').waitFor();
     assert.deepEqual(await bar(),native);
     const final = worker(home,'tick');
     for (const id of Object.keys(initial)) {

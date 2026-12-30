@@ -527,11 +527,14 @@ if (import.meta.main) {
 const css = `
 :root {
   color-scheme: dark;
+  --action: #69b5ff;
+  --action-fill: #0a70dc;
+  --group-radius: 20px;
   --ink: #f5f5f5;
   --muted: #a7a7a7;
   --accent: #f5f5f5;
   --line: #323232;
-  --surface: #191919;
+  --surface: #1c1c1e;
   background: #0b0b0b;
   color: var(--ink);
   font: 100%/1.45 -apple-system, system-ui, sans-serif;
@@ -619,7 +622,7 @@ body:not(:has(iframe)) p { margin-block: auto }
 body:not(:has(iframe)) p.q-loader {margin:auto;padding:0;font-size:0}
 iframe { flex: 1; min-height: 0; width: 100%; border: 0; background: #0b0b0b }
 
-:root {--glass:rgba(55,55,55,.62);--rim:#ffffff2b;--shine:#ffffff38;--base:#0b0b0b}
+:root {--glass:rgba(55,55,55,.62);--rim:#ffffff2b;--shine:#ffffff38;--base:#000}
 body {background:var(--base)}
 #refresh {margin:0}
 header {padding:6px 12px}
@@ -633,7 +636,7 @@ header {padding:6px 12px}
  .heading{margin-block:24px 16px}}
 @media(prefers-color-scheme:light){
  :root{color-scheme:light;--ink:#161616;--muted:#5c5c5c;--accent:#191919;
- --line:#d9d9d9;--surface:#fff;--base:#f2f2f2;--glass:#ffffffba;--rim:#0001;--shine:white;background:var(--base)}
+ --line:#dedee3;--surface:#fff;--base:#f2f2f7;--action:#0066cc;--action-fill:#0066cc;--glass:#ffffffba;--rim:#0001;--shine:white;background:var(--base)}
  li button:hover:not(:active){background:#00000006}
  iframe{background:var(--base)}}
 #connect { width:min(100%,26rem); margin:auto; padding:24px; text-align:center; overflow:auto }
@@ -647,9 +650,9 @@ header {padding:6px 12px}
 :root{--q-family:-apple-system,BlinkMacSystemFont,"Segoe UI",system-ui,sans-serif;font-family:var(--q-family)}
 header:not([hidden]) {
   display:grid;grid-template-columns:minmax(104px,1fr) minmax(0,max-content) minmax(104px,1fr);align-items:center;
-  gap:8px;padding:6px 12px;min-height:56px;flex-shrink:0;
+  gap:8px;padding:10px 16px;min-height:64px;flex-shrink:0;
 }
-#back {justify-self:start;gap:2px;padding:0 13px 0 8px;font:500 1rem/1.25 var(--q-family)}
+#back {justify-self:start;gap:4px;padding:0 16px 0 8px;font:500 1.0625rem/1.25 var(--q-family)}
 #more {justify-self:end;width:44px;height:44px}
 #title {display:block;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
   text-align:center;font:600 1.0625rem/1.3 var(--q-family);letter-spacing:-.02em}
@@ -665,7 +668,7 @@ header:not([hidden]) {
 }
 #space-menu::backdrop {background:#0002}
 #space-menu button {justify-content:space-between;width:100%;text-align:start;gap:10px;
-  font:400 1rem/1.3 var(--q-family);padding:10px 12px;overflow-wrap:anywhere;color:var(--ink)}
+  font:400 1.0625rem/1.3 var(--q-family);min-height:48px;border-radius:15px;padding:10px 12px;overflow-wrap:anywhere;color:var(--ink)}
 #space-menu button:is(:hover,:active){background:var(--line)}
 #switch-label {padding:12px 12px 4px;color:var(--muted);font-size:.8125rem;
   border-top:1px solid var(--rim);margin-top:4px}
@@ -684,6 +687,33 @@ header:not([hidden]) {
 #more path{stroke-width:3.5}
 #space-menu button:focus-visible {outline-offset:-3px}
 /* END SPACE BAR */
+header:not([hidden]) {
+  background: var(--base);
+}
+#title, h2 { font-size: 1.0625rem; letter-spacing: -.022em }
+#title { font-weight: 600 }
+#back, #more, #refresh { color: var(--action) }
+#space-menu { border-radius: 24px; padding: 8px }
+#reload-space { color: var(--action) }
+#switch-label { font-weight: 500; margin-top: 6px; padding: 14px 12px 6px }
+.heading { margin-block: 8px 16px; padding-block: 12px }
+.heading h1 { font-size: 2.125rem; font-weight: 700; letter-spacing: -.04em }
+.mark { font: inherit; color: inherit }
+main { padding-inline: clamp(16px, 4vw, 36px) }
+ul { border-radius: var(--group-radius); overflow: hidden }
+li { gap: 12px; min-height: 66px; padding-block: 13px }
+li + li::before { left: 60px }
+li .icon { color: var(--action); stroke-width: 1.8 }
+li button { border-radius: 0 }
+li button svg { width: 16px; height: 16px; stroke-width: 2.5 }
+time { margin-top: 2px; font-size: .8125rem }
+#connect button { border-radius: 22px; color: white; background: var(--action-fill) }
+@media (prefers-reduced-motion: no-preference) {
+  button { transition: background-color .18s ease, opacity .15s ease }
+}
+@media (forced-colors: active) {
+  #back, #more, #refresh, #reload-space { color: ButtonText }
+}
 `;
 
 function acceptsGzip(req) {

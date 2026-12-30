@@ -143,16 +143,16 @@
 :is(nav, [role=menu], [role=menubar], [role=toolbar], .q-toolbar, .q-segments, dialog),
 :is(nav, [role=menu], [role=menubar], [role=toolbar], .q-toolbar, .q-segments, dialog) :is(button, a, select, [role=menuitem]) {
   font-family:var(--q-menu-family)!important;
-  font-size:1rem!important;
+  font-size:1.0625rem!important;
   line-height:1.3!important;
-  letter-spacing:normal!important;
+  letter-spacing:-.02em!important;
 }
 :is(nav, [role=menu], [role=menubar], [role=toolbar], .q-toolbar, .q-segments, dialog) :is(button, [role=menuitem]) {
   min-height:44px;
   font-weight:500;
 }
-[role=menu] {padding:6px;border-radius:22px}
-[role=menuitem]{padding:10px 12px;border-radius:12px}
+[role=menu] {padding:8px;border-radius:24px}
+[role=menuitem]{padding:10px 12px;border-radius:15px}
 /* END MENU TYPE */</style>`;
   let loaderStyle;
   function render(view, app) {
@@ -308,7 +308,7 @@
         option.onclick = () => show(app.id);
         choices.append(option);
       }
-      caption.textContent = choices.childElementCount ? 'Switch Space' : 'No other Spaces';
+      caption.textContent = choices.childElementCount ? 'Switch Space' : 'No Other Spaces';
     } catch {
       if (selection === view) caption.textContent = 'Couldn’t load Spaces. Reopen to retry.';
     }
@@ -324,7 +324,7 @@
     const button = $('#connect-confirm');
     const message = $('#connect-status');
     const sent = 'Request sent. Check your Mac to finish signing in.';
-    $('#title').textContent = 'Sign in';
+    $('#title').textContent = 'Sign In';
     $('#connect-host').textContent = data.host;
     message.textContent = data.requested ? sent : '';
     button.hidden = data.requested;
@@ -370,7 +370,7 @@
     $('#title').textContent = '';
     list.replaceChildren();
     status.className = 'q-loader';
-    status.textContent = library ? 'Loading spaces…' : 'Opening space…';
+    status.textContent = library ? 'Loading Spaces…' : 'Opening Space…';
     $('#refresh').disabled = true;
     backButton(!library);
     try {
