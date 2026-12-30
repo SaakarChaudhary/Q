@@ -75,6 +75,14 @@ class Gateway(unittest.IsolatedAsyncioTestCase):
         with self.work.db() as c:
             self.assertEqual(3,c.execute("select count(*) from conversation_turns join conversation_outputs using(chat,anchor) where partial=0").fetchone()[0])
 
+    async def test_task_receipts(self):
+        for mid in (91,93):
+            await self.ask(mid,'add comparing the samples as a task for tomorrow')
+        self.assertIn('Already on your list',self.answers[-1][1])
+        with self.work.db(readonly=True) as c:
+            self.assertEqual(1,c.execute('select count(*) from personal_tasks').fetchone()[0])
+            self.assertEqual(2,c.execute('select count(*) from conversation_turns join conversation_outputs using(chat,anchor) where partial=0').fetchone()[0])
+
     async def test_direct_controls(self):
         browser=Obj(execute=lambda chat,args:dict(untrusted_routes=[]))
         self.plugin._browser=Obj(reader=browser)

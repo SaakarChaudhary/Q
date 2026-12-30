@@ -1077,9 +1077,10 @@ def incoming(event,gateway,**kwargs):
         return
     plain=not getattr(event,"media_urls",None) and not getattr(event,"media_types",None)
     if origin=='q':
-        if plain and not event.reply_to_message_id:
+        if (plain and not event.reply_to_message_id and not getattr(raw,"quote",None)
+                and 0<len(event.text or "")<=4000 and not work.SECRET.search(event.text)):
             try:
-                response=work.component("personal_tasks").telegram(work,event.message_id,event.text or "")
+                response=work.personal_tasks.telegram(work,event.message_id,event.text)
             except (ValueError,sqlite3.Error):
                 return dict(_quick="status",text="I couldn’t confirm that task. Check your Tasks Space.")
             if response:

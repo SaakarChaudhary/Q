@@ -236,5 +236,7 @@ def telegram(w,mid,text):
     if re.search(r"(?i)\b(remind|every|at \d|and add|and also)\b",title):
         return None
     due = (dt.datetime.now(IST).date()+dt.timedelta(days=day=="tomorrow")).isoformat() if day else None
-    result = execute(w,dict(action="add",title=title,due=due),request=mid)
+    with w.db() as c:
+        result = execute(w,dict(action="add",title=title,due=due),request=mid,transaction=c)
+        w.conversation.pointer(c,w.owner(),mid,None)
     return ("Already on your list" if result.get("existing") else "Added to Tasks")+" — "+title+(" · "+due if due else "")
