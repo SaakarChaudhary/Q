@@ -90,3 +90,7 @@ hermes/plugins/jarvis-work/q-space-changes.service
 hermes/plugins/jarvis-work/q-space-changes.path
 deploy/q-busy-approval.patch
 deploy/q-daily-brief.patch
+deploy/music/QMusic.swift
+deploy/music/Music.applescript
+deploy/music/install.sh
+deploy/music/README.md

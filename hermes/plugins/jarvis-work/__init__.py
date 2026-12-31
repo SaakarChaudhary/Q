@@ -32,6 +32,7 @@ _audience_hints={}
 selection=work.component("tool_selection") if (BASE/"jarvis-work/tool_selection.py").is_file() else None
 memory=work.component("recall")
 phone=work.component("phone")
+music=work.component("music_control")
 project_memory=work.component("project_memory")
 work_memory=work.component("work_memory")
 sessions=work.component("browser_session")
@@ -721,6 +722,12 @@ async def _dispatch_turn(event,gateway,**kwargs):
             and not work.voice._QUIET.search(event.text or '')):
         adapter=gateway._delivery_adapter_for(event.source)
         start_reaction(adapter,str(event.source.chat_id),str(event.message_id),working_emoji(event.text))
+    if decision and decision.get("_quick")=="music":
+        try:
+            answer=await asyncio.to_thread(_thread_call,music.execute,work,str(event.source.chat_id),
+                                           event.message_id,decision["command"])
+        except (ValueError,sqlite3.Error,OSError):answer=music.UNCERTAIN
+        decision=dict(_quick="status",text=answer,route="music_"+decision["command"][0],verbatim=True)
     if decision and decision.get("_quick")=="public_read":
         chat=str(event.source.chat_id)
         answer=await work.quick_reads.run(work,memory,chat,decision["entry"])
@@ -969,6 +976,7 @@ async def _dispatch_turn(event,gateway,**kwargs):
         timing[0][2]=decision.get("route",route)+("_busy" if getattr(event,"_busy_observed",False) else "")
     result=None
     def failed_delivery():
+        if decision.get("route","").startswith("music_"):return dict(action="skip",reason="Never replay a music action")
         if timing:timing[0][2]="fallback"
         if not decision.get("plans"):return
         with work.db() as c:
@@ -1319,6 +1327,8 @@ def _route_owner_text(event,gateway,owner,reply):
     mid=event.message_id
     text=event.text.strip()
     turn_guard.remember(owner,mid,text,reply)
+    if not reply and str(mid).isdigit() and (command:=music.parse(text)):
+        return dict(_quick="music",command=command)
     if not reply and reporting.asks_policy(text):
         return dict(_quick="status",text=reporting.quiet_policy(),route="report_policy",verbatim=True)
     short=str(mid).isdigit() and text.isprintable()
