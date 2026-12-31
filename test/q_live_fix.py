@@ -182,6 +182,19 @@ class Followups(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(again["history"][-1]["refers_to"],841)
         self.assertEqual(again["sources"],view["sources"])
 
+    async def test_conjunctions_preserve_full_question(self):
+        f=self.work.followups
+        self.record(844,"A public railway opened.","Trains reach two cities from the new terminus.")
+        text="in plain English, who can use this and where does it go?"
+        self.assertGreater(len(self.work.continuity.clauses(text)),1)
+        view=f.candidate(self.work,"777",846,text)
+        with patch.object(f,"answer",return_value=("Trains serve two cities.",view["sources"])) as model:
+            await self.ask(846,text)
+            self.assertEqual(model.call_args.args[-1],text)
+            self.assertIn("two cities",self.answers[-1][1])
+            await self.ask(848,"what time is it and remind me in 50 mins to check the train")
+            model.assert_called_once()
+
     async def test_expiry_and_task_revision(self):
         w=self.work
         f=w.followups

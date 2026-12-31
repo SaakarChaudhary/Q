@@ -869,6 +869,30 @@ async def _dispatch_turn(event,gateway,**kwargs):
         if not text:
             return {"action":"skip","reason":"Private sign-in link sent"}
         decision={"_quick":"status","text":text,"route":"app_"+decision["intent"][0]}
+    # A comma or conjunction can be part of one question. Let the model
+    # see it intact unless the local parser has a real operation to resolve.
+    local_parts=any(work.continuity.REMIND.fullmatch(part) or work.continuity.AGENDA.fullmatch(part)
+                    or work.continuity.clock_reply(part) or work.rapid.classify(part)
+                    for part in (getattr(event,"_q_parts",None) or ()))
+    if (decision is None and timing and not event.reply_to_message_id
+            and not getattr(event,"_q_recap",False) and not local_parts
+            and not getattr(getattr(event,"raw_message",None),"quote",None)
+            and not work.voice.work_update(event.text) and not adaptive.greeting(event.text)):
+        chat,mid=str(event.source.chat_id),str(event.message_id)
+        try:
+            view=work.followups.candidate(work,chat,mid,event.text)
+            if view:
+                answer=await asyncio.wait_for(asyncio.to_thread(
+                    work.followups.answer,work,memory,view,event.text),4.5)
+                if work.followups.superseded(chat,mid):
+                    return dict(action="skip",reason="Corrected while reading context")
+                if answer and work.followups.bind(work,chat,mid,event.text,answer[1]):
+                    decision=dict(_quick="status",text=answer[0],route="working_context",verbatim=True)
+                memory.LOG.info("Q context read sources=%d answered=%s",len(view["sources"]),bool(decision))
+                if not decision:return  # Hermes can look up gaps with the same evidence.
+        except Exception as exc:
+            memory.LOG.info("Q context read deferred (%s)",type(exc).__name__)
+            return
     if decision is None and getattr(event,"_q_parts",None):
         try:
             decision=await asyncio.wait_for(resolve_parts(event,event._q_parts),1.1)
@@ -891,25 +915,6 @@ async def _dispatch_turn(event,gateway,**kwargs):
                 loop=asyncio.get_running_loop()
                 loop.call_later(remaining+.1,loop.run_in_executor,None,wake_events)
     # Private routing has already resolved quotes, task bindings and controls.
-    if (decision is None and timing and not event.reply_to_message_id
-            and not getattr(event,"_q_recap",False) and not getattr(event,"_q_parts",None)
-            and not getattr(getattr(event,"raw_message",None),"quote",None)
-            and not work.voice.work_update(event.text) and not adaptive.greeting(event.text)):
-        chat,mid=str(event.source.chat_id),str(event.message_id)
-        try:
-            view=work.followups.candidate(work,chat,mid,event.text)
-            if view:
-                answer=await asyncio.wait_for(asyncio.to_thread(
-                    work.followups.answer,work,memory,view,event.text),4.5)
-                if work.followups.superseded(chat,mid):
-                    return dict(action="skip",reason="Corrected while reading context")
-                if answer and work.followups.bind(work,chat,mid,event.text,answer[1]):
-                    decision=dict(_quick="status",text=answer[0],route="working_context",verbatim=True)
-                memory.LOG.info("Q context read sources=%d answered=%s",len(view["sources"]),bool(decision))
-                if not decision:return  # Hermes can look up gaps with the same evidence.
-        except Exception as exc:
-            memory.LOG.info("Q context read deferred (%s)",type(exc).__name__)
-            return
     if decision is None and getattr(event,"_q_project_lookup",False):
         job=project_memory.start(work.home("q")/"brain",event.text)
         if job and await project_memory.bind(job,str(event.source.chat_id),event.message_id):
@@ -950,7 +955,7 @@ async def _dispatch_turn(event,gateway,**kwargs):
         route="combined" if getattr(event,"_q_parts",None) else "memory" if getattr(event,"_q_recall",False) else "direct"
         if decision.get("quoted"):route="quoted"
         if getattr(event,"_q_recap",False):route="recap"
-        timing[0][2]=decision.get("route",route)+"_busy" if getattr(event,"_busy_observed",False) else route
+        timing[0][2]=decision.get("route",route)+("_busy" if getattr(event,"_busy_observed",False) else "")
     result=None
     def failed_delivery():
         if timing:timing[0][2]="fallback"
