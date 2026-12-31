@@ -5,12 +5,12 @@ providers, other profiles and version changes keep the native sync contract.
 """
 from copy import deepcopy
 from collections import Counter
-from functools import wraps
+from functools import lru_cache, wraps
 import hashlib
 import json
 import os
 from pathlib import Path
-from threading import BoundedSemaphore
+from threading import BoundedSemaphore, Lock
 import time
 
 _MANAGER_SHA = "abd9b353ee27c60e22027abd18d7d0ef22d13f107632e2847d0c6a68251e4cfe"
@@ -22,12 +22,13 @@ class Delta:
     def __init__(self):
         self.salt=os.urandom(32)
         self.previous={}
+        self.lock=Lock()
 
     def split(self, messages):
         changed, guards, keys = [], [], []
         occurrences=Counter()
         for i,row in enumerate(messages):
-            data=json.dumps(row,ensure_ascii=False,separators=(",",":")).encode()
+            data=json.dumps(row,sort_keys=True,ensure_ascii=False,separators=(",",":")).encode()
             key=hashlib.blake2b(data,key=self.salt,digest_size=24).digest()
             occurrences[key]+=1
             identity=key,occurrences[key]
@@ -46,20 +47,31 @@ class Delta:
         self.previous=saved if len(saved)<=8192 else {}
 
 
+@lru_cache(maxsize=3)
+def _session_index(home,session,providers,rules):
+    # Hermes can construct a new manager for every turn in the same DM.
+    # Keep only fingerprints, never providers, managers, or message payloads.
+    return Delta()
+
+
 def _process(api,manager,providers,session,user,assistant,rows,author,stats,started):
-    stats.elapsed("Memory queue",started)
-    if not manager._owner_allows("sync_turn") or manager._fork_turn_hooks_suppressed():return
-    if (len(manager._providers)!=len(providers)
-            or any(a is not b for a,b in zip(manager._providers,providers))):return
-    incremental=bool(session and isinstance(rows,list) and all(
-        type(p).sync_turn is api.MemoryProvider.sync_turn or
-        (p.name=="mnemosyne" and not getattr(getattr(p,"_verbatim_ledger",None),"enabled",True))
-        for p in providers))
     from agent import redact
     rules=tuple((k,tuple(v)) for k,v in getattr(redact,"_PLUGIN_PREFIX_PATTERNS",{}).items())
-    previous=getattr(manager,"_q_snapshot",None)
-    scope=(session,rules,tuple(id(p) for p in providers))
-    delta=previous[1] if previous and previous[0]==scope else Delta()
+    kinds=tuple((type(p).__module__,type(p).__qualname__,p.name) for p in providers)
+    delta=_session_index(manager._bound_scope["home_key"],session,kinds,rules)
+    with delta.lock:
+        stats.elapsed("Memory queue",started)
+        if not manager._owner_allows("sync_turn") or manager._fork_turn_hooks_suppressed():return
+        if (len(manager._providers)!=len(providers)
+                or any(a is not b for a,b in zip(manager._providers,providers))):return
+        incremental=bool(session and isinstance(rows,list) and all(
+            type(p).sync_turn is api.MemoryProvider.sync_turn or
+            (p.name=="mnemosyne" and not getattr(getattr(p,"_verbatim_ledger",None),"enabled",True))
+            for p in providers))
+        _write(api,manager,providers,session,user,assistant,rows,author,stats,delta,incremental)
+
+
+def _write(api,manager,providers,session,user,assistant,rows,author,stats,delta,incremental):
     scan=time.monotonic()
     if incremental:
         changed,guards,keys=delta.split(rows)
@@ -86,9 +98,8 @@ def _process(api,manager,providers,session,user,assistant,rows,author,stats,star
     manager._each_provider("sync_turn failed",sync,providers=list(providers))
     if incremental and delivered==len(providers):
         delta.commit(keys,changed,clean)
-        manager._q_snapshot=(scope,delta)
     else:
-        manager._q_snapshot=None
+        delta.previous.clear()
     stats.elapsed("Memory write",write_start)
 
 

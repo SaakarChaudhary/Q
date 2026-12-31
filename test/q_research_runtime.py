@@ -146,10 +146,21 @@ class Privacy(unittest.TestCase):
         self.flush()
         self.assertEqual(self.calls[-1][2]["messages"],[self.rows[-1]])
         self.assertNotIn(self.secret,str(self.calls))
-        self.assertNotIn("First reply",str(self.manager._q_snapshot[1].previous))
+        provider=self.manager._providers[0]
+        index=self.mod._session_index("q","a",((type(provider).__module__,type(provider).__qualname__,provider.name),),())
+        self.assertTrue(index.previous)
+        self.assertNotIn("First reply",str(index.previous))
+        self.assertNotIn(self.secret,str(index.previous))
+        self.manager=self.api.MemoryManager()
+        self.manager._providers=[type(self.manager._providers[0])()]
+        self.rows.append(dict(role="assistant",content="Fourth entry"))
+        self.sync()
+        self.flush()
+        self.assertEqual(self.calls[-1][2]["messages"],[self.rows[-1]])
+        self.assertNotIn(self.secret,str(self.calls))
         self.sync("b")
         self.flush()
-        self.assertEqual(len(self.calls[-1][2]["messages"]),3)
+        self.assertEqual(len(self.calls[-1][2]["messages"]),4)
 
     def test_scope_redaction_failure_and_full_context_provider(self):
         self.manager._bound_scope["home_key"]="other"
