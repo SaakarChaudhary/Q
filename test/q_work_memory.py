@@ -1,6 +1,7 @@
 """Cross-project context must never implicitly authorize a write."""
 import json,hashlib,tempfile,time
 from pathlib import Path
+from unittest.mock import patch
 from jarvis_work_audit import load,PLUGIN
 flow=load('flow',PLUGIN/'work_memory.py')
 pm=load('pm',PLUGIN/'project_memory.py')
@@ -53,9 +54,14 @@ with tempfile.TemporaryDirectory() as d:
     (p/'next').write_text('{"a":2}')
     (p/'next').replace(path)
     assert work.sent_index(path)=={'a':2}
-    for i in range(100):
-        path.write_text(json.dumps(dict(a=i%10)))
-        assert work.sent_index(path)==dict(a=i%10)
+    # Simulate a filesystem that reports identical metadata between writes.
+    with patch.object(Path,"lstat",return_value=path.lstat()),patch.object(Path,"stat",return_value=path.stat()):
+        for i in range(100):
+            path.write_text(json.dumps(dict(a=i%10)))
+            assert work.sent_index(path)==dict(a=i%10)
+    symlink=p/"link.json"
+    symlink.symlink_to(path)
+    assert work.sent_index(symlink)=={}
     path.write_text('{')
     assert work.sent_index(path)=={}
     path.unlink()

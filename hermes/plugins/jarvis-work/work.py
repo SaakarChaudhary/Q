@@ -63,30 +63,23 @@ def _load_component(name):
     return mod
 
 def file_version(path):
-    return _version(path.stat())
-
-
-def _version(st):
+    st=path.stat()
     return st.st_dev,st.st_ino,st.st_size,st.st_mtime_ns,st.st_ctime_ns
 
 
 @lru_cache(maxsize=1)
-def _sent_snapshot(path,version):
-    # Revalidate the opened file to avoid caching a concurrent replacement.
-    with os.fdopen(os.open(path,os.O_RDONLY | os.O_NOFOLLOW),"rb") as stream:
-        data=json.load(stream)
-        if _version(os.fstat(stream.fileno()))!=version or file_version(path)!=version:
-            raise ValueError("Receipt file changed during read")
+def _sent_snapshot(raw):
+    data=json.loads(raw)
     if not isinstance(data,dict):raise ValueError("Invalid delivery index")
     return data
 
 
 def sent_index(path):
-    """Cache one parsed receipt index, never a second copy of its raw bytes."""
+    """Same-size writes can share timestamps. Reuse parsing only for identical bytes."""
     try:
-        st=path.lstat()
-        if not stat.S_ISREG(st.st_mode):return {}
-        return _sent_snapshot(path,_version(st))
+        with os.fdopen(os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK),"rb") as stream:
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):return {}
+            return _sent_snapshot(stream.read())
     except (ValueError,OSError):
         return {}
 
@@ -218,7 +211,7 @@ _MIGRATIONS=("continuity","personal_tasks","rapid","quotes","followups")
 def _schema_build():
     # Bind the fast reopen path to this installed generation and all schema providers.
     names=("work",*_SCHEMA,"authoring","planner","outcomes","resume",*_MIGRATIONS)
-    return key(*(file_version(Path(__file__).with_name(n+".py")) for n in names))
+    return key(*(hashlib.sha256(Path(__file__).with_name(n+".py").read_bytes()).hexdigest() for n in names))
 
 
 def _ensure_schema(con,version):
