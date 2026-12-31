@@ -236,6 +236,25 @@ class Followups(unittest.IsolatedAsyncioTestCase):
         self.assertIn("No borrowings were outstanding",result["context"])
         self.assertIn("Oracle’s filing",result["context"])
 
+    async def test_prepared_parent_without_word_overlap(self):
+        w=self.work
+        f=w.followups
+        with w.db() as c:
+            w.conversation.pointer(c,"777",910,None)
+            f.record(c,"777",910,911,f.prepare(w,"777",910,"The company arranged financing."))
+            c.execute("update q_followups set answers=? where receipt=911",
+                      (json.dumps({"Has the company borrowed yet?":"No funds drawn.",
+                                   "What are the reported loan terms?":"Five years at a fixed rate."}),))
+        await self.ask(912,"has the company borrowed yet?")
+        self.assertEqual(self.answers[-1][1],"No funds drawn.")
+        await self.ask(914,"what are the reported loan terms?")
+        self.assertEqual(self.answers[-1][1],"Five years at a fixed rate.")
+        with w.db() as c:
+            f.record(c,"777",916,917,f.prepare(w,"777",916,"The museum opens Friday."))
+        other=f.select(w,"777",918,"what are the reported loan terms?")
+        self.assertFalse(other and other["answer"])
+        self.assertIsNone(f.select(w,"777",919,"send the reported loan terms"))
+
     async def test_missing_bot_flag(self):
         await self.ask(40,"remind me in 50 mins to find the camera charger")
         ev=self.event(42,"found it, cancel this one",41)

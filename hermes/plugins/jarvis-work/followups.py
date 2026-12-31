@@ -1,5 +1,6 @@
 """Owner-only, receipt-bound follow-up preparation. Predictions never authorize actions."""
 from collections import OrderedDict
+import sqlite3
 import json
 import re
 import time
@@ -162,7 +163,6 @@ def record(c,chat,anchor,receipt,prepared,task=None,revision=None):
 def select(w,chat,mid,text,reply=''):
     if chat!=w.owner() or not str(mid).isdigit() or not text or len(text)>260:return
     definition=_DEFINITION.fullmatch(text.strip().replace("’","'"))
-    if not _READ.match(text) and not definition:return
     if _EXCLUDE.search(text) or w.SECRET.search(text) or re.search(r'[;\n]|https?://|\b(?:and then|also|instead|sorry|i meant)\b',text,re.I):return
     if reply and not str(reply).isdigit():return
     asked=words(text)
@@ -175,6 +175,17 @@ def select(w,chat,mid,text,reply=''):
         if not rows:return
         history=dict(c.execute("SELECT kind,count(*) FROM q_followup_history WHERE chat=? AND stamp>? GROUP BY kind",
                                (chat,time.time()-30*86400)))
+        # A prepared answer can introduce terms that were absent from its parent.
+        # Only follow the active receipt chain, and stop at stale or unrelated turns.
+        active=set()
+        if not reply and rows[0]["receipt"]==int(mid)-1:
+            parents=dict(c.execute("""SELECT anchor,receipt FROM q_followup_history
+                WHERE chat=? AND stamp>? AND matched=1""",(chat,time.time()-_TTL)))
+            current=rows[0]["receipt"]
+            for item in rows:
+                if item["receipt"]==current:
+                    active.add(current)
+                    current=parents.get(item["anchor"])
         ranked=[]
         for item in rows:
             terms=json.loads(item['terms'])
@@ -184,7 +195,7 @@ def select(w,chat,mid,text,reply=''):
                 if any(flat in normalized(b[2]) for b in json.loads(item["branches"])):overlap.add(flat)
             adjacent=int(mid)==item['receipt']+1
             prepared=match_answer(text,json.loads(item['answers'] or '{}'))
-            if not (reply or overlap or adjacent):continue
+            if not (reply or overlap or adjacent or (prepared and item["receipt"] in active)):continue
             if not prepared and not reply and not overlap and not re.search(r'(?i)\b(?:it|that|this|those|they|them|why|how|which|who|when|source|meaning|really|more|what else|go deeper)\b',text):continue
             if not prepared and not reply and not overlap and len(asked)>2:continue
             ranked.append((bool(prepared),adjacent,len(overlap),item,prepared))
@@ -205,17 +216,30 @@ def select(w,chat,mid,text,reply=''):
         snippets=list(dict.fromkeys(b[2] for b in relevant))[:5]
         evidence=json.loads(row['evidence'])
         if not evidence and row["anchor"]:
-            parent=c.execute("""SELECT p.evidence FROM q_followup_history h JOIN q_followups p
-                ON h.chat=p.chat AND h.receipt=p.receipt WHERE h.chat=? AND h.anchor=? AND p.stamp>?""",
-                (chat,row["anchor"],time.time()-_TTL)).fetchone()
-            if parent:evidence=json.loads(parent[0])
+            parent=c.execute("""SELECT receipt FROM q_followup_history
+                WHERE chat=? AND anchor=? AND stamp>?""",(chat,row["anchor"],time.time()-_TTL)).fetchone()
+            if parent and not reply:
+                evidence=next((json.loads(p["evidence"]) for p in rows
+                               if p["receipt"]==parent[0] and p["task"]==row["task"]
+                               and p["revision"]==row["revision"]),[])
         sources=sorted(evidence,key=lambda e:len(asked&words(e[1])),reverse=True)[:4]
+        # Contextual hints may help the model resolve a paraphrase. Only a verified
+        # match above is eligible for a direct reply.
+        related=[]
+        for item in rows:
+            if item["receipt"]!=row["receipt"] and item["receipt"] not in active:continue
+            if item["task"]!=row["task"] or item["revision"]!=row["revision"]:continue
+            for question,value in json.loads(item["answers"] or "{}").items():
+                shared=asked & (words(question)|words(value))
+                if shared and value!=answer:
+                    related.append((len(shared),question,value))
+        hints=[(question,value) for _,question,value in sorted(related,reverse=True)[:3]]
         match=exact or any(b[1] and words(b[1])&asked for b in relevant)
         c.execute("INSERT OR IGNORE INTO q_followup_history VALUES(?,?,?,?,?,?)",
                   (chat,row['receipt'],int(mid),category,int(bool(match)),int(time.time())))
     return dict(receipt=row['receipt'],anchor=row['anchor'],category=category,matched=bool(match),
                 facts=snippets,sources=sources,revision=row['revision'],task=row['task'],
-                answer=answer)
+                answer=answer,hints=hints,observed=row["stamp"])
 
 
 
@@ -242,7 +266,8 @@ def context(plan):
             'check missing or changed evidence and cite the relevant sources. Separate verified facts from '
             'reported claims and inference. Do not repeat a search just to recover a fact already here.\n'
             +json.dumps(dict(facts=plan['facts'],sources=plan['sources'],
-                             prepared_answer=plan.get('answer')),ensure_ascii=False))
+                             prepared_answer=plan.get('answer'),related=plan.get('hints',[]),
+                             observed_at=plan.get('observed')),ensure_ascii=False))
 
 # Prepared answers carry the actual source set. Only public research topics can
 # trigger speculative web reads. No private material is ever sent to search.
@@ -358,7 +383,7 @@ def _checkpoint(w,job_id,receipt,lease,*,state=None,queries=None,rows=None,answe
         if state:assignments.append("state=?");values.append(state)
         if error is not None:assignments.append("last_error=?");values.append(error[:80])
         if retry:
-            assignments.extend(("attempts=attempts+1","next_retry=?"))
+            assignments.extend(("lease_until=0","next_retry=?"))
             values.append(now+min(300,5*2**min(6,int(job_id[-1],16)%6)))
         values.extend((job_id,int(receipt),lease))
         return c.execute("UPDATE q_research_jobs SET "+",".join(assignments)+" WHERE id=? AND receipt=? AND state='running' AND lease_until=?",
@@ -380,7 +405,9 @@ def prefetch(w,memory,chat,receipt,subject,prepared,history,*,job_id=None,lease=
         except (ValueError,TypeError):checkpoint={}
         rows=list(checkpoint.get("rows",rows))
         if checkpoint.get("queries"):
-            queries=[tuple(item) for item in checkpoint["queries"]]
+            # Previous releases stored just the query string.
+            queries=[("evidence",item) if isinstance(item,str) else tuple(item)
+                     for item in checkpoint["queries"]]
     completed=set(checkpoint.get("completed",[]))
     pending=[(i,q) for i,(_,q) in enumerate(queries[:6]) if i not in completed]
     with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
@@ -416,6 +443,10 @@ def prefetch(w,memory,chat,receipt,subject,prepared,history,*,job_id=None,lease=
             AND stamp>? AND (task IS NULL OR EXISTS(SELECT 1 FROM work w WHERE w.id=q_followups.task
             AND w.revision=q_followups.revision AND w.status!='cancelled'))""",
             (json.dumps(relevant,ensure_ascii=False),json.dumps(answers,ensure_ascii=False),chat,receipt,time.time()-_TTL)).rowcount
+        if job_id and not updated:
+            c.execute("""UPDATE q_research_jobs SET state='cancelled',lease_until=0,
+                last_error='stale_revision',updated=? WHERE id=? AND receipt=? AND state='running'
+                AND lease_until=?""",(int(time.time()),job_id,receipt,lease))
         if job_id and updated:
             c.execute("UPDATE q_research_jobs SET state='done',checkpoint=?,updated=?,lease_until=0,last_error=NULL WHERE id=? AND receipt=? AND state='running' AND lease_until=?",
                       (json.dumps(dict(prepared=list(prepared),rows=relevant,completed=sorted(completed),answers=answers),ensure_ascii=False),int(time.time()),job_id,int(receipt),lease))
@@ -426,10 +457,19 @@ def _start_job(w,memory,row):
     import asyncio
     job_id=row["id"]
     key=row["chat"],str(row["receipt"])
-    if key in _jobs:return False
+    if key in _jobs or len(_jobs)>=2:return False
     now=int(time.time())
     lease=now+90
     with w.db() as c:
+        stale=c.execute("""UPDATE q_research_jobs SET state='cancelled',updated=?,lease_until=0,
+            last_error='expired_or_superseded' WHERE id=? AND chat=? AND
+            (state IN ('queued','retry') OR (state='running' AND lease_until<?))
+            AND (attempts>=4 OR NOT EXISTS (
+              SELECT 1 FROM q_followups f LEFT JOIN work w ON f.chat=w.chat AND f.task=w.id
+              WHERE f.receipt=q_research_jobs.receipt AND f.chat=q_research_jobs.chat
+              AND f.stamp>? AND (f.task IS NULL OR (f.revision=w.revision AND w.status!='cancelled'))))""",
+              (now,job_id,w.owner(),now,now-_TTL)).rowcount
+        if stale:return False
         acquired=c.execute("""UPDATE q_research_jobs SET state='running',lease_until=?,attempts=attempts+1,updated=?
             WHERE id=? AND receipt=? AND (state IN ('queued','retry') AND next_retry<=?
               OR state='running' AND lease_until<?)""",
@@ -474,7 +514,7 @@ async def resume(w,memory,chat):
 
 
 def launch(w,memory,chat,anchor,receipt,prepared):
-    if not prepared or not str(receipt).isdigit() or not str(anchor).isdigit():return
+    if chat!=w.owner() or not prepared or not str(receipt).isdigit() or not str(anchor).isdigit():return
     with w.db(readonly=True) as c:
         row=c.execute("SELECT * FROM q_research_jobs WHERE chat=? AND anchor=? AND receipt=? AND state='queued'",
                       (chat,int(anchor),int(receipt))).fetchone()

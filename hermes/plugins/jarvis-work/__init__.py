@@ -403,16 +403,18 @@ def install_dialogue(gateway,src):
             pending=adapter._q_ack_tasks.pop(str(reply_to),None)
             if pending:pending.cancel()
         prepared=None
-        if str(chat_id)==chat:
+        if str(chat_id)==chat and not (isinstance(metadata,dict) and metadata.get("_interim_send")):
             try:prepared=work.followups.prepare(work,chat,reply_to,content)
             except (ValueError,OSError,TypeError):pass
         result=await original(chat_id,content,reply_to=reply_to,metadata=metadata,**options)
         if prepared and getattr(result,"success",False) and getattr(result,"message_id",None):
             try:
                 with work.db() as c:
+                    if str(reply_to).isdigit() and not c.execute(
+                            "SELECT 1 FROM conversation_turns WHERE chat=? AND anchor=?",(chat,reply_to)).fetchone():
+                        work.conversation.pointer(c,chat,reply_to,None)
                     work.followups.record(c,chat,reply_to,result.message_id,prepared)
-                if not (isinstance(metadata,dict) and metadata.get("_interim_send")):
-                    work.followups.launch(work,memory,chat,reply_to,result.message_id,prepared)
+                work.followups.launch(work,memory,chat,reply_to,result.message_id,prepared)
             except (ValueError,sqlite3.Error,OSError):
                 memory.LOG.warning("Q follow-up evidence unavailable")
         if (str(chat_id)==chat and reply_to and getattr(result,"success",False)
@@ -1006,8 +1008,9 @@ async def _dispatch_turn(event,gateway,**kwargs):
         import logging
         stamp=getattr(event,"timestamp",None)
         elapsed=time.time()-stamp.timestamp() if getattr(stamp,"tzinfo",None) else None
-        logging.getLogger(__name__).info("Q immediate reply: handler_ms=%d message_age_ms=%d",
-            round((time.monotonic()-start)*1000),round(elapsed*1000) if elapsed is not None else -1)
+        logging.getLogger(__name__).info("Q immediate reply: handler_ms=%d message_age_ms=%d route=%s",
+            round((time.monotonic()-start)*1000),round(elapsed*1000) if elapsed is not None else -1,
+            decision.get("route","direct"))
     return {"action":"skip","reason":"Handled in the private Telegram conversation"}
 
 
@@ -2129,8 +2132,8 @@ def before_turn(**kwargs):
                 plan=work.followups.select(work,chat,anchor,message,turn["reply"] or "")
                 if plan:
                     result["context"]+=work.followups.context(plan)
-                    memory.LOG.info("Q follow-up evidence type=%s matched=%s sources=%d",
-                                    plan["category"],plan["matched"],len(plan["sources"]))
+                    memory.LOG.info("Q follow-up evidence type=%s matched=%s sources=%d hints=%d",
+                                    plan["category"],plan["matched"],len(plan["sources"]),len(plan["hints"]))
                 result["context"]+=work.followups.learning_context(work,chat)
         except (ValueError,TypeError,sqlite3.Error,OSError):
             memory.LOG.warning("Q prepared context unavailable")
