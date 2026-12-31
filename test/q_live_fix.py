@@ -200,6 +200,23 @@ class Followups(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.answers[-1][1],"The route runs north.")
         self.assertEqual(f.select(w,"777",850,"what did the original route plan say about the train?",reply="841")["receipt"],841)
 
+    async def test_prepared_context_enters_llm_before_question(self):
+        w=self.work
+        f=w.followups
+        body="Oracle disclosed no borrowings outstanding as of November 30 under its $15.7 billion supplier facility."
+        with w.db() as c:
+            w.conversation.pointer(c,"777",900,None)
+            f.record(c,"777",900,901,f.prepare(w,"777",900,body))
+            w.conversation.pointer(c,"777",902,None)
+        with w.db() as c:
+            c.execute("update q_followups set answers=? where receipt=901",
+                      ('{"Has Oracle drawn any of the money?":"No borrowings were outstanding on November 30, according to Oracle’s filing."}',))
+        with patch.object(self.plugin,"identity",return_value=("q","777","902")):
+            result=self.plugin.before_turn(platform="telegram",session_id="owner",turn_id="prepared-context",
+                user_message="has oracle drawn any money?")
+        self.assertIn("No borrowings were outstanding",result["context"])
+        self.assertIn("Oracle’s filing",result["context"])
+
     async def test_missing_bot_flag(self):
         await self.ask(40,"remind me in 50 mins to find the camera charger")
         ev=self.event(42,"found it, cancel this one",41)
