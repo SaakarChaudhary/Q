@@ -158,6 +158,25 @@ class Followups(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(row["state"],"done")
             self.assertTrue(json.loads(row["checkpoint"])["answers"])
             self.assertEqual(await f.resume(w,self.plugin.memory,"777"),0)
+            with w.db() as c:
+                row=c.execute("select id,receipt from q_research_jobs where chat='777' and anchor=900").fetchone()
+                checkpoint=dict(prepared=[sorted(prepared[0]),prepared[1],prepared[2]],
+                                queries=[["evidence","albania evidence"],["term","albania term"]],
+                                rows=prepared[2],completed=[0])
+                c.execute("update q_research_jobs set state='running',lease_until=?,checkpoint=? where id=?",
+                          (int(time.time())-10,json.dumps(checkpoint),row["id"]))
+            f._jobs.clear()  # Simulate a process restart after the first source checkpoint.
+            with patch.object(f,"search",return_value=[["https://example.org/term","Albania term source"]]) as second, \
+                 patch.object(f,"synthesize",return_value={"why?":"The reason is sourced."}):
+                resumed=await f.resume(w,self.plugin.memory,"777")
+                self.assertEqual(resumed,1)
+                for _ in range(30):
+                    await asyncio.sleep(.01)
+                    with w.db(readonly=True) as c:
+                        state=c.execute("select state from q_research_jobs where chat='777' and anchor=900").fetchone()[0]
+                    if state=="done":break
+                self.assertEqual(state,"done")
+                self.assertEqual(second.call_count,1)
         with w.db() as c:
             for n,category in enumerate(("amount","amount","amount")):
                 c.execute("INSERT OR IGNORE INTO q_followup_history VALUES(?,?,?,?,?,?)",

@@ -336,31 +336,6 @@ def synthesize(w,memory,subject,branches,rows,questions):
     return answers
 
 
-def prefetch(w,memory,chat,receipt,subject,prepared,history):
-    import concurrent.futures
-    terms,branches,evidence=prepared
-    queries=predict(subject,branches,history)
-    # A concurrency budget is independent of the number of prepared questions.
-    # Further terms can be covered by the same retrieved sources.
-    rows=list(evidence)
-    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
-        searches=[pool.submit(search,w,query) for _,query in queries[:3]]
-        for future in searches:
-            try:
-                for row in future.result(timeout=8):
-                    if row not in rows:rows.append(row)
-            except (OSError,TypeError,ValueError,RuntimeError,TimeoutError):continue
-    if not rows:return
-    relevant=sorted(rows,key=lambda r:len(words(subject)&words(r[1])),reverse=True)[:18]
-    answers=synthesize(w,memory,subject,branches,relevant,[q for q,_ in queries])
-    with w.db() as c:
-        updated=c.execute("""UPDATE q_followups SET evidence=?,answers=? WHERE chat=? AND receipt=?
-            AND stamp>? AND (task IS NULL OR EXISTS(SELECT 1 FROM work w WHERE w.id=q_followups.task
-            AND w.revision=q_followups.revision AND w.status!='cancelled'))""",
-            (json.dumps(relevant,ensure_ascii=False),json.dumps(answers,ensure_ascii=False),chat,receipt,time.time()-_TTL)).rowcount
-    if updated:memory.LOG.info("Q proactive research ready: searches=%d sources=%d answers=%d",len(searches),len(relevant),len(answers))
-
-
 def _prepared_from_job(row):
     data=json.loads(row["checkpoint"] or "{}").get("prepared")
     if isinstance(data,list) and len(data)==3:return tuple(data)
@@ -404,6 +379,8 @@ def prefetch(w,memory,chat,receipt,subject,prepared,history,*,job_id=None,lease=
         try:checkpoint=json.loads(row["checkpoint"] or "{}")
         except (ValueError,TypeError):checkpoint={}
         rows=list(checkpoint.get("rows",rows))
+        if checkpoint.get("queries"):
+            queries=[tuple(item) for item in checkpoint["queries"]]
     completed=set(checkpoint.get("completed",[]))
     pending=[(i,q) for i,(_,q) in enumerate(queries[:6]) if i not in completed]
     with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
@@ -421,12 +398,14 @@ def prefetch(w,memory,chat,receipt,subject,prepared,history,*,job_id=None,lease=
                         if not row:return
                         try:state=json.loads(row["checkpoint"] or "{}")
                         except (ValueError,TypeError):state={}
-                        state.update(prepared=list(prepared),rows=rows,completed=sorted(completed),
-                                     queries=[q for _,q in queries[:6]])
+                        state.update(prepared=[sorted(prepared[0]),prepared[1],prepared[2]],
+                                     rows=rows,completed=sorted(completed),queries=queries[:6])
                         c.execute("UPDATE q_research_jobs SET checkpoint=?,updated=? WHERE id=? AND receipt=? AND lease_until=?",
                                   (json.dumps(state,ensure_ascii=False),int(time.time()),job_id,int(receipt),lease))
             except (OSError,TypeError,ValueError,RuntimeError,TimeoutError):continue
-    if not rows:return
+    if not rows:
+        if job_id:_checkpoint(w,job_id,receipt,lease,state='retry',error='no_sources',retry=True)
+        return
     relevant=sorted(rows,key=lambda r:len(words(subject)&words(r[1])),reverse=True)[:24]
     answers=synthesize(w,memory,subject,branches,relevant,[q for q,_ in queries])
     with w.db() as c:
@@ -512,13 +491,11 @@ def request(w,chat,mid,text):
     now=int(time.time())
     job=w.key("q-research",chat,str(mid))
     with w.db() as c:
+        c.execute("DELETE FROM q_research_jobs WHERE chat=? AND state='requested' AND created<?",
+                  (chat,now-86400))
         c.execute("""INSERT OR IGNORE INTO q_research_jobs
             (id,chat,anchor,subject,state,created,updated) VALUES(?,?,?,?,'requested',?,?)""",
                   (job,chat,int(mid),subject,now,now))
-    with w.db() as c:
-        c.execute("""INSERT OR IGNORE INTO q_research_jobs
-            (id,chat,anchor,subject,state,created,updated) VALUES(?,?,?,?,'requested',?,?)""",
-                  (w.key("q-research",chat,str(mid)),chat,int(mid),subject,int(time.time()),int(time.time())))
     with _lock:
         _requests[chat,str(mid)]=text
         while len(_requests)>32:_requests.popitem(last=False)
