@@ -104,7 +104,7 @@ def start(owner,mid,text):
 _slots=BoundedSemaphore(4)
 GAPS={
     "filings":("filing disclosures agreement terms","site:sec.gov filing credit agreement"),
-    "primary":("official statement","press release primary source"),
+    "primary":("official documents disclosures","press release primary source"),
     "timeline":("timeline dates","chronology official announcement"),
     "evidence":("evidence verification","independent analysis evidence"),
     "meaning":("technical explanation","definition official documentation"),

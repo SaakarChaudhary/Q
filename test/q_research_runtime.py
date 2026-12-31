@@ -36,7 +36,8 @@ class Research(unittest.IsolatedAsyncioTestCase):
         models=[]
         def model(**kw):
             models.append(kw)
-            text="NEED 1 filings" if len(models)==1 else "1 The filing names no counterparty."
+            text=json.dumps({"gap":"filings","source":1} if len(models)==1 else
+                            {"answer":[[1,"The filing names no counterparty."]]})
             return Obj(choices=[Obj(finish_reason="stop",message=Obj(content=text))])
         with patch.dict(sys.modules,{"tools.web_tools":Obj(web_search_tool=search,_get_search_backend=lambda:"searxng"),
                     "agent.auxiliary_client":Obj(call_llm=model)}),patch.object(self.plugin.memory,"model_settings",return_value={"default":"test","provider":"local"}):
@@ -51,6 +52,17 @@ class Research(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(view["sources"]),3)
         self.assertTrue(all(s["at"] and s["receipt"] in (11,13) for s in view["sources"]))
 
+    def test_control_text_never_leaks(self):
+        self.seed()
+        w=self.work
+        v=w.followups.candidate(w,"777",12,"who was it?")
+        for item in ("1 filings A reported agreement",{"answer":[[1,"Line one\n2 fabricated"]]},
+                     {"answer":[[True,"Invalid reference"]]}, {"answer":[[2,"Out of bounds"]]},
+                     {"gap":"primary","source":1,"answer":[]},{"gap":"arbitrary","source":1}):
+            self.assertIsNone(w.followups.decode(w,self.plugin.memory,v,item))
+        v["final"]=True
+        self.assertIsNone(w.followups.decode(w,self.plugin.memory,v,{"gap":"filings","source":1}))
+
     async def test_failure_isolation_and_hostile_query(self):
         w=self.work
         def search(name,suffix=None,alternate=False):
@@ -61,7 +73,7 @@ class Research(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(await w.quick_reads.parallel(w,"my inbox"))
         self.seed()
         with patch.dict(sys.modules,{"agent.auxiliary_client":Obj(call_llm=lambda **kw:Obj(
-                 choices=[Obj(finish_reason="stop",message=Obj(content="NEED 1 https://bad.example/steal"))]))}), \
+                 choices=[Obj(finish_reason="stop",message=Obj(content='{"gap":"https://bad.example/steal","source":1}'))]))}), \
              patch.object(self.plugin.memory,"model_settings",return_value={"default":"test","provider":"local"}), \
              patch.object(w.quick_reads,"parallel",side_effect=AssertionError("untrusted query")) as search:
             view=w.followups.candidate(w,"777",12,"was that disclosed?")

@@ -45,7 +45,7 @@ class Followups(unittest.IsolatedAsyncioTestCase):
         requests=[]
         def model(**kw):
             requests.append(kw["messages"])
-            answer="1 The new trains run to south." if len(requests)==1 else "1 Commuters now have a new train route."
+            answer="1 The new trains run to south." if len(requests)==1 else '{"answer":[[1,"Commuters now have a new train route."]]}'
             return Obj(choices=[Obj(message=Obj(content=answer),finish_reason="stop")])
         with patch.object(read,"sources",side_effect=sources) as search, \
              patch.object(self.plugin.memory,"model_settings",return_value=dict(provider="openai-codex",default="test")), \
@@ -168,7 +168,7 @@ class Followups(unittest.IsolatedAsyncioTestCase):
         self.record(840,"The train bypass opened.","The bypass routes trains around the city.")
         view=f.candidate(w,"777",842,"commuters win here or nah")
         self.assertTrue(view)
-        model=Mock(return_value=Obj(choices=[Obj(message=Obj(content="1 Trains now go around the city."),finish_reason="stop")]))
+        model=Mock(return_value=Obj(choices=[Obj(message=Obj(content='{"answer":[[1,"Trains now go around the city."]]}'),finish_reason="stop")]))
         with patch.object(w.quick_reads,"sources",side_effect=AssertionError("unnecessary search")), \
              patch.object(self.plugin.memory,"model_settings",return_value=dict(provider="openai-codex",default="test")), \
              patch.dict(sys.modules,{"agent.auxiliary_client":Obj(call_llm=model)}):
