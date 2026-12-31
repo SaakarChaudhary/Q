@@ -1,8 +1,8 @@
 """No live search, private owner data or employer writes."""
-import json,base64,tempfile,shutil,time,sqlite3
+import json,base64,tempfile,time
 from pathlib import Path
 from unittest.mock import patch,Mock
-from jarvis_work_audit import PLUGIN,load
+from jarvis_work_audit import stage_owner, load
 
 
 def check_search(execution):
@@ -134,10 +134,7 @@ def check_search(execution):
 
 with tempfile.TemporaryDirectory() as d, patch.object(Path,"home",return_value=Path(d)):
     h=Path(d)/".hermes"
-    (h/"profiles/q").mkdir(parents=True)
-    (h/"profiles/q/config.yaml").touch()
-    (h/".env").write_text("TELEGRAM_HOME_CHANNEL=777\n")
-    shutil.copytree(PLUGIN,h/"jarvis-work")
+    stage_owner(h)
     def reload():return load("work",h/"jarvis-work/work.py")
     w=reload()
     feeds=w.discovery

@@ -2,18 +2,15 @@
 from datetime import datetime
 import json
 from pathlib import Path
-import shutil,sys,tempfile,time
+import sys,tempfile
 from unittest.mock import patch
-from jarvis_work_audit import PLUGIN,load
+from jarvis_work_audit import stage_owner, load
 
 now=int(datetime.fromisoformat('2030-02-01T18:00:00+00:00').timestamp())
 trip=dict(number='6E12',origin='DEL',destination='BOM',departure='2030-02-02T01:30:00+05:30')
 with tempfile.TemporaryDirectory() as tmp,patch.object(Path,'home',return_value=Path(tmp)),patch('time.time',return_value=now) as clock:
     h=Path(tmp)/'.hermes'
-    shutil.copytree(PLUGIN,h/'jarvis-work')
-    (h/'profiles/q').mkdir(parents=True)
-    (h/'profiles/q/config.yaml').touch()
-    (h/'.env').write_text('TELEGRAM_HOME_CHANNEL=777')
+    stage_owner(h)
     w=load('fixture',h/'jarvis-work/work.py')
     with patch.dict(sys.modules,{'work':w}):runner=load('runner_fixture',h/'jarvis-work/runner.py')
     def run(i,goal,extra,*,verified=True,accept=True,request=None):

@@ -1,7 +1,6 @@
 """Private task list and reminders. The existing Telegram scheduler owns delivery."""
 import datetime as dt
 from contextlib import nullcontext
-import json
 import re
 import time
 import uuid
@@ -34,6 +33,10 @@ def init(c):
         id TEXT PRIMARY KEY, owner TEXT NOT NULL, title TEXT NOT NULL, due TEXT,
         status TEXT NOT NULL, revision INTEGER NOT NULL, changed INTEGER NOT NULL,
         source TEXT NOT NULL, reminder TEXT, UNIQUE(owner,source))""")
+    c.execute("""CREATE INDEX IF NOT EXISTS personal_open ON personal_tasks(owner,due IS NULL,due,changed DESC)
+                 WHERE status='open'""")
+    c.execute("""CREATE INDEX IF NOT EXISTS active_reminder ON work(chat,due)
+                 WHERE origin='q' AND worker='q' AND kind='reminder' AND status IN ('waiting','running','blocked')""")
     c.execute("""CREATE TRIGGER IF NOT EXISTS personal_repeat AFTER UPDATE OF status ON work
         WHEN NEW.kind='reminder' AND NEW.status='completed' AND NEW.mode='personal_repeat'
         AND NEW.cadence IN (1440,10080) AND NEW.evidence IS NOT NULL
@@ -63,12 +66,22 @@ def alert_time(value):
     return int(stamp.timestamp())
 
 
-def list_rows(c, owner, history=False):
-    result = []
-    for row in c.execute("""SELECT t.*,r.due AS alert,r.status AS alert_state,r.cadence
+_TASKS="t.owner=?"
+_REMINDERS="chat=? AND origin='q' AND worker='q' AND kind='reminder'"
+_OPEN_TASKS=_TASKS+" AND t.status='open'"
+_ACTIVE_ALERTS=_REMINDERS+" AND status IN ('waiting','running','blocked')"
+
+
+def list_rows(c,owner,history=False,*,ident=None,limit=-1):
+    where=_TASKS if history else _OPEN_TASKS
+    params=(owner,)
+    if ident is not None:
+        where+=" AND t.id=?"
+        params+=(ident,)
+    result=[]
+    for row in c.execute(f"""SELECT t.*,r.due AS alert,r.status AS alert_state
             FROM personal_tasks t LEFT JOIN work r ON r.id=t.reminder AND r.chat=t.owner
-            WHERE t.owner=? AND (? OR t.status='open') ORDER BY t.due IS NULL,t.due,t.changed DESC""",
-            (owner, history)):
+            WHERE {where} ORDER BY t.due IS NULL,t.due,t.changed DESC LIMIT ?""",(*params,limit)):
         item = {k: row[k] for k in ("id","title","due","revision","status","changed")}
         item["source"] = row["source"].split(":")[0]
         if row["alert_state"] in ("waiting","running","blocked"):
@@ -79,18 +92,28 @@ def list_rows(c, owner, history=False):
     return result
 
 
-def listing(c,owner,history=False):
-    tasks = list_rows(c,owner,history)
-    reminders = []
-    for row in c.execute("""SELECT id,title,revision,status,due,cadence,anchor FROM work
-            WHERE chat=? AND origin='q' AND worker='q' AND kind='reminder'
-            AND (? OR status IN ('waiting','running','blocked')) ORDER BY due""",(owner,history)):
+def reminders(c,owner,history=False,*,limit=-1):
+    result=[]
+    where=_REMINDERS if history else _ACTIVE_ALERTS
+    for row in c.execute(f"""SELECT id,title,revision,status,due,cadence,anchor FROM work
+            WHERE {where} ORDER BY due LIMIT ?""",(owner,limit)):
         item = dict(row)
         item["at"] = dt.datetime.fromtimestamp(item.pop("due"),IST).isoformat() if row["due"] else None
         item["repeat"] = {1440:"daily",10080:"weekly"}.get(item.pop("cadence"),"none")
         item["source"] = "Codex" if (item.pop("anchor",None) or "").startswith("Codex:") else "Q"
-        reminders.append(item)
-    return {"tasks":tasks,"reminders":reminders}
+        result.append(item)
+    return result
+
+
+def listing(c,owner,history=False):
+    return dict(tasks=list_rows(c,owner,history),reminders=reminders(c,owner,history))
+
+
+def page(c,owner,resource,count_only):
+    # Count and page are served by the same snapshot and the same predicates.
+    table,read=("work WHERE "+_ACTIVE_ALERTS,reminders) if resource=="reminders" else ("personal_tasks t WHERE "+_OPEN_TASKS,list_rows)
+    count=c.execute("SELECT count(*) FROM "+table,(owner,)).fetchone()[0]
+    return count,read(c,owner,limit=10) if count and not count_only else []
 
 
 def create_alert(w,c,owner,title,at,repeat,origin):
@@ -130,9 +153,8 @@ def execute(w,args,origin="Q",request=None,*,transaction=None):
     if action in ("add","remind") and set(args)&{"id","revision"}:
         raise ValueError("New records have no id")
     with (nullcontext(transaction) if transaction is not None else w.db()) as c:
-        init(c)
         ident = args.get("id")
-        task = c.execute("SELECT * FROM personal_tasks WHERE id=? AND owner=?",(ident,owner)).fetchone()
+        task = c.execute("SELECT * FROM personal_tasks WHERE id=? AND owner=?",(ident,owner)).fetchone() if ident is not None else None
         if action in ("add","remind"):
             title = w.clean(args["title"],200)
             if not title.isprintable():
@@ -193,7 +215,7 @@ def execute(w,args,origin="Q",request=None,*,transaction=None):
             if "at" in args:
                 fields["due"] = alert_time(args["at"])
             return update_reminder(w,c,owner,ident,args["revision"],action,fields)
-        return next(t for t in list_rows(c,owner,True) if t["id"]==ident)
+        return list_rows(c,owner,True,ident=ident)[0]
 
 
 def update_reminder(w,c,owner,ident,revision,action,fields):
@@ -213,19 +235,6 @@ def update_reminder(w,c,owner,ident,revision,action,fields):
     return {"id":ident,"revision":revision+1,"status":status,"title":title,"due":due}
 
 
-def import_open(w,items):
-    with w.db() as c:
-        init(c)
-        for item in items:
-            if item.get("completed"):
-                continue
-            date = re.search(r"📅\s*(\d{4}-\d\d-\d\d)",item["raw"])
-            c.execute("""INSERT OR IGNORE INTO personal_tasks VALUES(?,?,?,?, 'open',1,?,?,NULL)""",
-                      (uuid.uuid4().hex,w.owner(),item["title"],date[1] if date else None,
-                       int(time.time()),"Obsidian:"+item["id"]))
-        return len(list_rows(c,w.owner()))
-
-
 def cancel_named(w,mid,text):
     match=re.fullmatch(r"(?i)(?:please )?(?:cancel|remove|delete|stop) (?:my |the )?reminder (?:to |for |about |called )?(.{1,180}?)[.!]?",text.strip())
     if not match:return
@@ -233,7 +242,7 @@ def cancel_named(w,mid,text):
     if re.search(r"(?i)\b(?:also|then|and|but|instead)\b|[;\n]",name):return
     owner=w.owner()
     with w.db() as c:
-        rows=[r for r in listing(c,owner)["reminders"] if r["title"].casefold().strip().rstrip(".")==name]
+        rows=[r for r in reminders(c,owner) if r["title"].casefold().strip().rstrip(".")==name]
         if len(rows)>1:return "I found more than one reminder with that title. Which time should I cancel?"
         if not rows:return
         row=rows[0]

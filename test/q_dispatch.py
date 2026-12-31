@@ -3,7 +3,6 @@ import asyncio
 from datetime import datetime, timedelta
 import json
 from pathlib import Path
-import shutil
 import tempfile
 import threading
 import time
@@ -11,7 +10,7 @@ from types import SimpleNamespace as Obj
 import unittest
 from unittest.mock import AsyncMock, patch
 
-from jarvis_work_audit import load, PLUGIN
+from jarvis_work_audit import stage_owner, load, PLUGIN
 
 
 class Gateway(unittest.IsolatedAsyncioTestCase):
@@ -23,11 +22,8 @@ class Gateway(unittest.IsolatedAsyncioTestCase):
         self.enterContext(patch('socket.socket.connect', side_effect=AssertionError("network")))
         self.enterContext(patch('subprocess.Popen', side_effect=AssertionError("external process")))
         self.home = root / '.hermes'
-        self.profile = self.home / 'profiles/q'
-        (self.profile / 'state').mkdir(parents=True)
-        (self.profile / 'config.yaml').touch()
-        (self.home / '.env').write_text('TELEGRAM_HOME_CHANNEL=777\n')
-        shutil.copytree(PLUGIN, self.home / 'jarvis-work')
+        self.profile = stage_owner(self.home)
+        (self.profile / 'state').mkdir(parents=True,exist_ok=True)
         self.plugin = load('gateway_fixture', PLUGIN / '__init__.py')
         self.work = self.plugin.work
         self.addCleanup(self.work.close_db)

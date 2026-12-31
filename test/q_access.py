@@ -3,20 +3,15 @@ import asyncio
 import json
 import os
 from pathlib import Path
-import shutil
 import sys
 import tempfile
 from types import SimpleNamespace
 from unittest.mock import patch
-from jarvis_work_audit import load,PLUGIN
+from jarvis_work_audit import stage_owner, load
 
 with tempfile.TemporaryDirectory() as tmp,patch.object(Path,'home',return_value=Path(tmp)):
     h=Path(tmp)/'.hermes'
-    shutil.copytree(PLUGIN,h/'jarvis-work')
-    q=h/'profiles/q'
-    q.mkdir(parents=True)
-    (q/'config.yaml').touch()
-    (h/'.env').write_text('TELEGRAM_HOME_CHANNEL=777')
+    q = stage_owner(h)
     w=load('fixture',h/'jarvis-work/work.py')
     url='https://github.com/sample/demo/issues/8'
     apps=w.component('app_connections')

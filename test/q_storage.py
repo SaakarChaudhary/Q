@@ -1,20 +1,20 @@
 """Synthetic storage, recovery and concurrent access checks."""
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-import shutil
 import sqlite3
 import tempfile
 from unittest.mock import patch
-from jarvis_work_audit import load, PLUGIN
+from jarvis_work_audit import stage_owner, load
 
 
 def exercise(tmp):
     h=tmp/".hermes"
-    (h/"profiles/q").mkdir(parents=True)
-    (h/"profiles/q/config.yaml").touch()
-    (h/".env").write_text("TELEGRAM_HOME_CHANNEL=777\n")
-    shutil.copytree(PLUGIN,h/"jarvis-work")
+    stage_owner(h)
     w=load("storage_work",h/"jarvis-work/work.py")
+    assert not w._modules
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        assert all(m is w.personal_tasks for m in pool.map(w.component,["personal_tasks"]*8))
+    assert set(w._modules)=={"personal_tasks"}
     assert w.manage("q","777","1",dict(action="list"))==[]
     assert w.STATE.stat().st_mode & 0o777==0o600
     with w.db() as c:
@@ -123,6 +123,18 @@ def exercise(tmp):
         with w.db():pass
         with w.db():pass
         assert sync.call_count==2
+    w.close_db()
+    other=load("reopened_work",h/"jarvis-work/work.py")
+    with patch.object(other,"_init_schema",side_effect=AssertionError("Rebuilt identical schema")):
+        with other.db() as c:
+            assert c.execute("SELECT count(*) FROM sqlite_temp_master WHERE type='trigger'").fetchone()[0]==9
+    assert not other._modules
+    with other.db() as c:c.execute("UPDATE q_schema SET build='old'")
+    other.close_db()
+    with patch.object(other,"_init_schema",wraps=other._init_schema) as rebuild:
+        with other.db():pass
+        rebuild.assert_called_once()
+    other.close_db()
     original=w.STATE
     w.STATE=original.with_name("other.sqlite3")
     assert reader()==0

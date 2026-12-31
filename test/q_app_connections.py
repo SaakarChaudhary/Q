@@ -1,6 +1,5 @@
 """Exercise private Telegram enrollment without an external account."""
 import asyncio
-import json
 from pathlib import Path
 import sys
 from types import SimpleNamespace as Obj

@@ -2,7 +2,6 @@
 from jarvis_work_audit import PLUGIN,load
 import sqlite3
 import time
-from types import SimpleNamespace
 
 j=load('journey',PLUGIN/'journey.py')
 plus=load('plus_one',PLUGIN/'plus_one.py')

@@ -9,6 +9,7 @@ import hashlib
 import json
 import logging
 import math
+from itertools import islice
 import re
 import select
 import sqlite3
@@ -399,7 +400,8 @@ def archive(w,chat,anchor,turns,ids=None):
         recent=w.sent_index(index)
         seen={d[2].split(' / Q: ')[-1] for d in docs}
         deliveries={}
-        for key,entry in list(recent.items())[-300:]:
+        for key in reversed(list(islice(reversed(recent),300))):
+            entry=recent[key]
             owner,_,mid=key.partition(':')
             if owner!=chat or not mid.isdigit() or int(mid)>=int(anchor) or not isinstance(entry,dict):continue
             if ids is not None:ids.append(int(mid))

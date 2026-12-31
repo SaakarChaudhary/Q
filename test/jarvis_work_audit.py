@@ -2,7 +2,6 @@
 Every account, file, clock, event and provider response is synthetic.
 A failed acceptance check is a finding. Exit nonzero if any remain.
 """
-import datetime as dt
 import importlib.util
 import json
 from pathlib import Path
@@ -10,11 +9,22 @@ import shutil
 import sys
 import tempfile
 from types import SimpleNamespace as Obj
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1] / "hermes"
 PLUGIN = ROOT / "plugins" / "jarvis-work"
 findings = []
+
+
+def stage_owner(home, *, owner="777", configured=True):
+    """Stage a fresh, writable runtime under a temporary test home."""
+    shutil.copytree(PLUGIN,home/"jarvis-work",copy_function=shutil.copyfile)
+    (home/".env").write_text(f"TELEGRAM_HOME_CHANNEL={owner}\n")
+    profile=home/"profiles/q"
+    if configured:
+        profile.mkdir(parents=True,exist_ok=True)
+        (profile/"config.yaml").touch()
+    return profile
 
 
 def check(name, ok):
@@ -73,7 +83,7 @@ def exercise(tmp):
         other = call(**dict(watch, source_id="separate", instructions="Separate trip"))["id"]
     j = w.claim(task)
     check("Second claim is rejected", w.claim(task) is None)
-    edited = call(action="edit", id=task, revision=1, minutes=60, at="2025-01-01T00:00:00Z")
+    call(action="edit", id=task, revision=1, minutes=60, at="2025-01-01T00:00:00Z")
     w.finish(j, result)
     check("Superseded worker output is withheld", w.delivery() is None)
     check("Stale edits are rejected", "error" in call(action="stop", id=task, revision=1))
@@ -203,7 +213,6 @@ def exercise(tmp):
         check("Calendar success requires matching destination readback",w.operations.execute(w,record)[0]=="verified" and provider.call_count==3)
     delivery=dict(task=pid,slot=0,revision=get(pid)["revision"],target="777",origin="q",channel="telegram")
     (home/"profiles/q/.env").write_text("TELEGRAM_HOME_CHANNEL=777\nTELEGRAM_BOT_TOKEN=fixture\n")
-    import io
     file=Path(doc2["attachment"][6:])
     answer={"ok":True,"result":{"chat":{"id":777},"message_id":8,
                                  "document":{"file_name":file.name,"file_size":file.stat().st_size}}}

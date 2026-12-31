@@ -1,13 +1,12 @@
 """No services, live jobs or messages. Check restart safety and incident lifetimes."""
 from pathlib import Path
-import fcntl,json,sqlite3,tempfile,shutil
+import fcntl,json,sqlite3,tempfile
 from unittest.mock import patch
-from jarvis_work_audit import PLUGIN,load
+from jarvis_work_audit import stage_owner, load
 
 with tempfile.TemporaryDirectory() as tmp, patch.object(Path,"home",return_value=Path(tmp)):
     h=Path(tmp)/".hermes"
-    shutil.copytree(PLUGIN,h/"jarvis-work")
-    (h/".env").write_text("TELEGRAM_HOME_CHANNEL=777\n")
+    stage_owner(h, configured=False)
     w=load("fixture",h/"jarvis-work/work.py")
     guard=w.cron_guard
     cron=h/"profiles/q/cron"

@@ -65,9 +65,7 @@ def read_path(spec):
 
 def visible_frames(page,site):
     for frame in page.frames:
-        if frame==page.main_frame:
-            yield frame
-        elif frame.url.startswith(site+"/") and frame.frame_element().is_visible():
+        if frame==page.main_frame or frame.url.startswith(site+"/") and frame.frame_element().is_visible():
             yield frame
 
 

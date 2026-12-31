@@ -1,9 +1,9 @@
 """Exercise private Telegram selection, approval, and real Chromium with only synthetic HTTP."""
-import base64,hashlib,json,shutil,sqlite3,tempfile,time
+import base64,hashlib,json,sqlite3,tempfile,time
 from pathlib import Path
 from types import SimpleNamespace as Obj
 from unittest.mock import patch
-from jarvis_work_audit import PLUGIN,load
+from jarvis_work_audit import stage_owner, PLUGIN,load
 
 
 def check_navigation(root,site):
@@ -134,12 +134,9 @@ def check_navigation(root,site):
 
 def check(root):
     h=root/".hermes"
-    q=h/"profiles/q"
+    q = stage_owner(h)
     docs=q/"cache/documents"
-    docs.mkdir(parents=True)
-    (q/"config.yaml").touch()
-    (h/".env").write_text("TELEGRAM_HOME_CHANNEL=777\n")
-    shutil.copytree(PLUGIN,h/"jarvis-work")
+    docs.mkdir(parents=True,exist_ok=True)
     plugin=load("plugin",PLUGIN/"__init__.py")
     w=plugin.work
     pdf=b"%PDF-1.4\n"+b"Synthetic resume\n"*4800+b"%%EOF"

@@ -1,19 +1,16 @@
 """Exercise Q's actual isolated browser with local fixtures. No real employer, mailbox or Telegram traffic."""
-import argparse,base64,json,sqlite3,shutil,tempfile,time,socket
+import argparse,base64,json,sqlite3,tempfile,time,socket
 from pathlib import Path
 from types import SimpleNamespace as Obj
 from unittest.mock import patch
-from jarvis_work_audit import PLUGIN,load
+from jarvis_work_audit import stage_owner, load
 
 def exercise(tmp,mixed):
     target=20 if mixed else 10
     home=tmp/".hermes"
-    q=home/"profiles/q"
+    q = stage_owner(home)
     docs=q/"cache/documents"
-    docs.mkdir(parents=True)
-    (q/"config.yaml").touch()
-    (home/".env").write_text("TELEGRAM_HOME_CHANNEL=777\n")
-    shutil.copytree(PLUGIN,home/"jarvis-work")
+    docs.mkdir(parents=True,exist_ok=True)
     pdf=b"%PDF-1.4\n"+b"Synthetic applicant only\n"*1200+b"%%EOF"
     file=docs/"Synthetic_Resume.pdf"
     file.write_bytes(pdf)

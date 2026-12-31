@@ -3,15 +3,14 @@ from datetime import datetime,timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
-from jarvis_work_audit import PLUGIN,load
-import json,sqlite3,shutil,sys,tempfile
+from jarvis_work_audit import stage_owner, PLUGIN,load
+import json,sys,tempfile
 
 with tempfile.TemporaryDirectory() as tmp,patch.object(Path,'home',return_value=Path(tmp)):
     home=Path(tmp)/'.hermes'
     folder=home/'profiles/q/cron'
     folder.mkdir(parents=True)
-    (home/'.env').write_text('TELEGRAM_HOME_CHANNEL=777')
-    shutil.copytree(PLUGIN,home/'jarvis-work')
+    stage_owner(home, configured=False)
     plugin=load('sample',PLUGIN/'__init__.py')
     w=plugin.work
     mod=plugin.reporting
@@ -71,7 +70,7 @@ with tempfile.TemporaryDirectory() as tmp,patch.object(Path,'home',return_value=
                   dict(last_run_at=stamp(day-990)),dict(last_error='rejected')]:
         assert not mod.retryable(dict(retry,**other),day)
     path.write_text(json.dumps(dict(jobs=[retry])))
-    with patch.object(w,'component',return_value=mod),patch.object(mod,'recover') as recover,patch('time.time',return_value=day):
+    with patch.object(mod,'recover') as recover,patch('time.time',return_value=day):
         w.cron_guard.notices(w)
         w.cron_guard.notices(w)
         assert recover.call_count==1 and not w.delivery()

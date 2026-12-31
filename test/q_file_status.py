@@ -1,20 +1,15 @@
 """Offline owner ledger and mocked Telegram document transport."""
 import json
 from pathlib import Path
-import shutil
 import sys
 import tempfile
 from unittest.mock import Mock,patch
-from jarvis_work_audit import PLUGIN,load
+from jarvis_work_audit import stage_owner, load
 
 with tempfile.TemporaryDirectory() as tmp,patch.object(Path,'home',return_value=Path(tmp)),patch('time.time',return_value=1896199200):
     home=Path(tmp)/'.hermes'
-    shutil.copytree(PLUGIN,home/'jarvis-work')
-    profile=home/'profiles/q'
-    profile.mkdir(parents=True)
-    (profile/'config.yaml').touch()
+    profile = stage_owner(home)
     (profile/'.env').write_text('TELEGRAM_BOT_TOKEN=fixture')
-    (home/'.env').write_text('TELEGRAM_HOME_CHANNEL=777')
     w=load('fixture',home/'jarvis-work/work.py')
     with patch.dict(sys.modules,{'work':w}):
         runner=load('runner_fixture',home/'jarvis-work/runner.py')

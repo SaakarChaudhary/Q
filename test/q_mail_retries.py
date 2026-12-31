@@ -1,15 +1,12 @@
 """Persistent outbox fault tests. Nothing leaves the fixture."""
-import json,shutil,tempfile
+import tempfile
 from pathlib import Path
 from unittest.mock import Mock,patch
-from jarvis_work_audit import PLUGIN,load
+from jarvis_work_audit import stage_owner, load
 
 def run(root):
     h=root/'.hermes'
-    shutil.copytree(PLUGIN,h/'jarvis-work')
-    (h/"profiles/q").mkdir(parents=True)
-    (h/"profiles/q/config.yaml").touch()
-    (h/'.env').write_text('TELEGRAM_HOME_CHANNEL=777\n')
+    stage_owner(h)
     def restart():
         return load('retry_work',h/'jarvis-work/work.py')
     w=restart()

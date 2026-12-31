@@ -1,5 +1,6 @@
 """Receipt-bound working memory. No speculative generation, searches or side effects."""
 from collections import OrderedDict
+from contextlib import nullcontext
 import json
 import re
 import time
@@ -163,11 +164,11 @@ def record(c,chat,anchor,receipt,prepared,task=None,revision=None):
     c.execute("DELETE FROM q_followup_history WHERE chat=? AND stamp<?",(chat,now-30*86400))
 
 
-def snapshot(w,chat,mid,reply=""):
+def snapshot(w,chat,mid,reply="",*,connection=None):
     """A rolling window, independent of the next question. Keep sources at their original age."""
     if chat!=w.owner() or not str(mid).isdigit() or (reply and not str(reply).isdigit()):return
     now=int(time.time())
-    with w.db(readonly=True) as c:
+    with (w.db(readonly=True) if connection is None else nullcontext(connection)) as c:
         rows=c.execute("""SELECT f.* FROM q_working_context f LEFT JOIN work w
             ON f.task=w.id AND f.chat=w.chat WHERE f.chat=? AND f.receipt<? AND f.stamp BETWEEN ? AND ?
             AND (f.task IS NULL OR (w.revision=f.revision AND w.status!='cancelled'))
@@ -222,10 +223,9 @@ def context(view):
             "If the referent is ambiguous, ask one short question.\n"+json.dumps(view,ensure_ascii=False))
 
 
-def learning_context(w,chat):
+def learning_context(c,chat):
     """Inject only repeated observed question patterns, never guesses or permissions."""
-    with w.db(readonly=True) as c:
-        counts={row[0]:(row[1],row[2]) for row in c.execute("""SELECT kind,sum(matched),count(*) FROM q_followup_history
+    counts={row[0]:(row[1],row[2]) for row in c.execute("""SELECT kind,sum(matched),count(*) FROM q_followup_history
             WHERE chat=? AND stamp>? GROUP BY kind""",(chat,time.time()-30*86400))}
     repeated=[]
     for kind,(hits,total) in counts.items():

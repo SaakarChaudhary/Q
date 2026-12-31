@@ -1,18 +1,15 @@
 """No live accounts. Exercise recovery, deliverable checks and approved file sending."""
 from pathlib import Path
 from unittest.mock import patch,Mock
-from jarvis_work_audit import PLUGIN,load
-import tempfile,shutil,sys,time,json,hashlib
+from jarvis_work_audit import stage_owner, PLUGIN,load
+import tempfile,sys,time,json
 from types import SimpleNamespace
 
 def exercise(tmp):
     root=tmp/".hermes"
-    shutil.copytree(PLUGIN,root/"jarvis-work")
-    q=root/"profiles/q"
+    q = stage_owner(root)
     folder=q/"cache/documents"
-    folder.mkdir(parents=True)
-    (q/"config.yaml").touch()
-    (root/".env").write_text("TELEGRAM_HOME_CHANNEL=777\n")
+    folder.mkdir(parents=True,exist_ok=True)
     mod=load("plugin",PLUGIN/"__init__.py")
     mod.identity=lambda:("q","777","1")
     w=mod.work

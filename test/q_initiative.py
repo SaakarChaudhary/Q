@@ -1,18 +1,15 @@
 """Offline test of shortcut scope, prompt noise, decision handling and public failures."""
 from pathlib import Path
-import json,sys,tempfile,shutil,time
+import json,sys,tempfile,time
 from types import SimpleNamespace as Obj
 from unittest.mock import patch,AsyncMock,Mock
 import asyncio,sqlite3
 from datetime import datetime,timezone
-from jarvis_work_audit import PLUGIN,load
+from jarvis_work_audit import stage_owner, PLUGIN,load
 
 def exercise(home):
     h=home/".hermes"
-    shutil.copytree(PLUGIN,h/"jarvis-work")
-    (h/"profiles/q").mkdir(parents=True)
-    (h/"profiles/q/config.yaml").touch()
-    (h/".env").write_text("TELEGRAM_HOME_CHANNEL=777\n")
+    stage_owner(h)
     plugin=load("fixture",PLUGIN/"__init__.py")
     w=plugin.work
     with patch.dict(sys.modules,{"work":w}):

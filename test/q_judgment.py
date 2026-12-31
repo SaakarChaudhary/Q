@@ -1,14 +1,11 @@
 """Synthetic end-to-end owner decision tests without external traffic."""
-import tempfile,shutil,json,time
+import tempfile,time
 from pathlib import Path
 from unittest.mock import patch
-from jarvis_work_audit import PLUGIN,load
+from jarvis_work_audit import stage_owner, PLUGIN,load
 with tempfile.TemporaryDirectory() as tmp,patch.object(Path,'home',return_value=Path(tmp)),patch('socket.socket.connect',side_effect=AssertionError('network')):
     h=Path(tmp)/'.hermes'
-    (h/'profiles/q').mkdir(parents=True)
-    (h/'.env').write_text('TELEGRAM_HOME_CHANNEL=777\n')
-    (h/'profiles/q/config.yaml').touch()
-    shutil.copytree(PLUGIN,h/'jarvis-work')
+    stage_owner(h)
     p=load('q_decide',PLUGIN/'__init__.py')
     w=p.work
     j=w.judgment

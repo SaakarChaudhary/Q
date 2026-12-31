@@ -1,7 +1,6 @@
 """Synthetic WhatsApp history, private operator feed and actual Q ledger."""
 import io
 import json
-import os
 from pathlib import Path
 import sqlite3
 import subprocess

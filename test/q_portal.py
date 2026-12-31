@@ -4,17 +4,15 @@ The broker maps only the reserved portal.example origin to this fixture, never t
 import base64
 import http.client
 import json
-import shutil
 import sqlite3
 import sys
 import tempfile
 import threading
-import time
 from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
 from urllib.parse import urlsplit
-from jarvis_work_audit import PLUGIN, load, check, findings
+from jarvis_work_audit import stage_owner, load, check, findings
 
 ORIGIN="https://portal.example"
 NOW=[1800000000]
@@ -22,10 +20,7 @@ NOW=[1800000000]
 
 def exercise(root):
     home=root/".hermes"
-    (home/"profiles/q").mkdir(parents=True)
-    (home/"profiles/q/config.yaml").touch()
-    (home/".env").write_text("TELEGRAM_HOME_CHANNEL=777\n")
-    shutil.copytree(PLUGIN,home/"jarvis-work")
+    stage_owner(home)
     # The browser needs only the script file and the fake session inside its isolated container.
     w=load("work",home/"jarvis-work/work.py")
     with patch.dict(sys.modules,{"work":w}):

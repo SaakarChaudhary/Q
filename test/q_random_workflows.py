@@ -1,9 +1,9 @@
 """Real SQLite, dispatch and scheduler with synthetic provider evidence, simulated time and no network."""
-from datetime import datetime,timezone,timedelta
+from datetime import datetime,timezone
 from pathlib import Path
-import random,json,re,sys,time,shutil,tempfile,os
+import random,re,sys,tempfile
 from unittest.mock import patch
-from jarvis_work_audit import PLUGIN,load
+from jarvis_work_audit import stage_owner, PLUGIN,load
 
 CASES=['Train fare below the budget','Hotel cancellation window','Clinic appointment availability',
        'Product restock','Conference registration','Contract renewal deadline',
@@ -17,11 +17,7 @@ def run(seed):
         start=1798420000
         clock.return_value=start
         h=Path(tmp)/'.hermes'
-        profile=h/'profiles/q'
-        profile.mkdir(parents=True)
-        (profile/'config.yaml').touch()
-        (h/'.env').write_text('TELEGRAM_HOME_CHANNEL=777\n')
-        shutil.copytree(PLUGIN,h/'jarvis-work')
+        stage_owner(h)
         w=load('workflow_fixture',h/'jarvis-work/work.py')
         with patch.dict(sys.modules,{'work':w}):runner=load('work_runner',PLUGIN/'runner.py')
         def get(task):

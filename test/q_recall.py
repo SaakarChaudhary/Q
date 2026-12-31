@@ -1,8 +1,8 @@
 """Replay unrelated domains, topic changes and cross-session recall offline."""
-import json, sqlite3, tempfile, time, shutil
+import json, sqlite3, tempfile, time
 from pathlib import Path
 from unittest.mock import patch
-from jarvis_work_audit import load, PLUGIN
+from jarvis_work_audit import stage_owner, load, PLUGIN
 
 with tempfile.TemporaryDirectory() as folder, patch.object(Path, 'home',return_value=Path(folder)), \
         patch('socket.socket.connect',side_effect=AssertionError('offline only')), \
@@ -10,8 +10,7 @@ with tempfile.TemporaryDirectory() as folder, patch.object(Path, 'home',return_v
     h=Path(folder)/'.hermes'
     q=h/'profiles/q'
     q.mkdir(parents=True)
-    (h/'.env').write_text('TELEGRAM_HOME_CHANNEL=777\n')
-    shutil.copytree(PLUGIN,h/'jarvis-work')
+    stage_owner(h, configured=False)
     plugin=load('isolated',PLUGIN/'__init__.py')
     w=plugin.work
     r=plugin.memory

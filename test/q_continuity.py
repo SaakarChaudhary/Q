@@ -1,18 +1,14 @@
 """No network. Cross-route and recovery checks use temporary owner stores."""
 from datetime import datetime,timezone,timedelta
-import json,shutil,sqlite3,tempfile,time
+import json,tempfile,time
 from unittest.mock import Mock,patch
 from pathlib import Path
-from jarvis_work_audit import PLUGIN,load
+from jarvis_work_audit import stage_owner, PLUGIN,load
 
 
 def exercise(root):
     h=root/".hermes"
-    q=h/"profiles/q"
-    q.mkdir(parents=True)
-    (q/"config.yaml").touch()
-    (h/".env").write_text("TELEGRAM_HOME_CHANNEL=777\n")
-    shutil.copytree(PLUGIN,h/"jarvis-work")
+    q = stage_owner(h)
     plugin=load("fixture",PLUGIN/"__init__.py")
     plugin.wake_work=Mock()
     plugin.identity=lambda:("q","777","91")
@@ -197,10 +193,7 @@ with tempfile.TemporaryDirectory() as d,patch.object(Path,"home",return_value=Pa
 
 def parallel_requests(root):
     h=root/'.hermes'
-    (h/'profiles/q').mkdir(parents=True)
-    (h/'profiles/q/config.yaml').touch()
-    (h/'.env').write_text('TELEGRAM_HOME_CHANNEL=777\n')
-    shutil.copytree(PLUGIN,h/'jarvis-work')
+    stage_owner(h)
     plug=load('parallel_tasks',PLUGIN/'__init__.py')
     plug.identity=lambda:('q','777','90')
     def request(title):return json.loads(plug.handle(dict(action='start_goal',title=title,instructions=title)))
@@ -216,10 +209,7 @@ with tempfile.TemporaryDirectory() as folder,patch.object(Path,'home',return_val
 
 def routine(folder):
     home=folder/'.hermes'
-    (home/'profiles/q').mkdir(parents=True)
-    (home/'profiles/q/config.yaml').touch()
-    (home/'.env').write_text('TELEGRAM_HOME_CHANNEL=777\n')
-    shutil.copytree(PLUGIN,home/'jarvis-work')
+    stage_owner(home)
     w=load('first',PLUGIN/'__init__.py').work
     settings=dict(title='Weekly inventory outlook',instructions='Compare demand to available inventory',
                   source_id='weekly',minutes=10080,until_stopped=True,mode='each')
@@ -292,8 +282,7 @@ structured_mail()
 
 def proactive(root):
     home=root/".hermes"
-    shutil.copytree(PLUGIN,home/"jarvis-work")
-    (home/".env").write_text("TELEGRAM_HOME_CHANNEL=777\n")
+    stage_owner(home, configured=False)
     w=load("screening_fixture",home/"jarvis-work/work.py")
     op=w.component("opportunities")
     now=datetime(2027,1,12,10,tzinfo=op.IST)

@@ -1,17 +1,14 @@
 """No email, real account, browser or employer is contacted."""
-import base64, json, shutil, tempfile, sys
+import base64, json, tempfile, sys
 from pathlib import Path
 from types import SimpleNamespace as Obj
 from unittest.mock import patch,Mock
-from jarvis_work_audit import PLUGIN, load
+from jarvis_work_audit import stage_owner, PLUGIN, load
 from datetime import datetime,timezone
 now=[1800000000]
 def exercise(tmp):
     h=tmp/".hermes"
-    (h/"profiles/q").mkdir(parents=True)
-    (h/"profiles/q/config.yaml").touch()
-    (h/".env").write_text("TELEGRAM_HOME_CHANNEL=777\n")
-    shutil.copytree(PLUGIN,h/"jarvis-work")
+    stage_owner(h)
     plugin=load("plugin",PLUGIN/"__init__.py")
     w=plugin.work
     def call(action,anchor="1",**kw):

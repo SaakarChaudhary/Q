@@ -1,16 +1,13 @@
 """Synthetic consent checks. No login, network access or real delivery."""
 from pathlib import Path
 from unittest.mock import patch
-import json,shutil,tempfile,time
-from jarvis_work_audit import PLUGIN,load
+import json,tempfile,time
+from jarvis_work_audit import stage_owner, load
 
 with tempfile.TemporaryDirectory() as tmp,patch.object(Path,'home',return_value=Path(tmp)):
     root=Path(tmp)/'.hermes'
-    home=root/'profiles/q'
-    (home/'space-state').mkdir(parents=True)
-    (home/'config.yaml').touch()
-    (root/'.env').write_text('TELEGRAM_HOME_CHANNEL=777')
-    shutil.copytree(PLUGIN,root/'jarvis-work')
+    home = stage_owner(root)
+    (home/'space-state').mkdir(parents=True,exist_ok=True)
     w=load('fixture',root/'jarvis-work/work.py')
     h=w.component('handoff')
     a=w.component('app_connections')

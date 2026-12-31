@@ -1,6 +1,5 @@
 """Q default styling is scoped, repeatable, and reviewable before release."""
 import sys
-from pathlib import Path
 from jarvis_work_audit import PLUGIN, load
 
 design=load('design',PLUGIN/'space_design.py')

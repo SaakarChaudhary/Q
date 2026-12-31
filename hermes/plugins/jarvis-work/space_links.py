@@ -5,8 +5,6 @@ from functools import lru_cache
 import stat
 import json
 import marshal
-import importlib.util
-from pathlib import Path
 import os
 import re
 import sqlite3
@@ -29,15 +27,6 @@ def atomic(folder,path,value):
             json.dump(value,stream,ensure_ascii=False)
         os.replace(draft,path)
         return signature(path.lstat())
-
-
-@lru_cache(maxsize=1)
-def _dashboard():
-    # Reminder commits also call sync through the minimal globals adapter.
-    spec=importlib.util.spec_from_file_location('upcoming',Path(__file__).with_name('upcoming.py'))
-    module=importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
 
 
 def refresh(w,c):
@@ -68,7 +57,7 @@ def refresh(w,c):
         now=int(time.time())
         # Always query under flock, even within the same second. Skip decoding
         # the last file only if both the committed projection and file match.
-        dashboard=_dashboard()
+        dashboard=w.component("upcoming")
         try:
             extra={"ownerHash":hashlib.sha256(owner.encode()).hexdigest()}
             editable={r[0] for r in rows[:200] if r[-1]=='waiting' and dashboard.eligible(c,r[0],now)}

@@ -1,8 +1,8 @@
 """Public job-page renderer policy, integration and no-write checks. No network."""
 from types import SimpleNamespace
 from unittest.mock import patch
-from jarvis_work_audit import PLUGIN,load
-import json,shutil,tempfile
+from jarvis_work_audit import stage_owner, PLUGIN,load
+import json,tempfile
 from pathlib import Path
 
 reader=load("careers_reader",PLUGIN/"careers_reader.py")
@@ -25,10 +25,7 @@ for path,body in (("/widgets",dict(ddoKey="submitApplication")),("/widgets",dict
 print("PASS Public rendering allows page configuration and disallows submissions, logins and uploads")
 with tempfile.TemporaryDirectory() as tmp,patch.object(Path,"home",return_value=Path(tmp)):
     h=Path(tmp)/".hermes"
-    shutil.copytree(PLUGIN,h/"jarvis-work")
-    (h/"profiles/q").mkdir(parents=True)
-    (h/"profiles/q/config.yaml").touch()
-    (h/".env").write_text("TELEGRAM_HOME_CHANNEL=777\n")
+    stage_owner(h)
     plugin=load("fixture",PLUGIN/"__init__.py")
     plugin.identity=lambda:("q","777","1")
     w=plugin.work

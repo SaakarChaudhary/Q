@@ -7,24 +7,53 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+import stat
 import threading
 import time
 import uuid
 import importlib.util
 from functools import lru_cache
 
+# Each plugin generation has its own service instances. A name outside these
+# layers always gets a fresh module, including plugins with per-call state.
+_LAYERS = {
+    "dialogue": "adaptive conversation rapid quick_reads quick_math quotes voice followups",
+    "memory": "owner_profile judgment initiative journey reporting continuity cron_guard",
+    "access": "access connected source_checks draft_consent operations coord",
+    "spaces": "personal_tasks space_entries space_links space_design widgets spaces upcoming",
+    "workflow": "authoring planner execution goals batches outcomes plus_one next_step verified_outcomes",
+    "research": "campaign shortlist role_fit cv_facts discovery resume site",
+    "execution": "computer handoff watch_events flight_follow",
+}
+_SHARED=frozenset(" ".join(_LAYERS.values()).split())
+_modules={}
+_load_lock=threading.RLock()
+
+
 def component(name):
-    # Share only within one plugin generation. Helpers with per-call mutable state stay isolated.
-    # The cache belongs to this particular work module and plugin generation.
-    if name in ("computer","space_design","next_step","widgets","spaces","handoff",
-                "watch_events","flight_follow","verified_outcomes"):
-        return _shared_helper(name)
-    return _load_component(name)
+    if name not in _SHARED:return _load_component(name)
+    with _load_lock:
+        if name not in _modules:_modules[name]=_load_component(name)
+        return _modules[name]
 
 
-@lru_cache(maxsize=9)
-def _shared_helper(name):
-    return _load_component(name)
+def __getattr__(name):
+    source="plus_one" if name=="plus" else name
+    if source not in _SHARED:raise AttributeError(name)
+    value=component(source)
+    globals()[name]=value
+    return value
+
+
+class _Services:
+    """The same lazy binding for calls inside this file and external plugin users."""
+    __slots__=()
+    def __getattr__(self,name):
+        if name in globals():return globals()[name]
+        return __getattr__(name)
+
+
+services=_Services()
 
 
 def _load_component(name):
@@ -34,65 +63,34 @@ def _load_component(name):
     return mod
 
 def file_version(path):
-    st=path.stat()
+    return _version(path.stat())
+
+
+def _version(st):
     return st.st_dev,st.st_ino,st.st_size,st.st_mtime_ns,st.st_ctime_ns
 
 
 @lru_cache(maxsize=1)
-def _sent_snapshot(raw):
-    data=json.loads(raw)
+def _sent_snapshot(path,version):
+    # Revalidate the opened file to avoid caching a concurrent replacement.
+    with os.fdopen(os.open(path,os.O_RDONLY | os.O_NOFOLLOW),"rb") as stream:
+        data=json.load(stream)
+        if _version(os.fstat(stream.fileno()))!=version or file_version(path)!=version:
+            raise ValueError("Receipt file changed during read")
     if not isinstance(data,dict):raise ValueError("Invalid delivery index")
     return data
 
 
 def sent_index(path):
-    """Read-only owner receipt snapshot, invalidated by in-place edits and atomic replacement."""
+    """Cache one parsed receipt index, never a second copy of its raw bytes."""
     try:
-        if path.is_symlink():return {}
-        return _sent_snapshot(path.read_bytes())
+        st=path.lstat()
+        if not stat.S_ISREG(st.st_mode):return {}
+        return _sent_snapshot(path,_version(st))
     except (ValueError,OSError):
         return {}
 
 
-personal_tasks=component("personal_tasks")
-rapid=component("rapid")
-quotes=component("quotes")
-quick_reads=component("quick_reads")
-followups=component("followups")
-source_checks=component("source_checks")
-draft_consent=component("draft_consent")
-space_entries=component("space_entries")
-authoring=component("authoring")
-adaptive=component("adaptive")
-access=component("access")
-plus=component("plus_one")
-journey=component("journey")
-initiative=component("initiative")
-owner_profile=component("owner_profile")
-judgment=component("judgment")
-role_fit=component("role_fit")
-cv_facts=component("cv_facts")
-cron_guard=component("cron_guard")
-reporting=component("reporting")
-voice=component("voice")
-execution=component("execution")
-conversation=component("conversation")
-continuity=component("continuity")
-goals=component("goals")
-batches=component("batches")
-shortlist=component("shortlist")
-campaign=component("campaign")
-discovery=component("discovery")
-site=component("site")
-resume=component("resume")
-outcomes=component("outcomes")
-planner=component("planner")
-coord=component("coord")
-connected=component("connected")
-operations=component("operations")
-
-
-space_links=component("space_links")
 ROOT = Path.home()/".hermes"
 STATE = ROOT/"shared-context"/"work.sqlite3"
 VISIBLE = ("q",)
@@ -211,6 +209,33 @@ def _track_reminders(con):
             BEGIN SELECT q_reminder_changed(); END""")
 
 
+_SCHEMA=("journey","initiative","owner_profile","judgment","plus_one","coord",
+         "conversation","goals","batches","shortlist","campaign","discovery")
+_MIGRATIONS=("continuity","personal_tasks","rapid","quotes","followups")
+
+
+@lru_cache(maxsize=1)
+def _schema_build():
+    # Bind the fast reopen path to this installed generation and all schema providers.
+    names=("work",*_SCHEMA,"authoring","planner","outcomes","resume",*_MIGRATIONS)
+    return key(*(file_version(Path(__file__).with_name(n+".py")) for n in names))
+
+
+def _ensure_schema(con,version):
+    build=_schema_build()
+    if con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='q_schema'").fetchone():
+        if con.execute("SELECT 1 FROM q_schema WHERE build=? AND version=?",(build,version)).fetchone():
+            return
+    _init_schema(con)
+    con.execute("BEGIN IMMEDIATE")
+    for name in _MIGRATIONS:
+        mod=component(name)
+        (mod.init if name=="personal_tasks" else mod.schema)(con)
+    con.execute("CREATE TABLE IF NOT EXISTS q_schema(id INTEGER PRIMARY KEY, build TEXT, version INTEGER)")
+    con.execute("INSERT OR REPLACE INTO q_schema VALUES(1,?,?)",
+                (build,con.execute("PRAGMA schema_version").fetchone()[0]))
+
+
 @contextmanager
 def db(*,readonly=False):
     con=_connection(readonly)
@@ -222,16 +247,9 @@ def db(*,readonly=False):
         else:
             _local.reminder_dirty=False
             con.execute("BEGIN IMMEDIATE")
-            if _local.schema!=con.execute("PRAGMA schema_version").fetchone()[0]:
-                # executescript commits pending transactions. Finish all idempotent
-                # DDL before taking the lock for versioned data migrations.
-                _init_schema(con)
-                con.execute("BEGIN IMMEDIATE")
-                continuity.schema(con)
-                personal_tasks.init(con)
-                rapid.schema(con)
-                quotes.schema(con)
-                followups.schema(con)
+            version=con.execute("PRAGMA schema_version").fetchone()[0]
+            if _local.schema!=version:
+                _ensure_schema(con,version)
                 _track_reminders(con)
                 version=con.execute("PRAGMA schema_version").fetchone()[0]
                 con.commit()
@@ -249,7 +267,7 @@ def db(*,readonly=False):
 
 def refresh_reminders(con):
     try:
-        space_links.sync(globals_adapter(),con)
+        services.space_links.sync(_worker,con)
         _local.reminder_pending=False
     except Exception as exc:
         _local.reminder_pending=True
@@ -370,7 +388,7 @@ def recover_connections(router,*,min_age=0):
                     # The original Telegram event is gone after a process restart.
                     # Acknowledge recovery once, never manufacture a new owner turn.
                     label=row["app"].replace("_"," ")
-                    operations.owner_notice(c,chat,"q",
+                    services.operations.owner_notice(c,chat,"q",
                         f"I verified the {label} connection after restarting. If you were waiting on a lookup, send it again.",now)
         except (KeyError,ValueError,TypeError,OSError,StopIteration):
             continue
@@ -417,22 +435,11 @@ def _init_schema(con):
       PRIMARY KEY(origin,anchor));
     CREATE INDEX IF NOT EXISTS expiry_previews ON previews(expires);
     """)
-    journey.schema(con)
-    initiative.schema(con)
-    owner_profile.schema(con)
-    judgment.schema(con)
-    plus.schema(con)
-    coord.schema(con)
-    conversation.schema(con)
-    goals.schema(con)
-    batches.schema(con)
-    shortlist.schema(con)
-    campaign.schema(con)
-    discovery.schema(con)
-    con.executescript(authoring.SCHEMA)
-    planner.schema(con)
-    outcomes.schema(con)
-    resume.schema(con)
+    for name in _SCHEMA:
+        component(name).schema(con)
+    con.executescript(services.authoring.SCHEMA)
+    for name in ("planner","outcomes","resume"):
+        component(name).schema(con)
 
 
 def timestamp(value):
@@ -464,15 +471,15 @@ def create(origin, args, chat=None, anchor=None, *, selection=None):
     now=int(time.time())
     cadence=int(args.get("minutes") or 0)
     due=timestamp(args["at"]) if args.get("at") else now
-    if not cadence and re.search(r"(?i)\b(hourly|every hour)\b",goal) and (args.get("target") or goals.DETECT.search(goal)):
+    if not cadence and re.search(r"(?i)\b(hourly|every hour)\b",goal) and (args.get("target") or services.goals.DETECT.search(goal)):
         args=dict(args,minutes=60)
         cadence=60
     for item in args.get("links",[]):
         if isinstance(item,dict) and item.get("kind")=="site":
             identifier=clean(item["id"],220)
-            if not site.careers_view(identifier):
-                site.origin(identifier)
-    quantity=goals.parse(args,now,due)
+            if not services.site.careers_view(identifier):
+                services.site.origin(identifier)
+    quantity=services.goals.parse(args,now,due)
     if quantity:
         args=dict(args,stop=args.get("stop") or f"{quantity[0]} {quantity[2]} verified")
         cadence=cadence or 15
@@ -485,13 +492,13 @@ def create(origin, args, chat=None, anchor=None, *, selection=None):
     stop=clean(args.get("stop"),500) if cadence else None
     expires=timestamp(args["expires"]) if args.get("expires") else None
     if not expires and (quantity or not cadence):
-        expires=goals.deadline(goal,now,due)
+        expires=services.goals.deadline(goal,now,due)
     mode=args.get("mode","change")
     if (expires and expires<=max(due,now)) or cadence<0 or (cadence and not ongoing and (not expires or expires<=max(now,due))) or mode not in ("change","each"):
         raise ValueError("Use a positive interval, stop condition and expiry beyond the first check")
-    plan=authoring.compile_plan(globals_adapter(),args,title,goal,cadence,now)
+    plan=services.authoring.compile_plan(_worker,args,title,goal,cadence,now)
     if plan['windows']:
-        due=authoring.slot(plan,due-1)
+        due=services.authoring.slot(plan,due-1)
         if expires and due>=expires:raise ValueError("No permitted check before expiry.")
     with db() as c:
         previous=c.execute("SELECT * FROM work WHERE origin=? AND source=? AND worker=? AND kind=?",
@@ -499,7 +506,7 @@ def create(origin, args, chat=None, anchor=None, *, selection=None):
         # Store declared timing separately from the current wake or retry time.
         scheduled=due if args.get("at") else None
         automatic=not args.get("expires") and expires is not None
-        scope=key({k:args[k] for k in (*authoring.FIELDS,"allow_proposals","steps","routes","criteria","format","expected_rows",
+        scope=key({k:args[k] for k in (*services.authoring.FIELDS,"allow_proposals","steps","routes","criteria","format","expected_rows",
                   "review","parallel","family","links","target","unit","metric") if args.get(k) is not None})
         if not previous and not source.startswith("mobile:") and not selection:
             for candidate in c.execute("""SELECT w.*,p.automatic_deadline,p.scheduled_at,p.scope AS request_scope
@@ -509,31 +516,31 @@ def create(origin, args, chat=None, anchor=None, *, selection=None):
                     (chat,origin,worker,now)):
                 if candidate["request_scope"]!=scope or candidate["scheduled_at"]!=scheduled:continue
                 if bool(candidate["automatic_deadline"])!=automatic:continue
-                if coord.same_request(c,candidate,args,goal,title,cadence,expires,mode,stop):
+                if services.coord.same_request(c,candidate,args,goal,title,cadence,expires,mode,stop):
                     previous=candidate
                     break
         if previous:
             return dict(view(previous),duplicate=True,dispatch=previous["status"],found=True,
-                        plan=authoring.describe(c,previous['id']))
+                        plan=services.authoring.describe(c,previous['id']))
         task=uuid.uuid4().hex
         c.execute("""INSERT INTO work(id,origin,source,worker,kind,goal,title,due,cadence,mode,stop,expires,chat,anchor,changed)
             VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (task,origin,source,worker,kind,goal,title,due,cadence,mode,stop,expires,chat,anchor,now))
         c.execute("INSERT INTO request_policy VALUES(?,?,?,?)",(task,int(automatic),scheduled,None if selection else scope))
-        journey.record(c,journey.root(chat,anchor,task),('work',task,due),1,
+        services.journey.record(c,services.journey.root(chat,anchor,task),('work',task,due),1,
                        'batch' if quantity else 'watch' if cadence else 'task','opened','review',now=now)
         if anchor:
-            skip,trip,calendar=plus.scope(chat,anchor)
+            skip,trip,calendar=services.plus.scope(chat,anchor)
             c.execute("INSERT OR IGNORE INTO plus_policy VALUES(?,?,?,?)",(task,int(skip),int(trip),int(calendar)))
-        coord.attach(c,task,args,now,chat)
-        planner.start(c,task,args,now)
+        services.coord.attach(c,task,args,now,chat)
+        services.planner.start(c,task,args,now)
         if quantity:
             c.execute("INSERT INTO goals(task,target,metric,unit,started,automatic) VALUES(?,?,?,?,?,?)",(task,*quantity))
         if args.get("parallel") is True:
             if not quantity or args.get("minutes"):
                 raise ValueError("Use parallel for a counted goal without a fixed interval.")
             c.execute("INSERT INTO parallel_goals VALUES(?)",(task,))
-        outcomes.attach(c,globals_adapter(),task,args)
+        services.outcomes.attach(c,_worker,task,args)
         if selection:
             message,items,profile_id=selection
             if not quantity or quantity[1]!="applications" or len(items)!=quantity[0] or chat!=owner():
@@ -541,9 +548,9 @@ def create(origin, args, chat=None, anchor=None, *, selection=None):
             c.execute("INSERT INTO displayed_lists VALUES(?,?,?)",(task,str(message),json.dumps(items)))
             if profile_id and c.execute("SELECT 1 FROM job_profiles WHERE id=? AND active=1",(profile_id,)).fetchone():
                 c.execute("INSERT INTO job_runs VALUES(?,?,1,?)",(task,profile_id,"listed:"+task))
-            shortlist.enqueue(c,globals_adapter(),{"id":task},goals.candidates(globals_adapter(),{"items":items}))
+            services.shortlist.enqueue(c,_worker,{"id":task},services.goals.candidates(_worker,{"items":items}))
         current=c.execute("SELECT * FROM work WHERE id=?",(task,)).fetchone()
-        report=authoring.attach(c,current,plan,now)
+        report=services.authoring.attach(c,current,plan,now)
         actual=c.execute("SELECT * FROM work WHERE id=?",(task,)).fetchone()
         return dict(view(actual),found=True,dispatch="queued" if actual['status']=='waiting' else 'approval',
                     duplicate=False,plan=report,**({'show_exactly':report['show_exactly']} if 'show_exactly' in report else {}))
@@ -569,13 +576,13 @@ def manage(origin,chat,anchor,a):
                     raise ValueError('Choose an existing reminder.')
             if 'at' in a:fields['due']=timestamp(a['at'])
             if 'title' in a:fields['title']=a['title']
-        return authoring.control(globals_adapter(),a['id'],a['revision'],op,**fields)
+        return services.authoring.control(_worker,a['id'],a['revision'],op,**fields)
     now=int(time.time())
     with db(readonly=action in ("overview","timeline","list","goal_status","get")) as c:
         if action=="overview":
-            return continuity.overview(c,chat)
+            return services.continuity.overview(c,chat)
         if action=="timeline":
-            return continuity.timeline(c,chat,a["id"])
+            return services.continuity.timeline(c,chat,a["id"])
         if action=="list":
             return [view(x) for x in c.execute("""SELECT * FROM work WHERE chat=? AND kind IN ('watch','reminder','action')
                 ORDER BY status IN ('waiting','running','blocked') DESC, changed DESC,id LIMIT 30 OFFSET ?""",(chat,max(0,int(a.get("offset",0)))))]
@@ -584,10 +591,10 @@ def manage(origin,chat,anchor,a):
         if not row:
             raise ValueError("Select an existing task from the private list")
         if action=="goal_status":
-            return continuity.goal(c,row)
+            return services.continuity.goal(c,row)
         if action=="get":
             receipts=[dict(r) for r in c.execute("SELECT slot,channel,status,receipt FROM deliveries WHERE task=? ORDER BY slot DESC LIMIT 8",(task,))]
-            return dict(view(row),plan=authoring.describe(c,task),goal_state=continuity.goal(c,row),timeline=continuity.timeline(c,chat,task),replies=continuity.followup_history(c,task),goal=row["goal"],deliveries=receipts,context=coord.detail(c,task),outcome=outcomes.context(c,row),planning=planner.details(c,row),quantity=goals.context(c,task))
+            return dict(view(row),plan=services.authoring.describe(c,task),goal_state=services.continuity.goal(c,row),timeline=services.continuity.timeline(c,chat,task),replies=services.continuity.followup_history(c,task),goal=row["goal"],deliveries=receipts,context=services.coord.detail(c,task),outcome=services.outcomes.context(c,row),planning=services.planner.details(c,row),quantity=services.goals.context(c,task))
         if a.get("revision")!=row["revision"]:
             raise ValueError("Task changed. Read it again before editing.")
         if row["kind"]!="watch":
@@ -611,7 +618,7 @@ def manage(origin,chat,anchor,a):
             if c.execute("""SELECT 1 FROM approvals WHERE task=? AND revision=? AND
                     state IN ('pending','ready','sending','uncertain','waiting')""",(task,row["revision"])).fetchone():
                 raise ValueError("An action is still open. Keep this task intact and check the existing action before editing.")
-            counted=goals.get(c,task)
+            counted=services.goals.get(c,task)
             if any(k in a and (not counted or a[k]!=counted[k]) for k in ("metric","unit")):
                 raise ValueError("Keep the original unit and success measure for this goal.")
             if "criteria" in a and "routes" not in a:
@@ -619,12 +626,12 @@ def manage(origin,chat,anchor,a):
                 if not isinstance(criteria,list) or not 1<=len(criteria)<=12:
                     raise ValueError("Choose one to twelve specific outcome checks.")
                 if c.execute("SELECT 1 FROM approvals WHERE task=? UNION SELECT 1 FROM job_writes WHERE task=?",
-                             (task,task)).fetchone() or (counted and goals.committed(c,task)):
+                             (task,task)).fetchone() or (counted and services.goals.committed(c,task)):
                     raise ValueError("Keep the existing action and its receipt criteria.")
                 checks=[clean(x,360) for x in criteria]
                 if not c.execute("UPDATE contracts SET criteria=? WHERE task=?",(json.dumps(checks),task)).rowcount:
                     raise ValueError("Missing verification contract")
-            if not set(a).intersection({*authoring.FIELDS,"minutes","expires","at","mode","instructions","stop","target","routes","criteria"}):
+            if not set(a).intersection({*services.authoring.FIELDS,"minutes","expires","at","mode","instructions","stop","target","routes","criteria"}):
                 return dict(view(row),unchanged=True)
             cadence=int(a.get("minutes",row["cadence"]))
             expires=timestamp(a["expires"]) if a.get("expires") else row["expires"]
@@ -635,7 +642,7 @@ def manage(origin,chat,anchor,a):
             policy=c.execute("SELECT * FROM request_policy WHERE task=?",(task,)).fetchone()
             # Legacy deadlines have unknown provenance. Never silently move one.
             if policy and policy["automatic_deadline"] and not a.get("expires") and a.get("at") and not (counted and expires and due<expires):
-                expires=goals.deadline(goal,now,due)
+                expires=services.goals.deadline(goal,now,due)
             if policy:
                 c.execute("""UPDATE request_policy SET automatic_deadline=?, scheduled_at=?,
                     scope=CASE WHEN ? THEN NULL ELSE scope END WHERE task=?""",
@@ -647,14 +654,14 @@ def manage(origin,chat,anchor,a):
                 raise ValueError("Keep an interval and read-only scope or stop this routine.")
             if cadence<0 or mode not in ("each","change") or (cadence and not expires and not ongoing) or (expires and expires<=max(due,now)):
                 raise ValueError("Check interval, mode, stop and expiry")
-            g=goals.get(c,task)
+            g=services.goals.get(c,task)
             if g:
                 if cadence<1:
                     raise ValueError("Use stop to cancel a counted goal")
                 target=a.get("target",g["target"])
                 if type(target) is not int or not 1<=target<=1000:
                     raise ValueError("Invalid target")
-                committed=goals.committed(c,task)
+                committed=services.goals.committed(c,task)
                 if target<committed:
                     raise ValueError("The verified and pending count already exceeds that target")
                 c.execute("UPDATE goals SET target=?,automatic=? WHERE task=?",
@@ -663,21 +670,21 @@ def manage(origin,chat,anchor,a):
                     due=now
             if "routes" in a and any(SECRET.search(str(x)) for x in a.get("criteria",[])):
                 raise ValueError("Keep secrets out of task checks.")
-            prior=authoring.load(c,task,row['revision'])
+            prior=services.authoring.load(c,task,row['revision'])
             if prior and goal!=row['goal']:
                 prior=dict(prior,objective=goal,trigger=goal)
             if prior and prior['effect']=='reminder' and 'instructions' in a and 'trigger' not in a:
                 raise ValueError("Include the revised observation trigger to change this event watch.")
             if prior and prior['windows'] and 'minutes' in a and 'windows' not in a:
                 raise ValueError("Edit the full windows, not only minutes.")
-            saved=outcomes.contract(c,task)
+            saved=services.outcomes.contract(c,task)
             proposed={**saved,**a,'mode':mode,'until_stopped':bool(ongoing and not expires)}
             if g:proposed['target']=g['target']
-            plan=authoring.compile_plan(globals_adapter(),proposed,row['title'],goal,cadence,now,prior)
+            plan=services.authoring.compile_plan(_worker,proposed,row['title'],goal,cadence,now,prior)
             if plan['windows']:
-                due=authoring.slot(plan,due-1)
+                due=services.authoring.slot(plan,due-1)
                 if expires and due>=expires:raise ValueError('No permitted check before expiry.')
-            execution.revise(c,task,a)
+            services.execution.revise(c,task,a)
             keep=cadence>=row["cadence"] and "at" not in a and goal==row["goal"] and expires==row["expires"] and stop==row["stop"] and mode==row["mode"]
             c.execute("""UPDATE work SET goal=?,cadence=?,stop=?,mode=?,expires=?,due=?,revision=revision+1,
                 status='waiting',changed=?,approved=approved*?,claim=NULL,failures=0 WHERE id=?""",
@@ -685,13 +692,13 @@ def manage(origin,chat,anchor,a):
         else:
             raise ValueError("Unknown action")
         c.execute("DELETE FROM previews WHERE task=?",(task,))
-        coord.revise(c,task,"correct" if action=="edit" and goal!=row["goal"] else action)
+        services.coord.revise(c,task,"correct" if action=="edit" and goal!=row["goal"] else action)
         c.execute("UPDATE deliveries SET status='cancelled' WHERE task=? AND status='queued'",(task,))
         updated=c.execute("SELECT * FROM work WHERE id=?",(task,)).fetchone()
         if action=='edit':
             if row['status']=='paused' and plan['effect']!='reminder':
                 c.execute("UPDATE work SET status='paused' WHERE id=?",(task,))
-            report=authoring.attach(c,updated,plan,now)
+            report=services.authoring.attach(c,updated,plan,now)
             if row['status']=='paused' and plan['effect']!='reminder':
                 c.execute("UPDATE outcome_plans SET health='paused' WHERE task=?",(task,))
                 report['health']='paused'
@@ -710,48 +717,59 @@ def claim(task):
         if c.execute("""SELECT 1 FROM work w JOIN plans p ON p.task=w.id WHERE p.parent=?
                          AND w.status IN ('running','waiting')""",(task,)).fetchone():
             return
-        plan=authoring.load(c,task,row['revision'])
+        plan=services.authoring.load(c,task,row['revision'])
         if plan and plan.get('effect')=='reminder' and not plan.get('granted'):
             c.execute("UPDATE work SET status='paused',due=NULL WHERE id=?",(task,))
             return
-        if plan and not authoring.allowed(plan,now) and (not row["expires"] or now<row["expires"]):
-            nxt=authoring.slot(plan,now)
+        if plan and not services.authoring.allowed(plan,now) and (not row["expires"] or now<row["expires"]):
+            nxt=services.authoring.slot(plan,now)
             c.execute("UPDATE work SET due=? WHERE id=?",(min(nxt,row["expires"] or nxt),task))
             return
         token=uuid.uuid4().hex
         c.execute("UPDATE work SET status='running',claim=?,lease=? WHERE id=?",(token,now+840,task))
-        details=coord.detail(c,task)
+        details=services.coord.detail(c,task)
         if plan:details["authored"]=plan
         policy=c.execute("SELECT skip,travel,calendar FROM plus_policy WHERE parent=?",(task,)).fetchone()
         if policy:details['plus_policy']=dict(policy)
-        details["goal_state"]=continuity.goal(c,row)
-        details["planning"]=planner.details(c,row)
-        details["outcome"]=outcomes.context(c,row)
+        details["goal_state"]=services.continuity.goal(c,row)
+        details["planning"]=services.planner.details(c,row)
+        details["outcome"]=services.outcomes.context(c,row)
         if row["cadence"] and not row["expires"]:
             details["outcome"]["prior_check"]=None
-        details["outcome"]["reply_evidence"]=continuity.followup_history(c,task)
+        details["outcome"]["reply_evidence"]=services.continuity.followup_history(c,task)
         planning=details["planning"]
-        planning.update(routes=execution.next_routes(details["outcome"],planning["allowed_previews"]),
-                        related=execution.resources(c,row["title"],task))
-        execution.apply_recovery(planning)
+        planning.update(routes=services.execution.next_routes(details["outcome"],planning["allowed_previews"]),
+                        related=services.execution.resources(c,row["title"],task))
+        services.execution.apply_recovery(planning)
         if "email" in planning["routes"]:
-            planning["uploaded_cv_available"]=bool(campaign.current_cv(globals_adapter()))
-        quantity=goals.context(c,task)
+            planning["uploaded_cv_available"]=bool(services.campaign.current_cv(_worker))
+        quantity=services.goals.context(c,task)
         if quantity:
             if quantity["metric"]=="applications" and "web_form" in planning["allowed_previews"] and not c.execute(
                     "SELECT 1 FROM job_runs WHERE task=?",(task,)).fetchone():
                 # Independent candidates keep their own preview and receipt. Approval
                 # and capacity are still checked for each employer on dispatch.
-                planning["routes"]["web_form"]=execution.PREVIEWS["web_form"]
+                planning["routes"]["web_form"]=services.execution.PREVIEWS["web_form"]
             details["quantity"]=quantity
-            details["batch"]=batches.plan(c,row,quantity,now)
-            shortlist.claim(c,row,details,token,now)
+            details["batch"]=services.batches.plan(c,row,quantity,now)
+            services.shortlist.claim(c,row,details,token,now)
         return dict(row,claim=token,details=details)
 
 
-def globals_adapter():
-    from types import SimpleNamespace
-    return SimpleNamespace(owner_profile=owner_profile,judgment=judgment,role_fit=role_fit,cv_facts=cv_facts,voice=voice,initiative=initiative,reporting=reporting,journey=journey,plus=plus,home=home,owner=owner,component=component,db=db,site=site,view=view,continuity=continuity,execution=execution,shortlist=shortlist,goals=goals,batches=batches,SECRET=SECRET,key=key,planner=planner,timestamp=timestamp,clean=clean)
+class _WorkerAPI:
+    """Preserve the worker's explicit interface without constructing it on every call."""
+    __slots__=()
+    _allowed=frozenset((
+        "owner_profile judgment role_fit cv_facts voice initiative reporting journey plus "
+        "home owner component db site view continuity execution shortlist goals batches "
+        "SECRET key planner timestamp clean").split())
+
+    def __getattr__(self,name):
+        if name not in self._allowed:raise AttributeError(name)
+        return getattr(services,name)
+
+
+_worker=_WorkerAPI()
 
 
 # Extra reads are bounded per episode. A normal scheduled check always wins.
@@ -759,7 +777,7 @@ _WATCH_RETRIES=(30,90,300,900)
 
 
 def _health_hours(now):
-    return not reporting.quiet(now)
+    return not services.reporting.quiet(now)
 
 
 def _watch_episode(c,row,now,degraded):
@@ -802,25 +820,25 @@ def finish(job, result, *, proofs=()):
                       (job["id"],job["claim"],job["revision"])).fetchone()
         if not row:
             return
-        authored=authoring.load(c,row['id'],row['revision'])
+        authored=services.authoring.load(c,row['id'],row['revision'])
         ongoing=bool(row['cadence'] and not row['expires'])
         recurring=bool(row["kind"]=="watch" and row["cadence"] and
                        (not row["expires"] or now<row["expires"]))
         if recurring and job.get("partial_sources") and result.get("coverage")!="unavailable":
             result["coverage"]="partial"
         if ongoing and authored:
-            authoring.observed(globals_adapter(),c,row,result,authored,now)
-        decision=planner.decide(globals_adapter(),c,row,result,now)
-        if goals.get(c,row["id"]):
-            outcome=goals.progress(c,globals_adapter(),row,result,proofs,now,decision)
+            services.authoring.observed(_worker,c,row,result,authored,now)
+        decision=services.planner.decide(_worker,c,row,result,now)
+        if services.goals.get(c,row["id"]):
+            outcome=services.goals.progress(c,_worker,row,result,proofs,now,decision)
             updated=c.execute('SELECT status FROM work WHERE id=?',(row['id'],)).fetchone()
             if updated:
-                journey.record(c,journey.root(row['chat'],row['anchor'],row['id']),('work',row['id'],row['due']),
+                services.journey.record(c,services.journey.root(row['chat'],row['anchor'],row['id']),('work',row['id'],row['due']),
                     row['revision'],'batch',updated[0] if updated[0] in ('completed','blocked') else 'pending',
                     'reconcile','confirmed' if updated[0]=='completed' else 'incomplete',now=now)
             return outcome
         coverage=result.get("coverage")
-        result=coord.validate(result,row)
+        result=services.coord.validate(result,row)
         if recurring and coverage in ("partial","unavailable"):
             result["coverage"]=coverage
             # An independently reviewed event can be urgent even if another read failed.
@@ -847,7 +865,7 @@ def finish(job, result, *, proofs=()):
         done=state=="done"
         plan=result.get("plan")
         blocker=plan.get("blocker") if isinstance(plan,dict) else None
-        needs_owner=isinstance(blocker,str) and blocker in execution.OWNER
+        needs_owner=isinstance(blocker,str) and blocker in services.execution.OWNER
         if (recurring and blocked and not result.get("_prepared") and
                 (not needs_owner or (ongoing and blocker!="uncertain_write"))):
             # A failed occurrence has no authority to retire its parent.
@@ -855,7 +873,7 @@ def finish(job, result, *, proofs=()):
             decision.update(step="wait",notify=False)
         if retry:
             status="waiting"
-            due=planner.wake(row,decision,now,row["failures"]+1,bool(row["cadence"]))
+            due=services.planner.wake(row,decision,now,row["failures"]+1,bool(row["cadence"]))
         elif blocked:
             status="blocked"
             due=None
@@ -864,7 +882,7 @@ def finish(job, result, *, proofs=()):
             due=None
         else:
             status="waiting"
-            due=planner.wake(row,decision,now,row["failures"],bool(row["cadence"]))
+            due=services.planner.wake(row,decision,now,row["failures"],bool(row["cadence"]))
         slot=row["due"]
         degraded=recurring and (blocked or coverage in ("partial","unavailable"))
         attempts=0
@@ -878,12 +896,12 @@ def finish(job, result, *, proofs=()):
             period=row["cadence"]*60
             due=first+period*((now-first)//period+1)
         if due and authored and authored['windows']:
-            due=authoring.slot(authored,now)
+            due=services.authoring.slot(authored,now)
         if (attempts and attempts<=len(_WATCH_RETRIES) and not needs_owner
                 and not result.get("_prepared") and not result.get("_receipt")
                 and not row["approved"] and decision.get("step")!="approval"):
             early=now+_WATCH_RETRIES[attempts-1]
-            if not authored or authoring.allowed(authored,early):
+            if not authored or services.authoring.allowed(authored,early):
                 due=min(due,early)
         if row["source"].startswith("plus:") and row["expires"] and now>=row["expires"]:
             c.execute("UPDATE work SET status='completed',claim=NULL,lease=NULL,due=NULL,changed=?,summary=? WHERE id=?",
@@ -901,16 +919,16 @@ def finish(job, result, *, proofs=()):
                 due=row["expires"]
         if status=="completed" and done and decision.get("step")!="approval":
             base_summary=summary
-            summary=plus.complete(globals_adapter(),c,row,result,summary,now)
+            summary=services.plus.complete(_worker,c,row,result,summary,now)
             if base_summary!=summary:
-                journey.record(c,journey.root(row['chat'],row['anchor'],row['id']),('inline',row['id'],slot),
+                services.journey.record(c,services.journey.root(row['chat'],row['anchor'],row['id']),('inline',row['id'],slot),
                                row['revision'],'task','selected','ask' if summary.endswith('?') else 'prepare','confirmed',now=now)
         c.execute("""UPDATE work SET status=?,claim=NULL,lease=NULL,due=?,summary=?,evidence=?,
             prior=?,failures=?,changed=? WHERE id=?""",
             (status,due,summary,evidence,row["prior"] if retry else signal,
              attempts or (row["failures"]+1 if blocked else 0),now,row["id"]))
         notify=(not retry and (blocked or done or row["mode"]=="each" or
-                (decision.get("notify",True) and signal!=row["prior"] and coord.normal(summary)!=coord.normal(row["summary"]))))
+                (decision.get("notify",True) and signal!=row["prior"] and services.coord.normal(summary)!=services.coord.normal(row["summary"]))))
         if recurring and row['mode']=='change' and notify and not blocked and not done:
             # A quiet or failed poll in between must not re-announce the same update.
             recent=c.execute("""SELECT body FROM deliveries WHERE task=? AND revision=? AND target=?
@@ -922,21 +940,21 @@ def finish(job, result, *, proofs=()):
             notify=bool(notify and decision.get("notify") and signal!=row["prior"] and not result.get("_prepared"))
         if decision.get("step")=="approval":
             notify=False
-        journey.record(c,journey.root(row['chat'],row['anchor'],row['id']),('work',row['id'],slot),row['revision'],
+        services.journey.record(c,services.journey.root(row['chat'],row['anchor'],row['id']),('work',row['id'],slot),row['revision'],
                        'watch' if row['cadence'] else 'task','completed' if done else 'blocked' if blocked else 'pending',
                        'deliver' if notify else 'none','confirmed' if done else 'incomplete' if blocked else 'no_change',now=now)
         if authored:
-            authoring.log_run(c,row,result,now,blocked)
+            services.authoring.log_run(c,row,result,now,blocked)
         if attempts>=4:
-            batches.reconcile(c,now)
-        reporting.reconcile(globals_adapter(),c,now)
+            services.batches.reconcile(c,now)
+        services.reporting.reconcile(_worker,c,now)
         _health_notices(c,now)
-        planner.record(c,row,decision,now,due,notify,signal!=row["prior"] and not blocked)
-        coord.checkpoint(c,row,result,status,now)
-        outcomes.record(c,row,result,status,now)
-        if result.get("_checks"):component("verified_outcomes").record(globals_adapter(),c,row,result,now)
+        services.planner.record(c,row,decision,now,due,notify,signal!=row["prior"] and not blocked)
+        services.coord.checkpoint(c,row,result,status,now)
+        services.outcomes.record(c,row,result,status,now)
+        if result.get("_checks"):component("verified_outcomes").record(_worker,c,row,result,now)
         if (done or (row["cadence"] and state=="watch")) and result.get("_checks"):
-            outcomes.learn(globals_adapter(),c,row,result,now)
+            services.outcomes.learn(_worker,c,row,result,now)
         if retry or row["kind"]=="review":
             return
         c.execute("INSERT INTO results VALUES(?,?,?,?,?,?)",
@@ -947,7 +965,7 @@ def finish(job, result, *, proofs=()):
             c.execute("""INSERT OR IGNORE INTO deliveries(task,slot,channel,target,revision,body,updated)
                 VALUES(?,?,?,?,?,?,?)""",(row["id"],slot,channel,target,row["revision"],body,now))
         if row["approved"] and not blocked:
-            public=coord.render_public(result.get("public_facts"),row)
+            public=services.coord.render_public(result.get("public_facts"),row)
             if public and (row["mode"]=="each" or not c.execute("""SELECT 1 FROM
                 (SELECT body FROM deliveries WHERE task=? AND channel='whatsapp' ORDER BY slot DESC LIMIT 1)
                 WHERE body=?""",(row["id"],public)).fetchone()):
@@ -983,7 +1001,7 @@ def due_work():
             AND w.origin='q' AND w.worker='q' AND w.approved=0 AND (w.expires IS NULL OR w.expires>?)
             AND (SELECT step FROM decisions d WHERE d.task=w.id AND d.rev=w.revision
                  ORDER BY d.slot DESC LIMIT 1)='wait' LIMIT 12)""",(now,))
-        authoring.repair(c,now)
+        services.authoring.repair(c,now)
         _health_notices(c,now)
         c.execute("DELETE FROM previews WHERE expires<?",(now,))
         c.execute("DELETE FROM artifacts WHERE created<? AND NOT EXISTS (SELECT 1 FROM plans WHERE plans.artifact=artifacts.digest AND plans.task=artifacts.task)",(now-30*86400,))
@@ -1022,11 +1040,11 @@ def current(d):
                       (d["task"],)).fetchone()
         if not row or row["revision"]!=d["revision"] or row["status"]=="cancelled":
             return False
-        if not initiative.valid(globals_adapter(),c,d,int(time.time())):return False
+        if not services.initiative.valid(_worker,c,d,int(time.time())):return False
         coach=c.execute("SELECT expires FROM coach_events WHERE task=?",(d['task'],)).fetchone()
         if coach:
             now=int(time.time())
-            return (not reporting.quiet(now) and coach[0]>now and d['channel']=='telegram'
+            return (not services.reporting.quiet(now) and coach[0]>now and d['channel']=='telegram'
                     and d['target']==owner())
         return d["channel"]=="telegram" or (row["approved"] and row["audience"]==d["target"]
                                             and row["expires"] and row["expires"]>time.time())
@@ -1037,12 +1055,12 @@ def record_delivery(d,status,receipt=None):
         c.execute("UPDATE deliveries SET status=?,receipt=?,updated=? WHERE rowid=?",
                   (status,receipt,int(time.time()),d["seq"]))
         try:
-            journey.delivered(c,d,status,receipt,int(time.time()))
+            services.journey.delivered(c,d,status,receipt,int(time.time()))
             if status=="accepted" and receipt:
-                initiative.prepare(globals_adapter(),c,d,int(time.time()))
+                services.initiative.prepare(_worker,c,d,int(time.time()))
                 if d["channel"]=="telegram" and d["target"]==owner():
-                    prepared=followups.prepare(globals_adapter(),d["target"],d.get("anchor"),d["body"])
-                    followups.record(c,d["target"],d.get("anchor"),receipt,prepared,d["task"],d["revision"])
+                    prepared=services.followups.prepare(_worker,d["target"],d.get("anchor"),d["body"])
+                    services.followups.record(c,d["target"],d.get("anchor"),receipt,prepared,d["task"],d["revision"])
         except (sqlite3.Error,TypeError,KeyError,ValueError):
             pass  # A receipt must survive telemetry failure.
         if d["channel"]=="whatsapp" and status!="accepted":

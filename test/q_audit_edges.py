@@ -5,10 +5,9 @@ from unittest.mock import patch, AsyncMock
 from types import SimpleNamespace as Obj
 import asyncio
 import json
-import shutil
 import sys
 import tempfile
-from jarvis_work_audit import PLUGIN, load
+from jarvis_work_audit import stage_owner, PLUGIN, load
 
 findings=[]
 def check(name,condition,actual):
@@ -17,11 +16,7 @@ def check(name,condition,actual):
 
 def run(folder,clock):
     root=folder/'.hermes'
-    profile=root/'profiles/q'
-    profile.mkdir(parents=True)
-    (profile/'config.yaml').touch()
-    (root/'.env').write_text('TELEGRAM_HOME_CHANNEL=777\n')
-    shutil.copytree(PLUGIN,root/'jarvis-work')
+    stage_owner(root)
     p=load('offline',PLUGIN/'__init__.py')
     p.wake_work=lambda:None
     w=p.work

@@ -1,7 +1,6 @@
 """Offline Mac companion test. All navigation intercepted locally."""
-import sys,tempfile,time,importlib.util
+import tempfile,time,importlib.util
 from pathlib import Path
-from unittest.mock import patch
 from playwright.sync_api import sync_playwright
 
 

@@ -103,24 +103,24 @@ def next_list(w,owner,mid,text):
     if not saved or int(mid)!=saved[0]+1 or not 0<=time.monotonic()-saved[1]<120:return
     route=saved[2]
     with w.db(readonly=True) as c:
-        current=w.personal_tasks.listing(c,owner)[route]
-    return dict(_quick="status",text=_list_text(route,current),route="current_list")
+        current=w.personal_tasks.page(c,owner,route,False)
+    return dict(_quick="status",text=_list_text(route,*current),route="current_list")
 
 
-def _list_text(resource,rows,count_only=False):
+def _list_text(resource,count,rows):
     noun="reminder" if resource=="reminders" else "open task"
-    answer=f"{len(rows)} {noun}{'s' if len(rows)!=1 else ''}."
-    if count_only or not rows:return answer
+    answer=f"{count} {noun}{'s' if count!=1 else ''}."
+    if not rows:return answer
     lines=[r["title"]+(" · "+(r.get("at") or r.get("due"))[:16].replace("T"," ")
-           if r.get("at") or r.get("due") else "") for r in rows[:10]]
-    if len(rows)>10:lines.append(f"Plus {len(rows)-10} more.")
+           if r.get("at") or r.get("due") else "") for r in rows]
+    if count>len(rows):lines.append(f"Plus {count-len(rows)} more.")
     return "\n".join([answer,*lines])
 
 
 def lookup(w, owner, text):
     if len(text)>160 or not re.search(r"(?i)\b(tasks?|to-?dos|approvals?|reminders?|action history|waiting)\b",text):
         return
-    with w.db() as c:
+    with w.db(readonly=True) as c:
         prior=c.execute("""SELECT route,successes,failures FROM q_skill_routes
             WHERE owner=? AND phrase=? AND updated>?""",(owner,fingerprint(text),time.time()-30*86400)).fetchone()
         trained=bool(prior and prior[0] in ("task_count","task_list","approval_list","reminder_list","reminder_count")
@@ -129,20 +129,19 @@ def lookup(w, owner, text):
         if not route:return
         plan=None
         if route=="approval_list":
-            states=dict(c.execute("""SELECT state,count(*) FROM approvals
+            states="history" in text.casefold() and dict(c.execute("""SELECT state,count(*) FROM approvals
                 WHERE origin='q' AND (task IS NULL OR task IN (SELECT id FROM work WHERE chat=?))
                 GROUP BY state""",(owner,)))
             pending=c.execute("""SELECT count(*) FROM approvals WHERE origin='q' AND state='pending'
                 AND expires>? AND (task IS NULL OR task IN (SELECT id FROM work WHERE chat=?))""",
                 (time.time(),owner)).fetchone()[0]
             answer=f"{pending} pending approval{'s' if pending!=1 else ''}."
-            if "history" in text.casefold() and states:
+            if states:
                 answer+=" Recent actions include "+", ".join(f"{n} {k}" for k,n in sorted(states.items()))+"."
         else:
             resource="reminders" if route.startswith("reminder_") else "tasks"
-            rows=w.personal_tasks.listing(c,owner)[resource]
             if route.endswith("_count"):plan=resource
-            answer=_list_text(resource,rows,count_only=bool(plan))
+            answer=_list_text(resource,*w.personal_tasks.page(c,owner,resource,bool(plan)))
     return dict(_quick="status",text=answer,route="learned_"+route if trained else route,skill=route,plan=plan)
 
 

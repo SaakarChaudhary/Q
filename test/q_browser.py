@@ -280,7 +280,7 @@ with tempfile.TemporaryDirectory() as d:
     consent[0]=False
     assert site.run(root,application,vacancy)["verified"] and len(writes)==1
     print("PASS Consent held, ordinary form verified from a fresh page")
-    import hashlib,base64,json
+    import hashlib,base64
     resume=b"%PDF-1.4\n"+b"temporary fixture\n"*8000+b"%%EOF"
     def app(role):
         return reply('<main>Engineer</main><form method="post" enctype="multipart/form-data" action="/apply"><input type="email" name="email"><input name="name"><input name="cv" type="file" required><button>Apply</button></form>'

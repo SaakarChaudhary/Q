@@ -3,22 +3,17 @@ import asyncio
 import json
 from pathlib import Path
 import re
-import shutil
 import tempfile
 import time
 from types import SimpleNamespace as Obj
 from unittest.mock import AsyncMock,patch
-from jarvis_work_audit import PLUGIN,load
+from jarvis_work_audit import stage_owner, PLUGIN,load
 
 
 async def check(root):
     with patch.object(Path,'home',return_value=root),patch('socket.socket.connect',side_effect=AssertionError):
         h=root/'.hermes'
-        profile=h/'profiles/q'
-        profile.mkdir(parents=True)
-        (profile/'config.yaml').touch()
-        (h/'.env').write_text('TELEGRAM_HOME_CHANNEL=777\n')
-        shutil.copytree(PLUGIN,h/'jarvis-work')
+        profile = stage_owner(h)
         p=load('fixture',PLUGIN/'__init__.py')
         w=p.work
         provider=p.phone

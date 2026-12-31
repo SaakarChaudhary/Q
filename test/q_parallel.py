@@ -1,17 +1,13 @@
 """Offline coordinator, concurrency, stale worker and retry checks."""
 from pathlib import Path
 from unittest.mock import patch
-import json, shutil, sys, tempfile, threading
-from jarvis_work_audit import PLUGIN, load
+import json, sys, tempfile, threading
+from jarvis_work_audit import stage_owner, PLUGIN, load
 
 now=[1800000000]
 def exercise(base):
     h=base/".hermes"
-    p=h/"profiles/q"
-    p.mkdir(parents=True)
-    (p/"config.yaml").touch()
-    (h/".env").write_text("TELEGRAM_HOME_CHANNEL=777\n")
-    shutil.copytree(PLUGIN,h/"jarvis-work")
+    stage_owner(h)
     w=load("work",h/"jarvis-work/work.py")
     with patch.dict(sys.modules,{"work":w}):
         runner=load("runner",PLUGIN/"runner.py")

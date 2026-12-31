@@ -1,21 +1,16 @@
 """Exercise the actual ledger with fake owner state. --docker adds real container tests."""
-import base64
 import json
 from pathlib import Path
-import shutil
 import sys
 import tempfile
 from unittest.mock import patch
-from jarvis_work_audit import PLUGIN,load
+from jarvis_work_audit import stage_owner, load
 
 
 def check(root):
     h=root/'.hermes'
-    q=h/'profiles/q'
-    (q/'state').mkdir(parents=True)
-    (q/'config.yaml').touch()
-    (h/'.env').write_text('TELEGRAM_HOME_CHANNEL=777\n')
-    shutil.copytree(PLUGIN,h/'jarvis-work')
+    q = stage_owner(h)
+    (q/'state').mkdir(parents=True,exist_ok=True)
     w=load('fixture',h/'jarvis-work/work.py')
     desk=w.component('computer')
     def owner():return ('q','777','101')
@@ -83,8 +78,7 @@ print('computer owner, paths, saved files and delivery passed')
 with tempfile.TemporaryDirectory() as tmp,patch.object(Path,'home',return_value=Path(tmp)):
     h=Path(tmp)/'.hermes'
     (h/'profiles/q').mkdir(parents=True)
-    (h/'.env').write_text('TELEGRAM_HOME_CHANNEL=777\n')
-    shutil.copytree(PLUGIN,h/'jarvis-work')
+    stage_owner(h, configured=False)
     w=load('handoff_fixture',h/'jarvis-work/work.py')
     desk=w.component('computer')
     owner=lambda:('q','777','123')

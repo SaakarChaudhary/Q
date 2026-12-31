@@ -4,18 +4,14 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 import json
-import shutil
 
-from jarvis_work_audit import PLUGIN, load
+from jarvis_work_audit import stage_owner, load
 
 with TemporaryDirectory() as tmp, patch.object(Path,"home",return_value=Path(tmp)), \
         patch("socket.socket.connect",side_effect=AssertionError):
     home=Path(tmp)/".hermes"
-    shutil.copytree(PLUGIN,home/"jarvis-work")
-    (home/".env").write_text("TELEGRAM_HOME_CHANNEL=777\n")
-    profile=home/"profiles/q"
-    (profile/"cron").mkdir(parents=True)
-    (profile/"config.yaml").touch()
+    profile = stage_owner(home)
+    (profile/"cron").mkdir(parents=True,exist_ok=True)
     w=load("status_fixture",home/"jarvis-work/work.py")
     api=w.continuity
     received=datetime(2031,12,30,19,0,tzinfo=timezone.utc)

@@ -2,14 +2,13 @@
 from datetime import datetime
 import json
 from pathlib import Path
-import shutil
 import sqlite3
 import sys
 import tempfile
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from jarvis_work_audit import PLUGIN, load
+from jarvis_work_audit import stage_owner, PLUGIN, load
 
 voice = load('policy_voice', PLUGIN/'voice.py')
 render = voice.render
@@ -48,8 +47,7 @@ with tempfile.TemporaryDirectory() as tmp, patch.object(Path, 'home', return_val
     home = Path(tmp)/'.hermes'
     folder = home/'profiles/q/cron'
     folder.mkdir(parents=True)
-    (home/'.env').write_text('TELEGRAM_HOME_CHANNEL=777')
-    shutil.copytree(PLUGIN, home/'jarvis-work')
+    stage_owner(home, configured=False)
     plugin = load('policy_fixture', PLUGIN/'__init__.py')
     w, reports = plugin.work, plugin.reporting
     job = next(iter(w.cron_guard.REPORTS.keys()-{w.voice.INBOX}))

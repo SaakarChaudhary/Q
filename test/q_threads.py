@@ -1,5 +1,5 @@
 """Isolated Telegram interaction replay. No credentials, network or real delivery."""
-import time, shutil, tempfile,sys,socket
+import time, shutil, tempfile,sys
 from pathlib import Path
 from unittest.mock import patch
 from types import SimpleNamespace as Obj

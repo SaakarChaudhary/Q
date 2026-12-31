@@ -2,22 +2,18 @@
 from datetime import datetime, timezone
 from pathlib import Path
 import json
-import shutil
 import sys
 import tempfile
 from types import SimpleNamespace as Obj
 from unittest.mock import patch
-from jarvis_work_audit import PLUGIN,load
+from jarvis_work_audit import stage_owner, PLUGIN,load
 
 now=[1800000000]
 
 
 def exercise(root):
     home=root/".hermes"
-    (home/"profiles/q").mkdir(parents=True)
-    (home/"profiles/q/config.yaml").touch()
-    (home/".env").write_text("TELEGRAM_HOME_CHANNEL=777\n")
-    shutil.copytree(PLUGIN,home/"jarvis-work")
+    stage_owner(home)
     def restart():
         plugin=load("fixture",PLUGIN/"__init__.py")
         return plugin,plugin.work

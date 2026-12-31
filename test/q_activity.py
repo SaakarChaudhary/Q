@@ -4,17 +4,13 @@ from unittest.mock import patch
 from types import SimpleNamespace
 from datetime import datetime, timezone
 import json
-import shutil
 import tempfile
 import time
-from jarvis_work_audit import load, PLUGIN
+from jarvis_work_audit import stage_owner, load
 
 with tempfile.TemporaryDirectory() as tmp, patch.object(Path,"home",return_value=Path(tmp)):
     home=Path(tmp)/".hermes"
-    shutil.copytree(PLUGIN,home/"jarvis-work")
-    (home/".env").write_text("TELEGRAM_HOME_CHANNEL=777\n")
-    (home/"profiles/q").mkdir(parents=True)
-    (home/"profiles/q/config.yaml").touch()
+    stage_owner(home)
     w=load("activity_test",home/"jarvis-work/work.py")
     now=int(time.time())
     w.record_activity("777","github",101,"requested","opaque",started=now-20)

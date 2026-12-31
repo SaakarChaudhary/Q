@@ -162,8 +162,7 @@ def _read_catalog(slug,public,actions):
     prefix=slug.upper()+"_"
     app_words=words(slug)
     identities=[]
-    reads=[]
-    vocabulary=set()
+    by_token={}
     for action in actions:
         if not action.startswith(prefix):
             continue
@@ -174,20 +173,18 @@ def _read_catalog(slug,public,actions):
             identities.append(action)
             continue
         tokens=words(core)-app_words-_NOISE
-        vocabulary.update(tokens)
-        reads.append((action,core,tokens))
+        entry=(action,core,tokens)
+        for token in tokens:by_token.setdefault(token,[]).append(entry)
     identity=min(identities,key=lambda a:(len(a),a),default=None)
-    return reads,identity,vocabulary,app_words|_NOISE|_FILTERS
+    return by_token,identity,app_words|_NOISE|_FILTERS
 
 
 def _ranked(slug,message,actions):
     """Return scored reads, a separate identity probe, and a query-free intent."""
-    reads,identity,vocabulary,ignored=_read_catalog(slug,_public(message),tuple(actions))
-    mode,target,terms=_intent(slug,message,vocabulary)
+    by_token,identity,ignored=_read_catalog(slug,_public(message),tuple(actions))
+    mode,target,terms=_intent(slug,message,by_token.keys())
     candidates=[]
-    for action,core,tokens in reads:
-        if not target or target not in tokens:
-            continue
+    for action,core,tokens in by_token.get(target,()):
         # Read the head noun, not an incidental parent or a nested attribute.
         head=re.split(r"_(?:FOR|FROM|IN|ON|OF|AT|WITH|BY|UNDER|USING|TO)_",core,maxsplit=1)[0]
         nouns=[w for w in head.lower().split("_") if _word(w) not in ignored
@@ -373,13 +370,13 @@ def begin(chat,anchor,message,*,app=None,account=None,history=()):
         connected(chat,app,account)
     if pinned is not None:
         return pinned
-    index=catalog()
     public=_public(message)
     ambiguous=False
     relevant,local,bindings=_recent(chat,history)
     names=set(re.findall(r"[a-z][a-z0-9_-]*",message.lower()))
     if not app and (bindings or _LOOKUP.search(message) or _RESOURCE.search(message)):
-        matches=(names.intersection(index) | names.intersection(bindings))-COMMON
+        index=catalog()
+        matches={n for n in names if n in index or n in bindings}-COMMON
         # Normalize multiword toolkit names without treating an arbitrary
         # common noun in the question as a service.
         pairs=re.findall(r"\b([a-z]+)\s+(?=([a-z]+)\b)",message.lower())
@@ -423,7 +420,7 @@ def begin(chat,anchor,message,*,app=None,account=None,history=()):
         past=[{k:v for k,v in r.items() if k!="binding_hash"} for r in history if r.get("app")==app]
         if past:
             hint="\nRecent verified activity, Unix seconds (historical only, recheck current access and identity): "+json.dumps(past[:3])
-        candidates,identity,intent=_ranked(app,message,index.get(app,[]))
+        candidates,identity,intent=_ranked(app,message,catalog().get(app,()))
         # A preference can only break a close contest between relevant reads.
         # Recheck eligibility against the current catalog on every turn.
         eligible=tuple(a for score,a in candidates[:4] if score>=candidates[0][0]-8)

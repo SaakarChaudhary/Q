@@ -378,9 +378,7 @@ def produced(chat,anchor,project,previous,version,before,after):
         item=_requested.get((str(chat),str(anchor)))
         if not item or time.monotonic()-item[0]>900:return
         for path,value in after.items():
-            if value!=before.get(path) and (not item[1] or Path(path).suffix[1:].lower() in item[1]):
-                item[2][project,path]=version
-            elif previous and item[2].get((project,path))==previous:
+            if value!=before.get(path) and (not item[1] or Path(path).suffix[1:].lower() in item[1]) or previous and item[2].get((project,path))==previous:
                 item[2][project,path]=version
 
 

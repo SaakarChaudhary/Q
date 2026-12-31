@@ -30,5 +30,12 @@ upcoming.apply(work,key,record)
 assert not p.execute(work,{"action":"list"})["reminders"]
 print('Task, deduplication, recurring delivery, Space and completion passed')
 
+with work.db() as c:
+    c.executemany("INSERT INTO personal_tasks VALUES(?,?,?,NULL,'open',1,?,?,NULL)",
+                  [(str(i),"1234","Task "+str(i),i,"test:"+str(i)) for i in range(20)])
+    c.execute("INSERT INTO personal_tasks VALUES('other','99','Private',NULL,'open',1,1,'test',NULL)")
+    for resource,rows in p.listing(c,"1234").items():
+        assert p.page(c,"1234",resource,False)==(len(rows),rows[:10])
+        assert p.page(c,"1234",resource,True)==(len(rows),[])
 work.close_db()
 tmp.cleanup()

@@ -2,7 +2,6 @@
 import sys
 import asyncio
 import threading
-import json
 import time
 from types import SimpleNamespace as Obj
 import unittest
@@ -223,8 +222,8 @@ class Followups(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("forbidden",str(f.snapshot(w,"777",864)))
         with w.db() as c:
             for i in range(3):c.execute("insert into q_followup_history values(?,?,?,?,1,?)",("777",861,870+i,"amount",int(time.time())))
-        self.assertIn("amount",f.learning_context(w,"777"))
-        self.assertFalse(f.learning_context(w,"888"))
+            self.assertIn("amount",f.learning_context(c,"777"))
+            self.assertFalse(f.learning_context(c,"888"))
         self.assertFalse(w.quick_reads.cited(w,self.plugin.memory,"9 Wrong source index.",[("https://example.org/s","An event.")]))
         self.assertFalse(w.quick_reads.cited(w,self.plugin.memory,"1 There were 19 events.",[("https://example.org/s","An event.")]))
 
@@ -245,9 +244,8 @@ class Followups(unittest.IsolatedAsyncioTestCase):
 
     async def test_live_list_refresh(self):
         await self.ask(911,"how many tasks are open?")
-        latest={"tasks":[dict(title="Fresh list item")]}
-        with patch.object(self.work.personal_tasks,"listing",return_value=latest):
-            await self.ask(913,"which ones?")
+        self.work.personal_tasks.execute(self.work,dict(action="add",title="Fresh list item"))
+        await self.ask(913,"which ones?")
         self.assertIn("Fresh list item",self.answers[-1][1])
 
     def test_human_readable_article_paths(self):

@@ -3,16 +3,14 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
-import shutil
 import tempfile
 
-from jarvis_work_audit import PLUGIN, load
+from jarvis_work_audit import stage_owner, load
 
 
 def exercise(root):
     home=root/".hermes"
-    shutil.copytree(PLUGIN,home/"jarvis-work")
-    (home/".env").write_text("TELEGRAM_HOME_CHANNEL=777\n")
+    stage_owner(home, configured=False)
     w=load("live_rank_fixture",home/"jarvis-work/work.py")
     op=w.component("opportunities")
     now=datetime(2027,2,1,23,30,tzinfo=op.IST)

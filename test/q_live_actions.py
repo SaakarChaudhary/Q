@@ -2,14 +2,12 @@
 from pathlib import Path
 from datetime import datetime
 from unittest.mock import patch
-import shutil
 import tempfile
-from jarvis_work_audit import load,PLUGIN
+from jarvis_work_audit import stage_owner, load
 
 with tempfile.TemporaryDirectory() as tmp,patch.object(Path,'home',return_value=Path(tmp)):
     home=Path(tmp)/'.hermes'
-    shutil.copytree(PLUGIN,home/'jarvis-work')
-    (home/'.env').write_text('TELEGRAM_HOME_CHANNEL=777\n')
+    stage_owner(home, configured=False)
     w=load('live_actions_fixture',home/'jarvis-work/work.py')
     i=w.initiative
     now=int(datetime.fromisoformat('2027-01-02T11:00:00+05:30').timestamp())

@@ -2,11 +2,10 @@
 from datetime import datetime
 import json
 from pathlib import Path
-import shutil
 import tempfile
 from types import SimpleNamespace
 from unittest.mock import patch
-from jarvis_work_audit import PLUGIN,load
+from jarvis_work_audit import stage_owner, load
 
 
 def at(clock):
@@ -15,8 +14,7 @@ def at(clock):
 
 with tempfile.TemporaryDirectory() as tmp,patch.object(Path,'home',return_value=Path(tmp)):
     h=Path(tmp)/'.hermes'
-    shutil.copytree(PLUGIN,h/'jarvis-work')
-    (h/'.env').write_text('TELEGRAM_HOME_CHANNEL=777')
+    stage_owner(h, configured=False)
     (h/'profiles/q').mkdir(parents=True)
     w=load('coach_work',h/'jarvis-work/work.py')
     coach=w.component('coach')
