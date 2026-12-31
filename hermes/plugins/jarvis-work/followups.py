@@ -71,6 +71,15 @@ def superseded(chat,mid):
         return _corrections.get(chat,0)>int(mid)
 
 
+def _public_url(w,url):
+    # A descriptive article slug is often longer than an opaque credential.
+    # Never retain query strings, userinfo, fragments or long opaque path components.
+    return (isinstance(url,str) and len(url)<=400 and not w.SECRET.search(url)
+            and re.fullmatch(r"https://[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/[A-Za-z0-9._~/-]*",url)
+            and not re.search(r"(?i)(?:^|/)(?:auth|reset|invite|login|password|token|private)(?:/|$)",url)
+            and not re.search(r"[A-Za-z0-9_]{32,}|\d{12,}|(?i:[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})",url))
+
+
 def parse_public(w,result):
     if isinstance(result,str):
         if len(result)>150000:return []
@@ -86,8 +95,7 @@ def parse_public(w,result):
     for row in items:
         if not isinstance(row,dict) or row.get('error'):continue
         url=row.get('url','')
-        if not isinstance(url,str) or len(url)>400 or not re.fullmatch(r'https://[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/[^\s<>\[\]()?#]*',url):continue
-        if w.SECRET.search(url):continue
+        if not _public_url(w,url):continue
         text=' '.join(str(row.get(k) or '') for k in ('title','description','content')).strip()
         text=' '.join(text.split())[:2200]
         if text and not w.SECRET.search(text):public.append([url,text])
@@ -105,8 +113,7 @@ def stage_sources(w,chat,mid,rows,subject=""):
     if chat!=w.owner() or not str(mid).isdigit():return
     additions={}
     for url,body in rows:
-        if (_safe(w,body) and _safe(w,url) and len(url)<=400 and
-                re.fullmatch(r"https://[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/[^\s<>\[\]()?#]*",url)):
+        if _public_url(w,url) and _safe(w,body):
             additions[url]=" ".join(body.split())[:1050]
     if not additions:return
     with _lock:

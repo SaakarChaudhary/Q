@@ -237,6 +237,18 @@ class Followups(unittest.IsolatedAsyncioTestCase):
             await self.ask(913,"which ones?")
         self.assertIn("Fresh list item",self.answers[-1][1])
 
+    def test_human_readable_article_paths(self):
+        w=self.work
+        f=w.followups
+        url="https://example.org/2026/12/31/this-public-article-slug-is-longer-than-a-token.html"
+        self.assertTrue(f._public_url(w,url))
+        for bad in (url+"?key=value",url+"#private","https://example.org/reset/link",
+                    "https://example.org/"+"a"*45,"https://name@example.org/a"):
+            self.assertFalse(f._public_url(w,bad))
+        f.stage_sources(w,"777",960,[(url,"This is public evidence.")])
+        self.record(960,"A new route was confirmed.")
+        self.assertEqual(f.snapshot(w,"777",962)["sources"][0]["url"],url)
+
     async def test_bound_and_replay(self):
         f=self.work.followups
         for mid in range(900,935,2):self.record(mid,"Research summary for this turn.")
