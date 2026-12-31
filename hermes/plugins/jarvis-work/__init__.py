@@ -248,7 +248,7 @@ def separate_busy_turn(event,owner):
         return False
     if event.reply_to_message_id:return True
     text=(event.text or "").strip()
-    return bool(text.endswith("?") or work.rapid._NEXT.fullmatch(text) or work.quick_reads.followup(text) or work.quick_reads.topic(text) or work.quick_reads.correction(text)
+    return bool(text.endswith("?") or work.rapid._NEXT.fullmatch(text) or work.quick_reads.topic(text) or work.quick_reads.correction(text)
                 or adaptive.greeting(text) or work.rapid.classify(text) or work.conversation.STATUS.fullmatch(text)
                 or work.conversation.APPLICATION_PROGRESS.fullmatch(text)
                 or work.conversation.THANKS.fullmatch(text))
@@ -260,7 +260,7 @@ def brief_lookup(event,owner):
     text=(getattr(event,"text",None) or "").strip()
     if not text or len(text)>240 or "\n" in text or (getattr(event,"_last_chunk_len",0) or 0)>240:return False
     if not getattr(event,"source",None) or not separate_busy_turn(event,owner):return False
-    if not event.reply_to_message_id and (work.rapid._NEXT.fullmatch(text) or work.quick_reads.followup(text) or work.quick_reads.topic(text) or work.quick_reads.correction(text)
+    if not event.reply_to_message_id and (work.rapid._NEXT.fullmatch(text) or work.quick_reads.topic(text) or work.quick_reads.correction(text)
             or adaptive.greeting(text) or work.rapid.classify(text) or quick_math.answer(text)
             or work.space_entries.lookup(text) or work.source_checks.match(text)):return True
     return bool(work.continuity.ACTIVITY.fullmatch(text) or work.continuity.AGENDA.fullmatch(text)
@@ -414,7 +414,6 @@ def install_dialogue(gateway,src):
                             "SELECT 1 FROM conversation_turns WHERE chat=? AND anchor=?",(chat,reply_to)).fetchone():
                         work.conversation.pointer(c,chat,reply_to,None)
                     work.followups.record(c,chat,reply_to,result.message_id,prepared)
-                work.followups.launch(work,memory,chat,reply_to,result.message_id,prepared)
             except (ValueError,sqlite3.Error,OSError):
                 memory.LOG.warning("Q follow-up evidence unavailable")
         if (str(chat_id)==chat and reply_to and getattr(result,"success",False)
@@ -689,10 +688,6 @@ async def dispatch_turn(event,gateway,**kwargs):
     result=None
     deferred=False
     try:
-        if (getattr(event.source.platform,"value",None)=="telegram" and event.source.profile=="q"
-                and event.source.chat_type=="dm" and str(event.source.chat_id)==work.owner()):
-            try:await work.followups.resume(work,memory,str(event.source.chat_id))
-            except (OSError,ValueError,sqlite3.Error,RuntimeError):pass
         result=await _dispatch_turn(event,gateway,**kwargs)
         deferred=not result or result.get('action')!='skip'
         if not deferred:
@@ -716,23 +711,14 @@ async def _dispatch_turn(event,gateway,**kwargs):
             and not work.voice._QUIET.search(event.text or '')):
         adapter=gateway._delivery_adapter_for(event.source)
         start_reaction(adapter,str(event.source.chat_id),str(event.message_id),working_emoji(event.text))
-    if decision and decision.get("_quick") in ("clarify_term","public_context"):
-        reuse=decision["_quick"]=="public_context"
-        resolve=work.followups.reuse if reuse else work.followups.clarify
-        try:
-            answer=await asyncio.wait_for(asyncio.to_thread(resolve,work,memory,event.text,decision["plan"]),5)
-        except Exception:
-            answer=None
-        if not answer:return
-        route="public_context" if reuse else "evidence_definition"
-        decision=dict(_quick="status",text=answer,route=route,verbatim=True)
     if decision and decision.get("_quick")=="public_read":
         chat=str(event.source.chat_id)
         answer=await work.quick_reads.run(work,memory,chat,decision["entry"])
-        if answer is False:return {"action":"skip","reason":"Replaced by a newer question"}
-        if not answer:return
-        route="prepared_followup" if decision["entry"].get("prepared_hit") else "public_read"
-        decision=dict(_quick="status",text=answer,route=route,verbatim=True,entry=decision["entry"])
+        if answer is False or work.followups.superseded(chat,event.message_id):return {"action":"skip","reason":"Replaced by a newer question"}
+        if not answer:
+            with work.db() as c:work.conversation.pointer(c,chat,event.message_id,None)
+            return
+        decision=dict(_quick="status",text=answer,route="public_read",verbatim=True,entry=decision["entry"])
     if decision and decision.get("_quick")=="source_check":
         try:
             answer=await asyncio.wait_for(asyncio.to_thread(work.source_checks.read,decision['source']),9)
@@ -905,6 +891,25 @@ async def _dispatch_turn(event,gateway,**kwargs):
                 loop=asyncio.get_running_loop()
                 loop.call_later(remaining+.1,loop.run_in_executor,None,wake_events)
     # Private routing has already resolved quotes, task bindings and controls.
+    if (decision is None and timing and not event.reply_to_message_id
+            and not getattr(event,"_q_recap",False) and not getattr(event,"_q_parts",None)
+            and not getattr(getattr(event,"raw_message",None),"quote",None)
+            and not work.voice.work_update(event.text) and not adaptive.greeting(event.text)):
+        chat,mid=str(event.source.chat_id),str(event.message_id)
+        try:
+            view=work.followups.candidate(work,chat,mid,event.text)
+            if view:
+                answer=await asyncio.wait_for(asyncio.to_thread(
+                    work.followups.answer,work,memory,view,event.text),4.5)
+                if work.followups.superseded(chat,mid):
+                    return dict(action="skip",reason="Corrected while reading context")
+                if answer and work.followups.bind(work,chat,mid,event.text,answer[1]):
+                    decision=dict(_quick="status",text=answer[0],route="working_context",verbatim=True)
+                memory.LOG.info("Q context read sources=%d answered=%s",len(view["sources"]),bool(decision))
+                if not decision:return  # Hermes can look up gaps with the same evidence.
+        except Exception as exc:
+            memory.LOG.info("Q context read deferred (%s)",type(exc).__name__)
+            return
     if decision is None and getattr(event,"_q_project_lookup",False):
         job=project_memory.start(work.home("q")/"brain",event.text)
         if job and await project_memory.bind(job,str(event.source.chat_id),event.message_id):
@@ -926,11 +931,8 @@ async def _dispatch_turn(event,gateway,**kwargs):
         chat,mid=str(event.source.chat_id),str(event.message_id)
         text=event.text
         try:
-            predicted=memory.anticipated_answer(work,chat,mid,text) if not getattr(event,"_q_memory_reply","") else None
-            summary=None if predicted else await asyncio.to_thread(_thread_call,memory.source_summary,work,chat,text)
-            if predicted:
-                decision=dict(_quick="status",text=predicted,route="anticipated_memory")
-            elif summary:
+            summary=await asyncio.to_thread(_thread_call,memory.source_summary,work,chat,text)
+            if summary:
                 memory.remember(chat,mid,text,[])
                 decision={"_quick":"status","text":summary}
             else:
@@ -984,14 +986,8 @@ async def _dispatch_turn(event,gateway,**kwargs):
         # A missed reaction must not roll back an answer or cause a second write.
         if kind=="status" and not hasattr(gateway,"_delivery_adapter_for"):return failed_delivery()
     if kind=="status" and getattr(result,"success",False):
-        if decision.get("route") in ("public_read","prepared_followup"):
+        if decision.get("route")=="public_read":
             work.quick_reads.remember(chat,getattr(result,"message_id",None),decision["entry"])
-            if decision.get("route")=="public_read" and getattr(result,"message_id",None):
-                entry=decision["entry"]
-                art=work.followups.prepare(work,chat,mid,visible)
-                if art and entry.get("rows"):
-                    art[2].extend([[url,title+" "+body] for _,url,title,body in entry["rows"]])
-                    work.followups.launch(work,memory,chat,mid,result.message_id,art)
         if "quote_data" in decision and getattr(result,"message_id",None):
             try:
                 with work.db() as c:
@@ -1022,7 +1018,7 @@ async def _dispatch_turn(event,gateway,**kwargs):
                                                     reply=event.reply_to_message_id)
             except (sqlite3.Error,OSError,ValueError):
                 memory.LOG.warning("Q read receipt could not be indexed")
-        if decision.get("route") not in ("greeting","public_read","prepared_followup","pricing","official_source"):
+        if decision.get("route") not in ("greeting","public_read","working_context","pricing","official_source"):
             memory.request_refresh()
         import logging
         stamp=getattr(event,"timestamp",None)
@@ -1294,14 +1290,14 @@ def incoming(event,gateway,**kwargs):
         return
     plain=not getattr(event,"media_urls",None) and not getattr(event,"media_types",None)
     if origin=='q':
+        if plain and str(event.message_id).isdigit() and event.text:
+            work.followups.begin(work,owner,event.message_id,event.text.strip())
         if (plain and not getattr(raw,"quote",None) and (not event.reply_to_message_id or reply)
                 and 0<len(event.text or "")<=4000 and not work.SECRET.search(event.text)):
             text=event.text.strip()
             turn_guard.remember(owner,event.message_id,text,reply)
             if not reply and reporting.asks_policy(text):
                 return dict(_quick="status",text=reporting.quiet_policy(),route="report_policy",verbatim=True)
-            if not reply and str(event.message_id).isdigit() and text.isprintable():
-                work.followups.request(work,owner,event.message_id,text)
             if not reply and str(event.message_id).isdigit() and text.isprintable() and separate_busy_turn(event,owner):
                 if adaptive.greeting(text):
                     return dict(_quick="status",text=adaptive.salute(text),route="greeting")
@@ -1366,14 +1362,6 @@ def incoming(event,gateway,**kwargs):
                         if turn_guard.pending(owner,event.message_id):
                             return dict(_quick="status",text="An earlier scheduling change is still processing. The current list may be incomplete.",route="pending_change",verbatim=True)
                         return local
-                    if work.followups._READ.match(text) and not getattr(raw,"quote",None):
-                        plan=work.followups.select(work,owner,event.message_id,text)
-                        if plan and plan["answer"]:
-                            return dict(_quick="status",text=plan["answer"],route="researched_followup",verbatim=True)
-                        if plan and work.followups.can_reuse(text,plan):
-                            return dict(_quick="public_context",plan=plan)
-                        if plan and plan["sources"] and not plan["task"] and work.followups._DEFINITION.fullmatch(text):
-                            return dict(_quick="clarify_term",plan=plan)
                     if (work.rapid.SUMMARY.fullmatch(text) or work.rapid.GROUP.fullmatch(text)
                             or work.rapid.can_compose(text)):
                         return dict(_quick="brief")
@@ -2144,19 +2132,18 @@ def before_turn(**kwargs):
     if vm_request:
         result=dict(result or {})
         result["context"]=result.get("context","")+" For visual VM tasks use q_desktop look and review the actual image before input. Use the new frame after every action. Input must stay inside the offline guest. For this request run commands only with q_vm(action=run,command=...). The host shell is a different machine. Never substitute it or use q_computer for VM checks."
-    if not result or origin!="q":
-        return result
+    if origin!="q":return result
+    result=dict(result or {})
+    result.setdefault("context","")
     if not kwargs.get("parent_session_id") and isinstance(message,str):
         try:
             with work.db(readonly=True) as c:
                 turn=c.execute("SELECT reply,partial FROM conversation_turns WHERE chat=? AND anchor=?",(chat,anchor)).fetchone()
             if turn and not turn["partial"]:
-                work.followups.request(work,chat,anchor,message)
-                plan=work.followups.select(work,chat,anchor,message,turn["reply"] or "")
-                if plan:
-                    result["context"]+=work.followups.context(plan)
-                    memory.LOG.info("Q follow-up evidence type=%s matched=%s sources=%d hints=%d",
-                                    plan["category"],plan["matched"],len(plan["sources"]),len(plan["hints"]))
+                view=work.followups.snapshot(work,chat,anchor,turn["reply"] or "")
+                if view:
+                    result["context"]+=work.followups.context(view)
+                    memory.LOG.info("Q working context turns=%d sources=%d",len(view["history"]),len(view["sources"]))
                 result["context"]+=work.followups.learning_context(work,chat)
                 if re.search(r"(?i)\b(?:quiet hours|scheduled reports|overnight alerts)\b",message):
                     result["context"]+="\nCurrent delivery policy. "+reporting.quiet_policy()
@@ -2417,11 +2404,6 @@ def register(ctx):
     import sys
     if "gateway.run" in sys.modules:
         memory.warm(work)
-        try:
-            import asyncio
-            asyncio.get_running_loop().create_task(work.followups.resume(work,memory,work.owner()))
-        except (RuntimeError,ValueError,OSError,sqlite3.Error):
-            pass
     string={"type":"string"}
     props={k:string for k in ("id","title","source_id","instructions","stop","at","expires","scope",
                                "group_name","chat_id","message","operation_id")}

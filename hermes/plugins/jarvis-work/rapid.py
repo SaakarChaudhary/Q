@@ -88,24 +88,33 @@ def classify(text):
         return "reminder_list"
 
 
-_prepared={}
+_list_focus={}
 _NEXT=re.compile(r"(?i)(?:which ones|what are they|show (?:me )?(?:the list|them)|list them|tell me which ones)[?.!]?")
 
 
 def remember_list(owner,receipt,plan):
     if str(receipt).isdigit() and plan:
-        _prepared[owner]=(int(receipt),time.monotonic(),plan)
+        _list_focus[owner]=(int(receipt),time.monotonic(),plan)
 
 
 def next_list(w,owner,mid,text):
     if not str(mid).isdigit() or not _NEXT.fullmatch(text):return
-    saved=_prepared.get(owner)
+    saved=_list_focus.get(owner)
     if not saved or int(mid)!=saved[0]+1 or not 0<=time.monotonic()-saved[1]<120:return
-    route,rows,body=saved[2]
+    route=saved[2]
     with w.db(readonly=True) as c:
         current=w.personal_tasks.listing(c,owner)[route]
-    if rows!=current:return
-    return dict(_quick="status",text=body,route="prepared_list")
+    return dict(_quick="status",text=_list_text(route,current),route="current_list")
+
+
+def _list_text(resource,rows,count_only=False):
+    noun="reminder" if resource=="reminders" else "open task"
+    answer=f"{len(rows)} {noun}{'s' if len(rows)!=1 else ''}."
+    if count_only or not rows:return answer
+    lines=[r["title"]+(" · "+(r.get("at") or r.get("due"))[:16].replace("T"," ")
+           if r.get("at") or r.get("due") else "") for r in rows[:10]]
+    if len(rows)>10:lines.append(f"Plus {len(rows)-10} more.")
+    return "\n".join([answer,*lines])
 
 
 def lookup(w, owner, text):
@@ -130,17 +139,10 @@ def lookup(w, owner, text):
             if "history" in text.casefold() and states:
                 answer+=" Recent actions include "+", ".join(f"{n} {k}" for k,n in sorted(states.items()))+"."
         else:
-            rows=w.personal_tasks.listing(c,owner)["reminders" if route.startswith("reminder_") else "tasks"]
-            noun="reminder" if route.startswith("reminder_") else "open task"
-            answer=f"{len(rows)} {noun}{'s' if len(rows)!=1 else ''}."
-            if rows:
-                lines=[r["title"]+(" · "+(r.get("at") or r.get("due"))[:16].replace("T"," ")
-                    if r.get("at") or r.get("due") else "") for r in rows[:10]]
-                listing=answer+"\n"+"\n".join(lines)
-                if len(rows)>10:listing+=f"\nPlus {len(rows)-10} more."
-                if route.endswith("_count"):
-                    plan=("reminders" if route.startswith("reminder_") else "tasks",rows,listing)
-                else:answer=listing
+            resource="reminders" if route.startswith("reminder_") else "tasks"
+            rows=w.personal_tasks.listing(c,owner)[resource]
+            if route.endswith("_count"):plan=resource
+            answer=_list_text(resource,rows,count_only=bool(plan))
     return dict(_quick="status",text=answer,route="learned_"+route if trained else route,skill=route,plan=plan)
 
 

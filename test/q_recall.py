@@ -266,10 +266,10 @@ with tempfile.TemporaryDirectory() as folder, patch.object(Path, 'home',return_v
     expected=w.conversation.topic_keys('777',' '.join(words[:16]))
     assert len(expected)==16 and expected==w.conversation.topic_keys('777','again '+('topica '*40)+' '.join(words))
     print('PASS Repeated archive lookups reuse analysis, new evidence takes precedence and topic hashes keep their order')
-    assert any('orchard' in question.casefold() for question,_ in ready['questions'])
-    assert not any('solstice' in question.casefold() for question,_ in ready['questions'])
-    assert all(support and len(support)<=3 for _,support in ready['questions'])
-    print('PASS Upcoming questions are prelinked to matching evidence without starting tasks')
+    assert 'questions' not in ready
+    assert ready['packs'].get('orchard')
+    assert all(len(rows)<=4 for rows in ready['packs'].values())
+    print('PASS Active topic evidence is bounded without predicting questions')
     assert not r.can_answer(w,'What was the time? Also reserve a table.')
     assert not r.can_answer(w,'What was my train and book the next one')
     assert not r.can_answer(w,'What was the deadline?\nPing them')
@@ -412,14 +412,13 @@ with tempfile.TemporaryDirectory() as folder, patch.object(Path, 'home',return_v
         prepared=r.refresh(w)
         assert encoder.call_count==1 and encoder.call_args.args[3] is True
         batch=encoder.call_args.args[2]
-        questions=[ask for ask,_ in prepared['questions']]
-        assert 'Which GitHub repositories did we review?' in questions,questions
-        assert all(ask in batch for ask in questions)
-        assert not any(bad in str(questions) for bad in ('Slack','Linear','projects','password'))
+        assert 'questions' not in prepared
+        assert prepared['packs'].get('github')
+        assert batch==[d[2] for d in prepared['archive']+prepared['active']]
         assert 'opaque-account' not in str(prepared) and 'EXCLUDED' not in str(batch)
         assert not r.current(w,'777',350)
         assert 'GitHub' not in str(find(360,'What was the Linear backlog?'))
-    # Warming an active Space should only promote the owner's matching historical question.
+    # Warming an active Space should only promote matching evidence.
     (q/'space-state').mkdir(exist_ok=True)
     (q/'spaces').mkdir(exist_ok=True)
     sid='d'*32
@@ -432,7 +431,7 @@ with tempfile.TemporaryDirectory() as folder, patch.object(Path, 'home',return_v
     assert not r._recent_space_topics(w,'777',now+601)
     with patch.object(r,'similarities',return_value=[]):
         ready=r.refresh(w)
-        assert any('Linear' in ask for ask,_ in ready['questions'])
+        assert ready['packs'].get('linear')
         assert 'EXCLUDED' not in str(ready)
         with patch.object(r,'history',side_effect=AssertionError('unchanged archive read')):
             again=r.refresh(w)
@@ -458,10 +457,7 @@ with tempfile.TemporaryDirectory() as folder, patch.object(Path, 'home',return_v
         (now-20,'Mira Vale forecast?')])]
     assert not r.followup_weights(w,similar,now)
     assert not r.routines(w,[(mid,(stamp,ask,'')) for mid,(stamp,ask,_) in similar],now)
-    predicted=r.anticipate(similar,r.routines(w,similar,now),{row:r.terms(row[2]) for row in [
-        delivered(now-2,'Mira Nova forecast'),delivered(now-1,'Mira Vale forecast')]})
-    assert predicted and 'Mira Vale' not in str(predicted),predicted
-    print("PASS A shared first name and attribute cannot transfer a routine or next-question prediction")
+    print("PASS A shared first name and attribute cannot transfer a routine")
 
     # An unquoted correction can follow a proactive delivery, without an
     # intervening owner turn to update the in-process task focus.
@@ -516,8 +512,6 @@ with tempfile.TemporaryDirectory() as folder, patch.object(Path, 'home',return_v
         assert len(hints)==1 and "Mira Nova" in hints[0],hints
     with patch.object(r,'records',return_value=people):
         assert not find(452,"Where was Mira born?")
-    assert not r.anticipate([('1',(now-20,"Mira Vale tickets?","5 tickets"))],
-            [('mira',2),('vale',2)],{row:r.terms(row[2]) for row in corrected})
     print("PASS Corrections discard superseded warm evidence and distinguish names in proactive deadline hints")
 
     # A newer reply sorting first isn't sufficient: superseded facts must
