@@ -25,6 +25,7 @@ adaptive=work.adaptive
 turn_guard=work.component("turn_guard")
 audience=work.component("audience")
 performance=work.component("performance")
+work.performance=performance
 quick_math=work.component("quick_math")
 _audience_hints={}
 
@@ -36,6 +37,7 @@ work_memory=work.component("work_memory")
 sessions=work.component("browser_session")
 _browser=None
 memory.LOG=memory.logging.getLogger(__name__)
+performance.LOG=memory.LOG
 
 
 def identity():
@@ -403,12 +405,17 @@ def install_dialogue(gateway,src):
             # A real reply or progress update wins the race with the delayed acknowledgement.
             pending=adapter._q_ack_tasks.pop(str(reply_to),None)
             if pending:pending.cancel()
-        prepared=None
-        if str(chat_id)==chat and not (isinstance(metadata,dict) and metadata.get("_interim_send")):
-            try:prepared=work.followups.prepare(work,chat,reply_to,content)
-            except (ValueError,OSError,TypeError):pass
+        final=str(chat_id)==chat and not (isinstance(metadata,dict) and metadata.get("_interim_send"))
+        if final:performance.sending(chat,reply_to)
+        sent_at=time.monotonic()
         result=await original(chat_id,content,reply_to=reply_to,metadata=metadata,**options)
-        if prepared and getattr(result,"success",False) and getattr(result,"message_id",None):
+        receipt_at=time.monotonic()
+        if final:performance.elapsed("Telegram",sent_at)
+        if final and getattr(result,"success",False) and getattr(result,"message_id",None):
+            timing=adapter._q_reply_clocks.get(str(reply_to))
+            if timing and timing[2]=="agent":performance.elapsed("Agent total",timing[0])
+            try:prepared=work.followups.prepare(work,chat,reply_to,content)
+            except (ValueError,OSError,TypeError):prepared=None
             try:
                 with work.db() as c:
                     if str(reply_to).isdigit() and not c.execute(
@@ -431,6 +438,7 @@ def install_dialogue(gateway,src):
             except Exception:
                 # A successful send must never be retried for an indexing failure.
                 pass
+        if final:performance.elapsed("Receipt",receipt_at)
         return result
     adapter.send=linked_send
     adapter._q_linked_answers=True
@@ -707,6 +715,7 @@ async def _dispatch_turn(event,gateway,**kwargs):
     linked_path=work.home('q')/'spaces'/(work.space_links.REMINDERS+'.json')
     had_link=linked_path.is_file()
     decision=incoming(event,gateway,_timing=(start,timing),**kwargs)
+    if timing:performance.elapsed("Route",start)
     if (getattr(event,'_q_reaction_eligible',False) and not (event.text or '').lstrip().startswith('/')
             and not (decision and (decision.get('action')=='skip' or decision.get('_quick')=='resume'))
             and not work.voice._QUIET.search(event.text or '')):
@@ -881,10 +890,11 @@ async def _dispatch_turn(event,gateway,**kwargs):
             and not work.voice.work_update(event.text) and not adaptive.greeting(event.text)):
         chat,mid=str(event.source.chat_id),str(event.message_id)
         try:
+            context_start=time.monotonic()
             view=work.followups.candidate(work,chat,mid,event.text)
+            performance.elapsed("Context",context_start)
             if view:
-                answer=await asyncio.wait_for(asyncio.to_thread(
-                    work.followups.answer,work,memory,view,event.text),4.5)
+                answer=await work.followups.resolve(work,memory,chat,mid,view,event.text)
                 if work.followups.superseded(chat,mid):
                     return dict(action="skip",reason="Corrected while reading context")
                 if answer and work.followups.bind(work,chat,mid,event.text,answer[1]):
@@ -1029,6 +1039,8 @@ async def _dispatch_turn(event,gateway,**kwargs):
         import logging
         stamp=getattr(event,"timestamp",None)
         elapsed=time.time()-stamp.timestamp() if getattr(stamp,"tzinfo",None) else None
+        performance.elapsed("Research total" if decision.get("route")=="public_read" else
+                            "Context total" if decision.get("route")=="working_context" else "Local total",start)
         logging.getLogger(__name__).info("Q immediate reply: handler_ms=%d message_age_ms=%d route=%s",
             round((time.monotonic()-start)*1000),round(elapsed*1000) if elapsed is not None else -1,
             decision.get("route","direct"))
@@ -2104,7 +2116,9 @@ def before_turn(**kwargs):
         return adaptive.before_turn(**kwargs)
     if origin!="q" or not isinstance(message,str) or adaptive.greeting(message):
         return adaptive.before_turn(**kwargs)
-    return _owner_context(kwargs,chat,anchor,message)
+    started=time.monotonic()
+    try:return _owner_context(kwargs,chat,anchor,message)
+    finally:performance.elapsed("Context",started)
 
 
 def _owner_context(kwargs,chat,anchor,message):
@@ -2380,6 +2394,7 @@ def reply_voice(*,response_text,platform="",**kwargs):
     except (ValueError,OSError,ImportError,sqlite3.Error):
         return
     if origin!="q":return
+    performance.output_ready(chat,anchor)
     safe=audience.render(chat,anchor,response_text)
     if safe!=response_text:return safe
     if (chat,anchor) in _literal_turns:return
@@ -2399,6 +2414,9 @@ def register(ctx):
     import sys
     if "gateway.run" in sys.modules:
         memory.warm(work)
+        try:work.component("background_sync").install(work,performance)
+        except (ImportError,AttributeError,OSError,ValueError):
+            memory.LOG.warning("Q memory adapter unavailable, keeping native sync")
     string={"type":"string"}
     props={k:string for k in ("id","title","source_id","instructions","stop","at","expires","scope",
                                "group_name","chat_id","message","operation_id")}

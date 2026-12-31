@@ -1,11 +1,21 @@
 """Bounded gateway measurements. Never retain request data or identifiers."""
 from collections import deque
+import logging
+from statistics import median
 from math import ceil
 from pathlib import Path
 import re
 import time
 from threading import Lock
 
+LOG=logging.getLogger("q.performance")
+# Stage labels are constants. Never key latency metrics by query, account or URL.
+_limits={"Route":500,"Context":250,"Evidence model":2200,"Search":1800,"Synthesis":2500,
+         "Memory enqueue":150,"Memory queue":3000,"Memory scrub":2000,"Memory write":5000,
+         "Finalization":1000,"Telegram":1200,"Research total":3000,"Context total":2000,
+         "Agent total":12000,"Local total":2000,"Receipt":200,"Housekeeping":500}
+_alerts={}
+_finished={}
 _first = {}
 _samples = deque(maxlen=512)
 _lock = Lock()
@@ -17,7 +27,36 @@ def _record(group, value, scale=1):
     if type(value) not in (float, int) or not 0 <= value <= 86400000 / scale:
         return
     with _lock:
-        _samples.append((group, round(value * scale)))
+        ms=round(value*scale)
+        _samples.append((group,ms))
+        if group not in _limits:return
+        window=[v for name,v in _samples if name==group][-23:]
+        prior=median(window[:-3]) if len(window)>=11 else None
+        drift=prior is not None and median(window[-3:])>max(prior*1.5,prior+200)
+        if ms<=_limits[group] and not drift:return
+        now=time.monotonic()
+        old=_alerts.get(group)
+        if old and now-old[0]<120:return
+        _alerts[group]=(now,ms,"drift" if drift else "budget")
+    LOG.warning("Q regression stage=%s ms=%d reason=%s",group,ms,"drift" if drift else "budget")
+
+
+def elapsed(group,start):
+    delta=time.monotonic()-start
+    _record(group,delta,1000)
+    if group in _limits:LOG.info("Q stage=%s ms=%d",group,round(delta*1000))
+
+
+def output_ready(chat,mid):
+    with _lock:
+        if len(_finished)>=64:_finished.pop(next(iter(_finished)))
+        _finished[hash((str(chat),str(mid)))]=time.monotonic()
+
+
+def sending(chat,mid):
+    with _lock:start=_finished.pop(hash((str(chat),str(mid))),None)
+    if start is not None:elapsed("Finalization",start)
+
 
 
 def _key(turn, iteration):
@@ -72,10 +111,13 @@ def ram(path=Path('/proc/self/status')):
 def report():
     with _lock:
         rows = tuple(_samples)
+        flags=dict(_alerts)
     lines = [ram()]
     groups = {}
     for label, value in rows:
         groups.setdefault(label, []).append(value)
+    recent=[name for name,(stamp,_,_) in flags.items() if time.monotonic()-stamp<1800]
+    if recent:lines.append("Slow stages in the last 30 minutes: "+", ".join(recent))
     if groups:
         lines.append("Recent gateway timings (median / p95)")
     for label, values in groups.items():

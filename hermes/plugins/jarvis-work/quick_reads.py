@@ -3,6 +3,7 @@ import asyncio
 import json
 import re
 import time
+from threading import BoundedSemaphore
 from datetime import datetime, timezone
 from urllib.parse import urlsplit
 
@@ -98,24 +99,48 @@ def start(owner,mid,text):
     return entry
 
 
-def sources(name):
-    from tools.web_tools import web_search_tool, _get_search_backend
+# Only the existing local metasearch service gets concurrent requests.
+# Do not fan out to paid services or construct queries from arbitrary model text.
+_slots=BoundedSemaphore(4)
+GAPS={
+    "filings":("filing disclosures agreement terms","site:sec.gov filing credit agreement"),
+    "primary":("official statement","press release primary source"),
+    "timeline":("timeline dates","chronology official announcement"),
+    "evidence":("evidence verification","independent analysis evidence"),
+    "meaning":("technical explanation","definition official documentation"),
+    "alternatives":("counterevidence","alternative explanations analysis"),
+}
+
+
+def _local():
+    try:
+        from tools.web_tools import _get_search_backend
+        return _get_search_backend()=="searxng"
+    except ImportError:return False
+
+
+def sources(name,suffix=None,alternate=False):
+    from tools.web_tools import web_search_tool
     month=datetime.now(timezone.utc).strftime("%B %Y")
-    query=f"{name} latest news {month}"
-    # The local metasearch instance returns empty general results on some queries.
-    # Use its working Yahoo engine first and retain the configured provider fallback.
-    queries=("!yh "+query,query) if _get_search_backend()=="searxng" else (query,)
-    for query in queries:
+    query=f"{name} {suffix or 'latest news '+month}"
+    if _local() and not alternate:query="!yh "+query
+    if not _slots.acquire(blocking=False):return []
+    try:
         data=json.loads(web_search_tool(query,limit=8))
-        if data.get("data",{}).get("web"):break
+    finally:
+        _slots.release()
     rows=[]
     domains=set()
     for item in data.get("data",{}).get("web",[]):
         url=item.get("url","")
-        info=urlsplit(url)
-        domain=info.hostname or ""
+        if not isinstance(url,str):continue
+        try:
+            info=urlsplit(url)
+            domain=info.hostname or ""
+            if info.port is not None:continue
+        except ValueError:continue
         if (info.scheme!="https" or not re.fullmatch(r"[a-z0-9.-]+\.[a-z]{2,}",domain)
-                or info.username or info.port or domain in domains or len(url)>400
+                or info.username or domain in domains or len(url)>400
                 or re.search(r"[\s<>\[\]()]",url)):continue
         title=str(item.get("title","")).strip()
         body=str(item.get("description","")).strip()
@@ -123,6 +148,38 @@ def sources(name):
         rows.append((domain,url,title[:150],body[:440]))
         domains.add(domain)
     return rows
+
+
+async def parallel(w,name,gap=None):
+    start=time.monotonic()
+    if not name or _PRIVATE.search(name) or w.SECRET.search(name):return []
+    if gap is not None and gap not in GAPS:return []
+    first,second=GAPS[gap] if gap else (None,"official statements latest developments")
+    calls=[(name,first) if first else (name,)]
+    if _local():calls.append((name,second,True))
+    jobs=[asyncio.create_task(asyncio.to_thread(sources,*args)) for args in calls]
+    waiting=set(jobs)
+    rows={}
+    deadline=start+4
+    try:
+        while waiting:
+            finished,waiting=await asyncio.wait(waiting,timeout=max(0,deadline-time.monotonic()),
+                                                return_when=asyncio.FIRST_COMPLETED)
+            if not finished:break
+            for job in sorted(finished,key=jobs.index):
+                try:batch=job.result()
+                except Exception:continue
+                for domain,url,title,body in batch:
+                    if w.followups._public_url(w,url) and w.followups._safe(w,title+" "+body):
+                        rows.setdefault(url,(domain,url,title,body))
+            if len(rows)>=3:deadline=min(deadline,time.monotonic()+.22)
+        return list(rows.values())[:10]
+    finally:
+        for job in waiting:job.cancel()
+        await asyncio.gather(*jobs,return_exceptions=True)
+        w.performance.elapsed("Search",start)
+        w.performance.LOG.info("Q search branches=%d completed=%d sources=%d gap=%s",
+                               len(jobs),len(jobs)-len(waiting),len(rows),gap or "initial")
 
 
 def summarize(w,memory,name,rows):
@@ -155,7 +212,7 @@ def cited(w,memory,content,rows):
         if not match or not 1<=int(match[1])<=len(rows):return
         url,body=rows[int(match[1])-1]
         fact=match[2]
-        if (not memory.safe(w,fact) or re.search(r"(?i)https?://|MEDIA:|[\[\]<>]",fact)
+        if (not w.followups._public_url(w,url) or not memory.safe(w,fact) or re.search(r"(?i)https?://|MEDIA:|[\[\]<>]",fact)
                 or set(re.findall(r"\d+",fact))-set(re.findall(r"\d+",body))):
             return
         answer.append(f"{fact} [{urlsplit(url).hostname}]({url})")
@@ -165,12 +222,14 @@ def cited(w,memory,content,rows):
 async def run(w,memory,owner,entry):
     """Release a superseded request immediately, even if a synchronous read is still finishing."""
     async def read():
-        rows=await asyncio.to_thread(sources,entry["name"])
+        rows=await parallel(w,entry["name"])
         if entry["superseded"].is_set():return
         entry["rows"]=rows
         # Keep observations on the turn even if synthesis falls back to Hermes.
         w.followups.stage_sources(w,owner,entry["mid"],[(url,title+" "+body) for _,url,title,body in rows],entry["name"])
-        return await asyncio.to_thread(summarize,w,memory,entry["name"],rows)
+        start=time.monotonic()
+        try:return await asyncio.to_thread(summarize,w,memory,entry["name"],rows)
+        finally:w.performance.elapsed("Synthesis",start)
     task=asyncio.create_task(read())
     stop=asyncio.create_task(entry["superseded"].wait())
     try:

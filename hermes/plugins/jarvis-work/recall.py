@@ -640,6 +640,7 @@ def warm(w):
         old[1].set()
     setattr(sys,key,(_stop,_refresh,lambda:_ready))
     def run():
+        maintenance=0
         try:
             while not _stop.is_set():
                 _refresh.clear()
@@ -650,6 +651,14 @@ def warm(w):
                                  len(ready['archive']),len(ready['likely']),len(ready['active']))
                 except Exception as exc:
                     LOG.warning('Q active memory unavailable (%s)',type(exc).__name__)
+                if time.monotonic()>=maintenance:
+                    started=time.monotonic()
+                    try:
+                        w.followups.maintain(w)
+                        w.performance.elapsed("Housekeeping",started)
+                    except Exception as exc:
+                        LOG.warning("Q housekeeping deferred (%s)",type(exc).__name__)
+                    maintenance=started+300
                 _refresh.wait(60)
                 if _refresh.is_set():_stop.wait(1)
         finally:
