@@ -150,6 +150,9 @@ class Gateway(unittest.IsolatedAsyncioTestCase):
         await self.ask(87,"can you check your recent action history and see if anything is still waiting for my approval to send?")
         self.assertIn("0 pending approvals",self.answers[-1][1])
         rapid=self.work.rapid
+        for query in ("anything waiting for approval?", "how many pending approvals do I have?", "what is waiting on my approval?"):
+            self.assertEqual(rapid.classify(query),"approval_list")
+            self.assertIsNone(rapid.classify(query[:-1]+" and send them"))
         rapid.begin(self.work,"777",89)
         await self.ask(90,"mark it with -Q at the end")
         self.assertIn("-Q",self.answers[-1][1])

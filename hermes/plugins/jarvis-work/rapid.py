@@ -18,15 +18,15 @@ APPROVALS = re.compile(
     r"(?i)(?:can you |could you |please )?(?:(?:check|show|list) (?:me )?(?:my |your )?"
     r"(?:recent |latest )?(?:action history|approvals)(?: and see if )?)?"
     r"(?:what(?:'s| is) |is |do i have )?(?:anything (?:is )?|any |what )?(?:still )?"
-    r"(?:waiting (?:for|on) (?:my approval|me)|pending approvals?|approvals? pending)"
+    r"(?:waiting (?:for|on) (?:(?:my )?approval|me)|(?:how many )?pending approvals?(?: do i have| are there)?|approvals? pending)"
     r"(?: to send)?[?.!]?"
 )
 SUMMARY = re.compile(
-    r"(?is)(?:please |can you |could you )?(?:summari[sz]e|summarise|give me a summary of)"
+    r"(?is)(?:please |can you |could you )?(?:summari[sz]e|give me a summary of)"
     r"(?: this| the following)?\s*[:\n]\s*(.{30,3500})"
 )
 GROUP = re.compile(
-    r"(?i)(?:please |can you |could you )?(?:summari[sz]e|summarise|give me a summary of) "
+    r"(?i)(?:please |can you |could you )?(?:summari[sz]e|give me a summary of) "
     r"(?:my |the )?(?:last |latest |recent )?(?:(\d{1,2}) )?(?:messages|texts|updates) "
     r"(?:in|from|on) (?:the )?([\w .&-]{2,60}?) (?:whatsapp )?group[?.!]?"
 )
