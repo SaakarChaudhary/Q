@@ -2,6 +2,8 @@
 import sys
 import asyncio
 import threading
+import json
+import time
 from types import SimpleNamespace as Obj
 import unittest
 from unittest.mock import patch, Mock
@@ -133,6 +135,37 @@ class Followups(unittest.IsolatedAsyncioTestCase):
         with w.db() as c:
             c.execute("UPDATE q_followups SET stamp=0 WHERE receipt=811")
         self.assertIsNone(f.select(w,"777",818,"what is collateral?"))
+
+    async def test_persistent_research_job_resumes_once(self):
+        w=self.work
+        f=w.followups
+        f.request(w,"777",900,"whats happening in albania")
+        prepared=({"albania","latest"},[["detail",None,"Albania has a public event."]],
+                  [["https://example.org/report","Albania public event source"]])
+        with w.db() as c:
+            w.conversation.pointer(c,"777",900,None)
+            f.record(c,"777",900,901,prepared)
+            row=c.execute("select * from q_research_jobs where chat='777' and anchor=900").fetchone()
+            self.assertEqual(row["state"],"queued")
+            self.assertEqual(row["subject"],"albania")
+        with patch.object(f,"search",return_value=[]), patch.object(f,"synthesize",return_value={"why?":"The reason is sourced."}):
+            self.assertEqual(await f.resume(w,self.plugin.memory,"777"),1)
+            for _ in range(30):
+                await asyncio.sleep(.01)
+                with w.db(readonly=True) as c:
+                    row=c.execute("select state,checkpoint from q_research_jobs where chat='777' and anchor=900").fetchone()
+                if row["state"]=="done":break
+            self.assertEqual(row["state"],"done")
+            self.assertTrue(json.loads(row["checkpoint"])["answers"])
+            self.assertEqual(await f.resume(w,self.plugin.memory,"777"),0)
+        with w.db() as c:
+            for n,category in enumerate(("amount","amount","amount")):
+                c.execute("INSERT OR IGNORE INTO q_followup_history VALUES(?,?,?,?,?,?)",
+                          ("777",901,910+n,category,1,int(time.time())))
+        self.assertIn("amount",f.learning_context(w,"777"))
+        self.assertFalse(f.learning_context(w,"888"))
+        self.assertTrue(f._READ.match("has oracle drawn any money?"))
+        self.assertIsNone(f.request(w,"888",902,"whats happening in albania"))
 
     async def test_research_before_followup(self):
         w=self.work

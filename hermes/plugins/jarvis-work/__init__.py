@@ -671,6 +671,10 @@ async def dispatch_turn(event,gateway,**kwargs):
     result=None
     deferred=False
     try:
+        if (getattr(event.source.platform,"value",None)=="telegram" and event.source.profile=="q"
+                and event.source.chat_type=="dm" and str(event.source.chat_id)==work.owner()):
+            try:await work.followups.resume(work,memory,str(event.source.chat_id))
+            except (OSError,ValueError,sqlite3.Error,RuntimeError):pass
         result=await _dispatch_turn(event,gateway,**kwargs)
         deferred=not result or result.get('action')!='skip'
         if not deferred:
@@ -2127,6 +2131,7 @@ def before_turn(**kwargs):
                     result["context"]+=work.followups.context(plan)
                     memory.LOG.info("Q follow-up evidence type=%s matched=%s sources=%d",
                                     plan["category"],plan["matched"],len(plan["sources"]))
+                result["context"]+=work.followups.learning_context(work,chat)
         except (ValueError,TypeError,sqlite3.Error,OSError):
             memory.LOG.warning("Q prepared context unavailable")
     guide=_audience_hints.get((chat,str(anchor)))
@@ -2382,7 +2387,13 @@ def reply_voice(*,response_text,platform="",**kwargs):
 def register(ctx):
     # Only the long-running gateway keeps an encoder warm, never cron/CLI invocations.
     import sys
-    if "gateway.run" in sys.modules:memory.warm(work)
+    if "gateway.run" in sys.modules:
+        memory.warm(work)
+        try:
+            import asyncio
+            asyncio.get_running_loop().create_task(work.followups.resume(work,memory,work.owner()))
+        except (RuntimeError,ValueError,OSError,sqlite3.Error):
+            pass
     string={"type":"string"}
     props={k:string for k in ("id","title","source_id","instructions","stop","at","expires","scope",
                                "group_name","chat_id","message","operation_id")}

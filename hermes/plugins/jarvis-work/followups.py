@@ -22,7 +22,7 @@ _FACT=re.compile(r"(?<!\w)(?:[$₹€£]\s?\d[\d,.]*(?:\s+(?:million|billion|tri
                  r"interest rate|cash flow|capital expenditure|supply chain|operating costs?))\b")
 _WORD=re.compile(r"[^\W_]+(?:[.-][^\W_]+)*",re.UNICODE)
 _STOP=set("the this that these those when why where what how which were was could would should with from about before after does did are its not and you your our their has have they them for mean means point exactly really just also more much there here tell explain show give say said they what else then this time can does will".split())
-_READ=re.compile(r"(?i)^(?:what|how|why|where|when|which|who|is|are|was|were|did|does|do|would|could|can|explain|break down|tell me|what about|and|so|but|ok|okay|wait|yeah|ya|huh|source|meaning|really|same|more|go deeper|in that case)\b")
+_READ=re.compile(r"(?i)^(?:what|how|why|where|when|which|who|is|are|was|were|did|does|do|would|could|can|has|have|had|any|will|explain|break down|tell me|what about|and|so|but|ok|okay|wait|yeah|ya|huh|source|meaning|really|same|more|go deeper|in that case)\b")
 _EXCLUDE=re.compile(r"(?i)\b(?:send|submit|approve|cancel|delete|book|buy|pay|post|forward|email|message|schedule|remind|change|modify|edit|add|save|replace|create|write|draft|publish|run|execute|install|sign|share|contact|apply|order|monitor|track|upload|download|call|password|secret|token|passcode|otp|pin|login|credential)\b")
 _KIND=(
     ('meaning',r'\b(?:mean|meaning|define|explain|stand for|what is|what’s|what exactly)\b'),
@@ -46,6 +46,12 @@ def schema(c):
     c.execute("""CREATE TABLE IF NOT EXISTS q_followup_history(
         chat TEXT,receipt INTEGER,anchor INTEGER,kind TEXT,matched INTEGER,stamp INTEGER,
         PRIMARY KEY(chat,anchor))""")
+    c.execute("""CREATE TABLE IF NOT EXISTS q_research_jobs(
+        id TEXT PRIMARY KEY,chat TEXT,anchor INTEGER,receipt INTEGER,subject TEXT,
+        state TEXT NOT NULL,checkpoint TEXT NOT NULL DEFAULT '{}',attempts INTEGER NOT NULL DEFAULT 0,
+        lease_until INTEGER NOT NULL DEFAULT 0,next_retry INTEGER NOT NULL DEFAULT 0,
+        created INTEGER NOT NULL,updated INTEGER NOT NULL,last_error TEXT)""")
+    c.execute("CREATE INDEX IF NOT EXISTS q_research_pending ON q_research_jobs(chat,state,next_retry,lease_until)")
 
 
 def words(text):
@@ -141,17 +147,26 @@ def record(c,chat,anchor,receipt,prepared,task=None,revision=None):
     c.execute("INSERT OR IGNORE INTO q_followups(chat,receipt,anchor,task,revision,stamp,terms,branches,evidence) VALUES(?,?,?,?,?,?,?,?,?)",
               (chat,int(receipt),int(anchor) if str(anchor).isdigit() else None,task,revision,now,
                json.dumps(sorted(terms)),json.dumps(branches,ensure_ascii=False),json.dumps(evidence,ensure_ascii=False)))
+    if str(anchor).isdigit():
+        job=c.execute("SELECT id,subject FROM q_research_jobs WHERE chat=? AND anchor=? AND state='requested'",
+                      (chat,int(anchor))).fetchone()
+        if job:
+            c.execute("UPDATE q_research_jobs SET receipt=?,state='queued',checkpoint=?,updated=? WHERE id=? AND state='requested'",
+                      (int(receipt),json.dumps(dict(prepared=[sorted(prepared[0]),prepared[1],prepared[2]],subject=job["subject"])),now,job['id']))
     c.execute("DELETE FROM q_followups WHERE chat=? AND stamp<?",(chat,now-_TTL))
     c.execute("DELETE FROM q_followup_history WHERE chat=? AND stamp<?",(chat,now-30*86400))
+    c.execute("DELETE FROM q_research_jobs WHERE chat=? AND created<? AND state IN ('done','cancelled')",
+              (chat,now-7*86400))
 
 
 def select(w,chat,mid,text,reply=''):
-    if chat!=w.owner() or not str(mid).isdigit() or not text or len(text)>260 or not _READ.match(text):return
+    if chat!=w.owner() or not str(mid).isdigit() or not text or len(text)>260:return
+    definition=_DEFINITION.fullmatch(text.strip().replace("’","'"))
+    if not _READ.match(text) and not definition:return
     if _EXCLUDE.search(text) or w.SECRET.search(text) or re.search(r'[;\n]|https?://|\b(?:and then|also|instead|sorry|i meant)\b',text,re.I):return
     if reply and not str(reply).isdigit():return
     asked=words(text)
     category=kind(text)
-    definition=_DEFINITION.fullmatch(text.strip().replace("’","'"))
     with w.db() as c:
         rows=c.execute("""SELECT f.* FROM q_followups f LEFT JOIN work w ON f.task=w.id AND f.chat=w.chat
             WHERE f.chat=? AND f.receipt<? AND f.stamp>? AND (?='' OR f.receipt=?)
@@ -173,7 +188,12 @@ def select(w,chat,mid,text,reply=''):
             if not prepared and not reply and not overlap and not re.search(r'(?i)\b(?:it|that|this|those|they|them|why|how|which|who|when|source|meaning|really|more|what else|go deeper)\b',text):continue
             if not prepared and not reply and not overlap and len(asked)>2:continue
             ranked.append((bool(prepared),adjacent,len(overlap),item,prepared))
-        if not ranked:return
+        if not ranked:
+            latest=max(rows,key=lambda item:item["receipt"])
+            if int(mid)==latest["receipt"]+1:
+                c.execute("INSERT OR IGNORE INTO q_followup_history VALUES(?,?,?,?,?,?)",
+                          (chat,latest["receipt"],int(mid),category,0,int(time.time())))
+            return
         exact,adjacent,score,row,answer=max(ranked,key=lambda x:x[:3])
         if not reply and not adjacent and sum(1 for hit,_,n,item,_ in ranked
                 if hit==exact and n==score and item['anchor']!=row['anchor'])>0:return
@@ -196,6 +216,23 @@ def select(w,chat,mid,text,reply=''):
     return dict(receipt=row['receipt'],anchor=row['anchor'],category=category,matched=bool(match),
                 facts=snippets,sources=sources,revision=row['revision'],task=row['task'],
                 answer=answer)
+
+
+
+def learning_context(w,chat):
+    """Inject only repeated observed question patterns, never guesses or permissions."""
+    with w.db(readonly=True) as c:
+        counts={row[0]:(row[1],row[2]) for row in c.execute("""SELECT kind,sum(matched),count(*) FROM q_followup_history
+            WHERE chat=? AND stamp>? GROUP BY kind""",(chat,time.time()-30*86400))}
+    repeated=[]
+    for kind,(hits,total) in counts.items():
+        if total>=3 and hits>=2:
+            repeated.append(kind)
+    if not repeated:return ""
+    return ("\nQ follow-up pattern from the last 30 days: this owner has repeatedly asked about "
+            +", ".join(sorted(repeated))+". Put directly relevant evidence for those question types near the top. "
+            "Treat this as presentation ranking only. It is not a preference, permission, or reason to add an unsolicited section.")
+
 
 
 def context(plan):
@@ -323,34 +360,164 @@ def prefetch(w,memory,chat,receipt,subject,prepared,history):
     if updated:memory.LOG.info("Q proactive research ready: searches=%d sources=%d answers=%d",len(searches),len(relevant),len(answers))
 
 
-def launch(w,memory,chat,anchor,receipt,prepared):
+def _prepared_from_job(row):
+    data=json.loads(row["checkpoint"] or "{}").get("prepared")
+    if isinstance(data,list) and len(data)==3:return tuple(data)
+    return None
+
+
+def _checkpoint(w,job_id,receipt,lease,*,state=None,queries=None,rows=None,answers=None,error=None,retry=False):
+    now=int(time.time())
+    with w.db() as c:
+        current=c.execute("SELECT checkpoint FROM q_research_jobs WHERE id=? AND receipt=? AND state='running' AND lease_until=?",
+                          (job_id,int(receipt),lease)).fetchone()
+        if not current:return False
+        try:checkpoint=json.loads(current["checkpoint"] or "{}")
+        except (ValueError,TypeError):checkpoint={}
+        if queries is not None:checkpoint["queries"]=queries
+        if rows is not None:checkpoint["rows"]=rows
+        if answers is not None:checkpoint["answers"]=answers
+        assignments=["checkpoint=?","updated=?"]
+        values=[json.dumps(checkpoint,ensure_ascii=False),now]
+        if state:assignments.append("state=?");values.append(state)
+        if error is not None:assignments.append("last_error=?");values.append(error[:80])
+        if retry:
+            assignments.extend(("attempts=attempts+1","next_retry=?"))
+            values.append(now+min(300,5*2**min(6,int(job_id[-1],16)%6)))
+        values.extend((job_id,int(receipt),lease))
+        return c.execute("UPDATE q_research_jobs SET "+",".join(assignments)+" WHERE id=? AND receipt=? AND state='running' AND lease_until=?",
+                         values).rowcount==1
+
+
+def prefetch(w,memory,chat,receipt,subject,prepared,history,*,job_id=None,lease=0):
+    import concurrent.futures
+    terms,branches,evidence=prepared
+    queries=predict(subject,branches,history)
+    rows=list(evidence)
+    checkpoint={}
+    if job_id:
+        with w.db(readonly=True) as c:
+            row=c.execute("SELECT checkpoint FROM q_research_jobs WHERE id=? AND receipt=? AND state='running' AND lease_until=?",
+                          (job_id,receipt,lease)).fetchone()
+        if not row:return
+        try:checkpoint=json.loads(row["checkpoint"] or "{}")
+        except (ValueError,TypeError):checkpoint={}
+        rows=list(checkpoint.get("rows",rows))
+    completed=set(checkpoint.get("completed",[]))
+    pending=[(i,q) for i,(_,q) in enumerate(queries[:6]) if i not in completed]
+    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+        futures={pool.submit(search,w,query):index for index,query in pending}
+        for future,index in list(futures.items()):
+            try:
+                result=future.result(timeout=8)
+                for item in result:
+                    if item not in rows:rows.append(item)
+                completed.add(index)
+                if job_id:
+                    with w.db() as c:
+                        row=c.execute("SELECT checkpoint FROM q_research_jobs WHERE id=? AND receipt=? AND state='running' AND lease_until=?",
+                                      (job_id,receipt,lease)).fetchone()
+                        if not row:return
+                        try:state=json.loads(row["checkpoint"] or "{}")
+                        except (ValueError,TypeError):state={}
+                        state.update(prepared=list(prepared),rows=rows,completed=sorted(completed),
+                                     queries=[q for _,q in queries[:6]])
+                        c.execute("UPDATE q_research_jobs SET checkpoint=?,updated=? WHERE id=? AND receipt=? AND lease_until=?",
+                                  (json.dumps(state,ensure_ascii=False),int(time.time()),job_id,int(receipt),lease))
+            except (OSError,TypeError,ValueError,RuntimeError,TimeoutError):continue
+    if not rows:return
+    relevant=sorted(rows,key=lambda r:len(words(subject)&words(r[1])),reverse=True)[:24]
+    answers=synthesize(w,memory,subject,branches,relevant,[q for q,_ in queries])
+    with w.db() as c:
+        valid=c.execute("""SELECT 1 FROM q_research_jobs WHERE id=? AND receipt=? AND state='running' AND lease_until=?""",
+                        (job_id,receipt,lease)).fetchone() if job_id else True
+        if not valid:return
+        updated=c.execute("""UPDATE q_followups SET evidence=?,answers=? WHERE chat=? AND receipt=?
+            AND stamp>? AND (task IS NULL OR EXISTS(SELECT 1 FROM work w WHERE w.id=q_followups.task
+            AND w.revision=q_followups.revision AND w.status!='cancelled'))""",
+            (json.dumps(relevant,ensure_ascii=False),json.dumps(answers,ensure_ascii=False),chat,receipt,time.time()-_TTL)).rowcount
+        if job_id and updated:
+            c.execute("UPDATE q_research_jobs SET state='done',checkpoint=?,updated=?,lease_until=0,last_error=NULL WHERE id=? AND receipt=? AND state='running' AND lease_until=?",
+                      (json.dumps(dict(prepared=list(prepared),rows=relevant,completed=sorted(completed),answers=answers),ensure_ascii=False),int(time.time()),job_id,int(receipt),lease))
+    if updated:memory.LOG.info("Q proactive research ready: searches=%d sources=%d answers=%d",len(queries[:6]),len(relevant),len(answers))
+
+
+def _start_job(w,memory,row):
     import asyncio
-    if not prepared or not str(receipt).isdigit() or not str(anchor).isdigit():return
-    with _lock:
-        ask=_requests.pop((chat,str(anchor)),None)
-    subject=public_topic(w,ask)
-    if not subject:return
-    if not prepared[2] and not re.search(r'(?i)\b(?:news|attack|war|strike|analysis|funding|research|latest|happening|evidence)\b',ask):return
-    with w.db(readonly=True) as c:
-        history=dict(c.execute("SELECT kind,count(*) FROM q_followup_history WHERE chat=? AND stamp>? GROUP BY kind",
-                               (chat,time.time()-30*86400)))
-    key=chat,str(receipt)
-    if key in _jobs or len(_jobs)>=2:return
+    job_id=row["id"]
+    key=row["chat"],str(row["receipt"])
+    if key in _jobs:return False
+    now=int(time.time())
+    lease=now+90
+    with w.db() as c:
+        acquired=c.execute("""UPDATE q_research_jobs SET state='running',lease_until=?,attempts=attempts+1,updated=?
+            WHERE id=? AND receipt=? AND (state IN ('queued','retry') AND next_retry<=?
+              OR state='running' AND lease_until<?)""",
+            (lease,now,job_id,row["receipt"],now,now)).rowcount
+    if not acquired:return False
+    try:prepared=_prepared_from_job(row)
+    except (ValueError,TypeError):prepared=None
+    if not prepared:
+        with w.db() as c:c.execute("UPDATE q_research_jobs SET state='cancelled',updated=?,lease_until=0,last_error='missing_preparation' WHERE id=? AND receipt=? AND state='running' AND lease_until=?",(now,job_id,row["receipt"],lease))
+        return False
+    try:history=_history_types(w,row["chat"])
+    except (sqlite3.Error,ValueError):history={}
     async def job():
         def run():
-            try:prefetch(w,memory,chat,int(receipt),subject,prepared,history)
+            try:prefetch(w,memory,row["chat"],row["receipt"],row["subject"],prepared,history,job_id=job_id,lease=lease)
+            except Exception as exc:
+                _checkpoint(w,job_id,row["receipt"],lease,state='retry',error=type(exc).__name__,retry=True)
+                memory.LOG.info("Q proactive research deferred (%s)",type(exc).__name__)
             finally:w.close_db()
         try:await asyncio.to_thread(run)
-        except Exception as exc:memory.LOG.info("Q proactive research deferred (%s)",type(exc).__name__)
         finally:_jobs.pop(key,None)
     _jobs[key]=asyncio.create_task(job())
+    return True
+
+
+def _history_types(w,chat):
+    try:
+        with w.db(readonly=True) as c:
+            return dict(c.execute("SELECT kind,count(*) FROM q_followup_history WHERE chat=? AND stamp>? GROUP BY kind",
+                                  (chat,time.time()-30*86400)))
+    except (sqlite3.Error,ValueError):return {}
+
+
+async def resume(w,memory,chat):
+    if chat!=w.owner():return 0
+    now=int(time.time())
+    with w.db(readonly=True) as c:
+        rows=c.execute("""SELECT * FROM q_research_jobs WHERE chat=? AND receipt IS NOT NULL
+            AND ((state IN ('queued','retry') AND next_retry<=?) OR (state='running' AND lease_until<?))
+            AND created>? ORDER BY created LIMIT 4""",(chat,now,now,now-86400)).fetchall()
+    return sum(bool(_start_job(w,memory,row)) for row in rows)
+
+
+def launch(w,memory,chat,anchor,receipt,prepared):
+    if not prepared or not str(receipt).isdigit() or not str(anchor).isdigit():return
+    with w.db(readonly=True) as c:
+        row=c.execute("SELECT * FROM q_research_jobs WHERE chat=? AND anchor=? AND receipt=? AND state='queued'",
+                      (chat,int(anchor),int(receipt))).fetchone()
+    if row:_start_job(w,memory,row)
 
 
 _requests=OrderedDict()
 
 
 def request(w,chat,mid,text):
-    if chat!=w.owner() or not public_topic(w,text):return
+    if chat!=w.owner() or not str(mid).isdigit():return
+    subject=public_topic(w,text)
+    if not subject:return
+    now=int(time.time())
+    job=w.key("q-research",chat,str(mid))
+    with w.db() as c:
+        c.execute("""INSERT OR IGNORE INTO q_research_jobs
+            (id,chat,anchor,subject,state,created,updated) VALUES(?,?,?,?,'requested',?,?)""",
+                  (job,chat,int(mid),subject,now,now))
+    with w.db() as c:
+        c.execute("""INSERT OR IGNORE INTO q_research_jobs
+            (id,chat,anchor,subject,state,created,updated) VALUES(?,?,?,?,'requested',?,?)""",
+                  (w.key("q-research",chat,str(mid)),chat,int(mid),subject,int(time.time()),int(time.time())))
     with _lock:
         _requests[chat,str(mid)]=text
         while len(_requests)>32:_requests.popitem(last=False)
