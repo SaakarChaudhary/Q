@@ -15,6 +15,35 @@ class Followups(unittest.IsolatedAsyncioTestCase):
     event=q_dispatch.Gateway.event
     deliver=q_dispatch.Gateway.deliver
 
+    async def test_quiet_policy_and_observed_progress(self):
+        await self.ask(100,"what are your quiet hours for routine scheduled reports in IST?")
+        self.assertIn("22:00 to 06:00 IST",self.answers[-1][1])
+        self.assertFalse(self.plugin.reporting.asks_policy("what are your quiet hours and change them"))
+        await self.ask(102,"prepare a comparison table with sources",_busy_observed=True)
+        self.assertIn("building",self.answers[-1][1])
+        await self.telegram.send('777','Ready',reply_to='102')
+        self.assertFalse(self.telegram._q_ack_tasks)
+
+    async def test_recent_public_question_and_freshness_boundary(self):
+        w=self.work
+        f=w.followups
+        f.request(w,"777",700,"whats happening with chip financing?")
+        prepared=(*f.plan("The chip financing deal was reported on Monday."),[["https://example.org/news","Supplier not named."]])
+        with w.db() as c:
+            f.record(c,"777",700,701,prepared)
+            c.execute("UPDATE q_research_jobs SET state='done' WHERE receipt=701")
+            c.execute("UPDATE q_followups SET answers=? WHERE receipt=701",(json.dumps({"What about chip financing?":"The filing did not identify a supplier."}),))
+        text="which parts of the chip financing story are just reporting?"
+        plan=f.select(w,"777",702,text)
+        self.assertTrue(f.can_reuse(text,plan))
+        for bad in ("what is the latest chip financing update?", "what does my chip financing email say?", "can you send it?"):
+            self.assertFalse(f.can_reuse(bad,plan))
+        with patch.object(w.quick_reads,"summarize",return_value=("The filing leaves the supplier unnamed.",{})) as gen:
+            await self.ask(702,text)
+            gen.assert_called_once()
+        self.assertIn("unnamed",self.answers[-1][1])
+        self.assertIsNone(f.select(w,"777",708,text)["research"])
+
     async def test_fast(self):
         for mid,text,word in [(10,"whats tomorrow’s date","Tomorrow"),(12,"how long would 12km take at 16kmph","45"),
                               (14,"also remind me in 50 mins to find my pump","pump"),(16,"what should i do first?","pump")]:

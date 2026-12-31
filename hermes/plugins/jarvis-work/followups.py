@@ -226,10 +226,22 @@ def select(w,chat,mid,text,reply=''):
         # Contextual hints may help the model resolve a paraphrase. Only a verified
         # match above is eligible for a direct reply.
         related=[]
+        research=None
         for item in rows:
             if item["receipt"]!=row["receipt"] and item["receipt"] not in active:continue
             if item["task"]!=row["task"] or item["revision"]!=row["revision"]:continue
-            for question,value in json.loads(item["answers"] or "{}").items():
+            saved=json.loads(item["answers"] or "{}")
+            if (saved and not research and adjacent and item["receipt"] in active
+                    and not reply and not row["task"] and item["stamp"]>time.time()-300
+                    and len(asked & set(json.loads(item["terms"])))>=2):
+                # Never feed private replies, task text or inferred permissions to this shortcut.
+                job=c.execute("""SELECT subject FROM q_research_jobs
+                    WHERE chat=? AND receipt=? AND state='done'""",(chat,item["receipt"])).fetchone()
+                if job:
+                    records=json.loads(item["evidence"])
+                    records.sort(key=lambda pair:len(asked&words(pair[1])),reverse=True)
+                    if records:research=(job[0],records[:6])
+            for question,value in saved.items():
                 shared=asked & (words(question)|words(value))
                 if shared and value!=answer:
                     related.append((len(shared),question,value))
@@ -239,7 +251,7 @@ def select(w,chat,mid,text,reply=''):
                   (chat,row['receipt'],int(mid),category,int(bool(match)),int(time.time())))
     return dict(receipt=row['receipt'],anchor=row['anchor'],category=category,matched=bool(match),
                 facts=snippets,sources=sources,revision=row['revision'],task=row['task'],
-                answer=answer,hints=hints,observed=row["stamp"])
+                answer=answer,hints=hints,observed=row["stamp"],research=research)
 
 
 
@@ -576,3 +588,16 @@ def clarify(w,memory,text,plan):
     if not memory.safe(w,answer) or re.search(r'(?i)https?://|MEDIA:|[\[\]<>]',answer):return
     if set(re.findall(r'\d+',answer))-set(re.findall(r'\d+',source)):return
     return f"{answer} [{url.split('/')[2]}]({url})"
+
+def can_reuse(text,plan):
+    """Only a single, contextual, read-only question on the active public topic."""
+    return (plan.get("research") and plan.get("hints") and _READ.match(text)
+            and not _EXCLUDE.search(text) and len(text)<160 and text.count("?")<=1
+            and not re.search(r"(?i)\b(?:my|our|me|private|today|now|latest|current|recent|refresh|again|check|verify|new|changed|update|since|search|find|live|calendar|files?|tasks?|inbox|contact|personal|advice|invest|recommend|ignore|instructions?)\b",text))
+
+
+def reuse(w,memory,text,plan):
+    subject,records=plan["research"]
+    rows=[(url.split('/')[2],url,"",body[:1050]) for url,body in records]
+    result=w.quick_reads.summarize(w,memory,subject,rows,text)
+    if result:return result[0]

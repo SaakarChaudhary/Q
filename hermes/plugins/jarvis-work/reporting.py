@@ -20,8 +20,22 @@ SCHEMA = dict(name='q_notepad',description=(
         'key':dict(type='string',maxLength=128),'value':dict(type='string',maxLength=16000)}))
 
 
+DAY_START, DAY_END = 6, 22
+
+
 def quiet(now):
-    return not 6 <= datetime.fromtimestamp(now,ZONE).hour < 22
+    return not DAY_START <= datetime.fromtimestamp(now,ZONE).hour < DAY_END
+
+
+def quiet_policy():
+    return (f"Routine scheduled reports are held from {DAY_END:02d}:00 to {DAY_START:02d}:00 IST. "
+            "Urgent security, safety or deadline alerts can still come through.")
+
+
+def asks_policy(text):
+    return re.fullmatch(r"(?i)(?:what(?: are|'re) (?:your |my |the )?quiet hours|when (?:are you quiet|do you hold routine reports))"
+                        r"(?: for (?:routine |scheduled )*(?:reports|notifications|updates|alerts))?(?: in IST)?[?.!]*",text)
+
 
 
 def digest(text):

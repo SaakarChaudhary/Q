@@ -628,7 +628,7 @@ def progress_hook(tool_name=None,result=None,status="",**kwargs):
         return
 
 
-def schedule_ack(adapter,chat,mid,timing,text,*,substantial=False):
+async def schedule_ack(adapter,chat,mid,timing,text,*,substantial=False):
     import asyncio
     pending=getattr(adapter,"_q_ack_tasks",None)
     if not isinstance(pending,dict) or mid in pending:return
@@ -637,20 +637,36 @@ def schedule_ack(adapter,chat,mid,timing,text,*,substantial=False):
     if substantial:
         _PROGRESS[key]=state
         if len(_PROGRESS)>32:_PROGRESS.pop(next(iter(_PROGRESS)))
+    async def notify(message):
+        return await asyncio.wait_for(adapter.send(chat,message,reply_to=mid,
+                    metadata={"_interim_send":True,"_q_milestone":True}),timeout=3)
+    # Deliver the opening update for known long work during admission. A reaction
+    # or an ingress hook finishing must not swallow it. Never retry an uncertain send.
+    if substantial:
+        result=None
+        try:
+            if adapter._q_reply_clocks.get(mid) is not timing:return
+            result=await notify(text)
+            memory.LOG.info("Q progress opening delivered=%s",bool(getattr(result,"success",False)))
+            if not getattr(result,"success",False):return
+        except Exception as exc:
+            memory.LOG.warning("Q progress opening failed (%s)",type(exc).__name__)
+            return
+        finally:
+            if not getattr(result,"success",False):_PROGRESS.pop(key,None)
     async def acknowledge():
         try:
-            await asyncio.sleep(ACK_DELAY)
+            if not substantial:await asyncio.sleep(ACK_DELAY)
             if adapter._q_reply_clocks.get(mid) is not timing:return
             reaction=getattr(adapter,"_q_reactions",{}).get(mid)
             if reaction and not substantial:
                 await reaction["attempted"].wait()
                 if reaction["ok"] is not False or reaction["done"].is_set():return
             sent=set()
-            message=text
-            while adapter._q_reply_clocks.get(mid) is timing:
-                result=await asyncio.wait_for(adapter.send(chat,message,reply_to=mid,
-                    metadata={"_interim_send":True,"_q_milestone":True}),timeout=3)
-                if not substantial or not getattr(result,"success",False) or len(sent)>=2:return
+            if not substantial:
+                await notify(text)
+                return
+            while adapter._q_reply_clocks.get(mid) is timing and len(sent)<2:
                 await asyncio.sleep(12 if not sent else 25)
                 if adapter._q_reply_clocks.get(mid) is not timing:return
                 stage=next((s for s in _PROGRESS_STAGES if s in state["stages"] and s not in sent),None)
@@ -659,9 +675,9 @@ def schedule_ack(adapter,chat,mid,timing,text,*,substantial=False):
                     stage=next((s for s in _PROGRESS_STAGES if s in state["stages"] and s not in sent),None)
                 if not stage:return
                 sent.add(stage)
-                message=_PROGRESS_STAGES[stage]
-        except Exception:
-            pass
+                if not getattr(await notify(_PROGRESS_STAGES[stage]),"success",False):return
+        except Exception as exc:
+            memory.LOG.warning("Q progress failed (%s)",type(exc).__name__)
         finally:
             if _PROGRESS.get(key) is state:_PROGRESS.pop(key,None)
             if pending.get(mid) is asyncio.current_task():pending.pop(mid,None)
@@ -700,13 +716,16 @@ async def _dispatch_turn(event,gateway,**kwargs):
             and not work.voice._QUIET.search(event.text or '')):
         adapter=gateway._delivery_adapter_for(event.source)
         start_reaction(adapter,str(event.source.chat_id),str(event.message_id),working_emoji(event.text))
-    if decision and decision.get("_quick")=="clarify_term":
+    if decision and decision.get("_quick") in ("clarify_term","public_context"):
+        reuse=decision["_quick"]=="public_context"
+        resolve=work.followups.reuse if reuse else work.followups.clarify
         try:
-            answer=await asyncio.wait_for(asyncio.to_thread(work.followups.clarify,work,memory,event.text,decision["plan"]),5)
+            answer=await asyncio.wait_for(asyncio.to_thread(resolve,work,memory,event.text,decision["plan"]),5)
         except Exception:
             answer=None
         if not answer:return
-        decision=dict(_quick="status",text=answer,route="evidence_definition",verbatim=True)
+        route="public_context" if reuse else "evidence_definition"
+        decision=dict(_quick="status",text=answer,route=route,verbatim=True)
     if decision and decision.get("_quick")=="public_read":
         chat=str(event.source.chat_id)
         answer=await work.quick_reads.run(work,memory,chat,decision["entry"])
@@ -766,14 +785,14 @@ async def _dispatch_turn(event,gateway,**kwargs):
             signal['storage_probe']='unverified'
     if report and report[2] and report[2]['status']>=400 and not report[1]:
         adapter=gateway._delivery_adapter_for(event.source)
-        if timing:schedule_ack(adapter,str(event.source.chat_id),str(event.message_id),timing[0],"I’m checking what went wrong.")
-    if (timing and not getattr(event,"_q_parts",None) and not getattr(event,"_busy_observed",False)
+        if timing:await schedule_ack(adapter,str(event.source.chat_id),str(event.message_id),timing[0],"I’m checking what went wrong.")
+    if (timing and not getattr(event,"_q_parts",None)
             and (decision is None or decision.get("_quick")=="refresh_agenda"
                  or (decision.get("_quick")=="app" and decision["intent"][0] in ("commit","identity")))):
         progress_text=work.voice.work_update(event.text)
         notice=progress_text or work.voice.acknowledgement(event.text)
-        if notice:
-            schedule_ack(gateway._delivery_adapter_for(event.source),str(event.source.chat_id),
+        if notice and (progress_text or not getattr(event,"_busy_observed",False)):
+            await schedule_ack(gateway._delivery_adapter_for(event.source),str(event.source.chat_id),
                          str(event.message_id),timing[0],notice,substantial=bool(progress_text))
     if (decision and decision.get("_quick") in ("app","status","refresh_agenda","calendar_hour","brief","draft")
             and not event.reply_to_message_id):
@@ -1279,6 +1298,8 @@ def incoming(event,gateway,**kwargs):
                 and 0<len(event.text or "")<=4000 and not work.SECRET.search(event.text)):
             text=event.text.strip()
             turn_guard.remember(owner,event.message_id,text,reply)
+            if not reply and reporting.asks_policy(text):
+                return dict(_quick="status",text=reporting.quiet_policy(),route="report_policy",verbatim=True)
             if not reply and str(event.message_id).isdigit() and text.isprintable():
                 work.followups.request(work,owner,event.message_id,text)
             if not reply and str(event.message_id).isdigit() and text.isprintable() and separate_busy_turn(event,owner):
@@ -1349,6 +1370,8 @@ def incoming(event,gateway,**kwargs):
                         plan=work.followups.select(work,owner,event.message_id,text)
                         if plan and plan["answer"]:
                             return dict(_quick="status",text=plan["answer"],route="researched_followup",verbatim=True)
+                        if plan and work.followups.can_reuse(text,plan):
+                            return dict(_quick="public_context",plan=plan)
                         if plan and plan["sources"] and not plan["task"] and work.followups._DEFINITION.fullmatch(text):
                             return dict(_quick="clarify_term",plan=plan)
                     if (work.rapid.SUMMARY.fullmatch(text) or work.rapid.GROUP.fullmatch(text)
@@ -2135,6 +2158,8 @@ def before_turn(**kwargs):
                     memory.LOG.info("Q follow-up evidence type=%s matched=%s sources=%d hints=%d",
                                     plan["category"],plan["matched"],len(plan["sources"]),len(plan["hints"]))
                 result["context"]+=work.followups.learning_context(work,chat)
+                if re.search(r"(?i)\b(?:quiet hours|scheduled reports|overnight alerts)\b",message):
+                    result["context"]+="\nCurrent delivery policy. "+reporting.quiet_policy()
         except (ValueError,TypeError,sqlite3.Error,OSError):
             memory.LOG.warning("Q prepared context unavailable")
     guide=_audience_hints.get((chat,str(anchor)))

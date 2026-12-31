@@ -160,6 +160,9 @@ def summarize(w,memory,name,rows,question=""):
             "Attribute claims and preserve uncertainty. If the evidence is insufficient return NONE. "
             "Return one or two short lines, each starting with its source number and a space. "
             "No links, headings or other numbers before the source number.")
+    if question:
+        prompt+=(" Answer the exact follow-up only. Distinguish reported claims from primary evidence. "
+                 "If the supplied sources cannot answer that specific question, return NONE.")
     if not question:
         prompt+=(" After the answer, prepare useful follow-ups from the evidence. "
                  "Use a separate line with why, who or when, a space, source number and one sentence. "
@@ -172,7 +175,7 @@ def summarize(w,memory,name,rows,question=""):
     result=call_llm(provider=model["provider"],model=model["default"],
                     messages=[dict(role="system",content=prompt),dict(role="user",content=json.dumps(
                         dict(topic=name,question=question or name,records=evidence),ensure_ascii=False))],
-                    reasoning_config={"effort":"none"},max_tokens=520,timeout=7)
+                    reasoning_config={"effort":"none"},max_tokens=220 if question else 520,timeout=4 if question else 7)
     choice=result.choices[0]
     lines=choice.message.content.strip().splitlines()
     if choice.finish_reason=="length":lines=lines[:-1]
@@ -180,6 +183,8 @@ def summarize(w,memory,name,rows,question=""):
     answer=[]
     prepared={}
     for line in lines:
+        if answer and not question and re.match(r"^\d (?:who|why|when) ",line):
+            continue  # Malformed prediction, not part of the main answer.
         match=re.fullmatch(r"(?:(why|who|when|term:[^|]{1,65} \|) )?(\d) (.{15,400})",line.strip(),re.I)
         if not match or not 1<=int(match[2])<=len(rows):
             if answer:continue
